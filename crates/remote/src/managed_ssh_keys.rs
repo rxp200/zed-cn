@@ -10,6 +10,7 @@ use gpui::{AppContext as _, AsyncApp};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use util::command::Stdio;
+use util::shell::ShellKind;
 use uuid::Uuid;
 
 use crate::SshConnectionOptions;
@@ -538,7 +539,7 @@ async fn revoke_and_delete_managed_ssh_key_blocking(key_id: &str) -> Result<()> 
     } else {
         key.ssh_destination.clone()
     };
-    let script = "umask 077; file=\"$HOME/.ssh/authorized_keys\"; [ -f \"$file\" ] || exit 0; lock=\"$HOME/.ssh/.zed-authorized-keys.lock\"; count=0; while ! mkdir \"$lock\" 2>/dev/null; do count=$((count+1)); [ \"$count\" -ge 100 ] && exit 73; sleep 0.1; done; trap 'rm -f \"$file.zed-tmp.$$\"; rmdir \"$lock\"' EXIT HUP INT TERM; set -- $1; type=$1; blob=$2; awk -v type=\"$type\" -v blob=\"$blob\" '!( $1 == type && $2 == blob )' \"$file\" > \"$file.zed-tmp.$$\"; chmod 600 \"$file.zed-tmp.$$\"; mv \"$file.zed-tmp.$$\" \"$file\"";
+    let remote_command = revoke_remote_command(&key.public_key)?;
     let output = util::command::new_command("ssh")
         .args(&key.connection_args)
         .args([
@@ -552,7 +553,7 @@ async fn revoke_and_delete_managed_ssh_key_blocking(key_id: &str) -> Result<()> 
         ])
         .arg(&private_key_path)
         .arg(destination)
-        .args(["sh", "-c", script, "zed-revoke-key", &key.public_key])
+        .arg(remote_command)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -566,6 +567,34 @@ async fn revoke_and_delete_managed_ssh_key_blocking(key_id: &str) -> Result<()> 
         ));
     }
     delete_local_managed_ssh_key_blocking(key_id)
+}
+
+/// Rewrites `authorized_keys` without the line matching the `type`/`blob` pair
+/// passed as the first two positional parameters of this script.
+const REVOKE_AUTHORIZED_KEYS_SCRIPT: &str = "umask 077; file=\"$HOME/.ssh/authorized_keys\"; [ -f \"$file\" ] || exit 0; lock=\"$HOME/.ssh/.zed-authorized-keys.lock\"; count=0; while ! mkdir \"$lock\" 2>/dev/null; do count=$((count+1)); [ \"$count\" -ge 100 ] && exit 73; sleep 0.1; done; trap 'rm -f \"$file.zed-tmp.$$\"; rmdir \"$lock\"' EXIT HUP INT TERM; awk -v type=\"$1\" -v blob=\"$2\" '!( $1 == type && $2 == blob )' \"$file\" > \"$file.zed-tmp.$$\"; chmod 600 \"$file.zed-tmp.$$\"; mv \"$file.zed-tmp.$$\" \"$file\"";
+
+/// Builds the remote command for revoking one authorized key.
+///
+/// `ssh` joins its trailing command arguments with spaces and the remote login
+/// shell parses that string again, so every part has to be quoted for that shell.
+/// Passing the script and the key fields as separate `ssh` arguments instead let
+/// the remote shell re-split the script on its own `;` and treat the key comment as
+/// additional commands.
+fn revoke_remote_command(public_key: &str) -> Result<String> {
+    let (key_type, key_blob) = public_key_type_and_blob(public_key)?;
+    let shell = ShellKind::Posix;
+    let script = shell
+        .try_quote(REVOKE_AUTHORIZED_KEYS_SCRIPT)
+        .with_context(|| i18n::t!("d042ae63b1496556"))?;
+    let key_type = shell
+        .try_quote(key_type)
+        .with_context(|| i18n::t!("d042ae63b1496556"))?;
+    let key_blob = shell
+        .try_quote(key_blob)
+        .with_context(|| i18n::t!("d042ae63b1496556"))?;
+    Ok(format!(
+        "sh -c {script} zed-revoke-key {key_type} {key_blob}"
+    ))
 }
 
 pub async fn delete_local_managed_ssh_key(key_id: &str, cx: &AsyncApp) -> Result<()> {
@@ -704,10 +733,15 @@ fn remove_file_if_present(path: &Path) -> Result<()> {
     }
 }
 
-fn public_key_identity(public_key: &str) -> Result<String> {
+fn public_key_type_and_blob(public_key: &str) -> Result<(&str, &str)> {
     let mut fields = public_key.split_whitespace();
     let key_type = fields.next().context(i18n::t!("f228702c1fadb2fb"))?;
     let key_blob = fields.next().context(i18n::t!("6668d6cc8c40d5df"))?;
+    Ok((key_type, key_blob))
+}
+
+fn public_key_identity(public_key: &str) -> Result<String> {
+    let (key_type, key_blob) = public_key_type_and_blob(public_key)?;
     Ok(format!("{}:{}", key_type, short_hash(key_blob)))
 }
 
@@ -1153,6 +1187,114 @@ mod tests {
             public_key_identity("ssh-ed25519 AAAA first").unwrap(),
             public_key_identity("ssh-ed25519 AAAA second").unwrap()
         );
+    }
+
+    #[test]
+    fn revoke_command_requires_a_complete_public_key() {
+        assert!(revoke_remote_command("ssh-ed25519").is_err());
+    }
+
+    #[cfg(unix)]
+    fn revoke_home(authorized_keys: &str) -> tempfile::TempDir {
+        let home = tempfile::tempdir().expect("create temporary home");
+        let ssh_directory = home.path().join(".ssh");
+        std::fs::create_dir_all(&ssh_directory).expect("create .ssh");
+        std::fs::write(ssh_directory.join("authorized_keys"), authorized_keys)
+            .expect("write authorized_keys");
+        home
+    }
+
+    /// Runs the command `ssh` would hand to the remote login shell, so the test
+    /// covers the remote shell parsing that the quoting has to survive.
+    #[cfg(unix)]
+    fn run_revoke_command(home: &tempfile::TempDir, public_key: &str) -> std::process::Output {
+        let command = revoke_remote_command(public_key).expect("build the revoke command");
+        smol::block_on(async {
+            smol::process::Command::new("sh")
+                .arg("-c")
+                .arg(command)
+                .env("HOME", home.path())
+                .current_dir(home.path())
+                .output()
+                .await
+                .expect("run the revoke command")
+        })
+    }
+
+    #[cfg(unix)]
+    fn authorized_keys(home: &tempfile::TempDir) -> String {
+        std::fs::read_to_string(home.path().join(".ssh").join("authorized_keys"))
+            .expect("read authorized_keys")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revoke_command_removes_only_the_matching_key() {
+        let home =
+            revoke_home("ssh-ed25519 AAAA target user@host\nssh-ed25519 BBBB other user@host\n");
+        let output = run_revoke_command(&home, "ssh-ed25519 AAAA target user@host");
+        assert!(
+            output.status.success(),
+            "revoke failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(authorized_keys(&home), "ssh-ed25519 BBBB other user@host\n");
+        let remaining: Vec<_> = std::fs::read_dir(home.path().join(".ssh"))
+            .expect("list .ssh")
+            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![std::ffi::OsString::from("authorized_keys")],
+            "the script may not leave its temporary file or lock behind"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revoke_command_ignores_a_key_comment_that_looks_like_a_command() {
+        let home = revoke_home("ssh-ed25519 AAAA target user@host\n");
+        let injected = home.path().join("injected-by-key-comment");
+        let output = run_revoke_command(
+            &home,
+            &format!(
+                "ssh-ed25519 AAAA target;touch {}",
+                injected.to_string_lossy()
+            ),
+        );
+        assert!(
+            output.status.success(),
+            "revoke failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(authorized_keys(&home), "");
+        assert!(
+            !injected.exists(),
+            "the key comment must never reach the remote shell as a command"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn revoke_command_never_moves_authorized_keys_into_a_comment_named_directory() {
+        let home = revoke_home("ssh-ed25519 AAAA target Documents\n");
+        let documents = home.path().join("Documents");
+        std::fs::create_dir(&documents).expect("create the comment-named directory");
+        let output = run_revoke_command(&home, "ssh-ed25519 AAAA target Documents");
+        assert!(
+            output.status.success(),
+            "revoke failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            documents
+                .read_dir()
+                .expect("list the comment-named directory")
+                .next()
+                .is_none(),
+            "the re-split command used to move authorized_keys into this directory"
+        );
+        assert_eq!(authorized_keys(&home), "");
     }
 
     fn test_key(key_id: &str, deployment_state: ManagedSshKeyDeploymentState) -> ManagedSshKey {
