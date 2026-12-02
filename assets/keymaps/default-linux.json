@@ -65,6 +65,7 @@
       "shift-tab": "editor::Backtab",
       "ctrl-k ctrl-q": "editor::Rewrap",
       "ctrl-k q": "editor::Rewrap",
+      "ctrl-alt-t": "editor::TranslateSelection",
       "ctrl-backspace": ["editor::DeleteToPreviousWordStart", { "ignore_newlines": false, "ignore_brackets": false }],
       "ctrl-delete": ["editor::DeleteToNextWordEnd", { "ignore_newlines": false, "ignore_brackets": false }],
       "cut": "editor::Cut",
@@ -126,6 +127,8 @@
       "ctrl-alt-shift-e": "editor::ToggleEditPrediction",
       "f9": "editor::ToggleBreakpoint",
       "shift-f9": "editor::EditLogBreakpoint",
+      // 有选区时运行选中代码，否则保存并运行当前文件。
+      "ctrl-alt-n": "editor::RunCode",
     },
   },
   {
@@ -167,6 +170,14 @@
       "ctrl-enter": "editor::Newline",
       "shift-enter": "editor::Newline",
       "ctrl-shift-enter": "editor::NewlineBelow",
+    },
+  },
+  {
+    "context": "DeepExplanationComposer > Editor && mode == auto_height",
+    "bindings": {
+      "enter": "editor::SendDeepExplanationFollowUp",
+      "shift-enter": "editor::Newline",
+      "ctrl-enter": "editor::SendDeepExplanationFollowUp",
     },
   },
   {
@@ -733,6 +744,10 @@
       "alt-t": "task::Rerun",
       "alt-shift-t": "task::Spawn",
       "alt-shift-r": ["task::Spawn", { "reveal_target": "center" }],
+      // Spawns the task tagged "run-current" (e.g. a "run current file" task);
+      // falls back to the task picker when no matching task is found.
+      "ctrl-alt-m": ["task::Spawn", { "task_tag": "run-current" }],
+      "ctrl-alt-shift-j": "editor::StopCode",
       // also possible to spawn tasks by name:
       // "foo-bar": ["task::Spawn", { "task_name": "MyTask", "reveal_target": "dock" }]
       // or by tag:
@@ -772,8 +787,6 @@
     "bindings": {
       "ctrl-tab": "agents_sidebar::ToggleThreadSwitcher",
       "ctrl-shift-tab": ["agents_sidebar::ToggleThreadSwitcher", { "select_last": true }],
-      "ctrl-up": "menu::SelectPrevious",
-      "ctrl-down": "menu::SelectNext",
     },
   },
   {
@@ -1125,6 +1138,7 @@
       "ctrl-g down": "git::Pull",
       "ctrl-g shift-down": "git::PullRebase",
       "ctrl-g shift-up": "git::ForcePush",
+      "ctrl-g shift-p": "git::PreviewPush",
       "ctrl-g d": "git::Diff",
       "ctrl-g backspace": "git::RestoreTrackedFiles",
       "ctrl-g shift-backspace": "git::TrashUntrackedFiles",
@@ -1134,6 +1148,14 @@
       "ctrl-shift-enter": "git::Amend",
     },
   },
+  {
+    "context": "PushPreview",
+    "bindings": {
+      "escape": "menu::Cancel",
+      "enter": "menu::Confirm",
+    },
+  },
+
   {
     "context": "GitDiff > Editor",
     "bindings": {
@@ -1644,6 +1666,81 @@
     },
   },
   {
+    "context": "PdfReader",
+    "bindings": {
+      "ctrl-=": "pdf_reader::ZoomIn",
+      "ctrl-+": "pdf_reader::ZoomIn",
+      "ctrl--": "pdf_reader::ZoomOut",
+      "ctrl-0": "pdf_reader::FitToWidth",
+      "ctrl-1": "pdf_reader::ZoomToActualSize",
+      "ctrl-k r": "editor::RevealInFileManager",
+      "pageup": "pdf_reader::ScrollPageUp",
+      "pagedown": "pdf_reader::ScrollPageDown",
+      "shift-pageup": "pdf_reader::PreviousPage",
+      "shift-pagedown": "pdf_reader::NextPage",
+      "up": "pdf_reader::ScrollUp",
+      "down": "pdf_reader::ScrollDown",
+      "left": "pdf_reader::PreviousPage",
+      "right": "pdf_reader::NextPage",
+      "ctrl-home": "pdf_reader::ScrollToStart",
+      "ctrl-end": "pdf_reader::ScrollToEnd"
+    },
+  },
+  {
+    "context": "ExcelReader",
+    "bindings": {
+      "ctrl-k r": "editor::RevealInFileManager",
+    },
+  },
+  {
+    "context": "EpubReader",
+    "bindings": {
+      "ctrl-=": "epub_reader::IncreaseFontSize",
+      "ctrl-+": "epub_reader::IncreaseFontSize",
+      "ctrl--": "epub_reader::DecreaseFontSize",
+      "ctrl-0": "epub_reader::ResetFontSize",
+      "ctrl-t": "epub_reader::ToggleTableOfContents",
+      "ctrl-k r": "editor::RevealInFileManager",
+      "ctrl-left": "epub_reader::PreviousChapter",
+      "ctrl-right": "epub_reader::NextChapter",
+      "pageup": "epub_reader::ScrollPageUp",
+      "pagedown": "epub_reader::ScrollPageDown",
+      "up": "epub_reader::ScrollUp",
+      "down": "epub_reader::ScrollDown",
+      "ctrl-home": "epub_reader::ScrollToStart",
+      "ctrl-end": "epub_reader::ScrollToEnd"
+    },
+  },
+  {
+    "context": "WordReader",
+    "bindings": {
+      "ctrl-=": "word_reader::IncreaseFontSize",
+      "ctrl-+": "word_reader::IncreaseFontSize",
+      "ctrl--": "word_reader::DecreaseFontSize",
+      "ctrl-0": "word_reader::ResetFontSize",
+      "ctrl-k r": "editor::RevealInFileManager",
+      "pageup": "word_reader::ScrollPageUp",
+      "pagedown": "word_reader::ScrollPageDown",
+      "up": "word_reader::ScrollUp",
+      "down": "word_reader::ScrollDown",
+      "ctrl-home": "word_reader::ScrollToStart",
+      "ctrl-end": "word_reader::ScrollToEnd"
+    },
+  },
+  {
+    "context": "CadReader",
+    "bindings": {
+      "ctrl-=": "cad_reader::ZoomIn",
+      "ctrl-+": "cad_reader::ZoomIn",
+      "ctrl--": "cad_reader::ZoomOut",
+      "ctrl-0": "cad_reader::FitDrawing",
+      "ctrl-1": "cad_reader::ZoomToActualSize",
+      "ctrl-shift-l": "cad_reader::ToggleLayers",
+      "ctrl-shift-e": "cad_reader::OpenAsText",
+      "ctrl-k r": "editor::RevealInFileManager"
+    },
+  },
+  {
     "context": "RunModal",
     "bindings": {
       "alt-1": "new_process_modal::ActivateTaskTab",
@@ -1701,37 +1798,15 @@
     },
   },
   {
-    "context": "TableView",
+    // The grid's own bindings must not shadow the inline cell editor's, hence `!Editor`.
+    "context": "TableView && !Editor",
     "bindings": {
       "up": ["tabular_data::MoveFocusedCell", { "direction": "up" }],
       "down": ["tabular_data::MoveFocusedCell", { "direction": "down" }],
       "left": ["tabular_data::MoveFocusedCell", { "direction": "left" }],
       "right": ["tabular_data::MoveFocusedCell", { "direction": "right" }],
-      "pageup": ["tabular_data::MoveFocusedCell", { "direction": "up", "unit": "page" }],
-      "pagedown": ["tabular_data::MoveFocusedCell", { "direction": "down", "unit": "page" }],
-      "home": ["tabular_data::MoveFocusedCell", { "direction": "left", "unit": "edge" }],
-      "end": ["tabular_data::MoveFocusedCell", { "direction": "right", "unit": "edge" }],
-      "ctrl-up": ["tabular_data::MoveFocusedCell", { "direction": "up", "unit": "edge" }],
-      "ctrl-down": ["tabular_data::MoveFocusedCell", { "direction": "down", "unit": "edge" }],
-      "ctrl-left": ["tabular_data::MoveFocusedCell", { "direction": "left", "unit": "edge" }],
-      "ctrl-right": ["tabular_data::MoveFocusedCell", { "direction": "right", "unit": "edge" }],
-      "ctrl-home": ["tabular_data::MoveFocusedCell", { "direction": "up", "unit": "edge" }],
-      "ctrl-end": ["tabular_data::MoveFocusedCell", { "direction": "down", "unit": "edge" }],
-      "shift-up": ["tabular_data::ExtendSelection", { "direction": "up" }],
-      "shift-down": ["tabular_data::ExtendSelection", { "direction": "down" }],
-      "shift-left": ["tabular_data::ExtendSelection", { "direction": "left" }],
-      "shift-right": ["tabular_data::ExtendSelection", { "direction": "right" }],
-      "shift-pageup": ["tabular_data::ExtendSelection", { "direction": "up", "unit": "page" }],
-      "shift-pagedown": ["tabular_data::ExtendSelection", { "direction": "down", "unit": "page" }],
-      "shift-home": ["tabular_data::ExtendSelection", { "direction": "left", "unit": "edge" }],
-      "shift-end": ["tabular_data::ExtendSelection", { "direction": "right", "unit": "edge" }],
-      "ctrl-shift-up": ["tabular_data::ExtendSelection", { "direction": "up", "unit": "edge" }],
-      "ctrl-shift-down": ["tabular_data::ExtendSelection", { "direction": "down", "unit": "edge" }],
-      "ctrl-shift-left": ["tabular_data::ExtendSelection", { "direction": "left", "unit": "edge" }],
-      "ctrl-shift-right": ["tabular_data::ExtendSelection", { "direction": "right", "unit": "edge" }],
-      "ctrl-shift-home": ["tabular_data::ExtendSelection", { "direction": "up", "unit": "edge" }],
-      "ctrl-shift-end": ["tabular_data::ExtendSelection", { "direction": "down", "unit": "edge" }],
-      "escape": "tabular_data::ClearSelection",
+      "enter": "tabular_data::EditCell",
+      "f2": "tabular_data::EditCell",
     },
   },
 ]

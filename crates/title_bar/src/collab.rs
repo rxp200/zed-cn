@@ -5,8 +5,8 @@ use call::{ActiveCall, Room};
 use channel::ChannelStore;
 use client::{User, proto::PeerId};
 use gpui::{
-    AnyElement, Empty, Hsla, IntoElement, MouseButton, PathBuilder, ScreenCaptureSource, Styled,
-    TaskExt, WeakEntity, canvas, point,
+    AnyElement, Empty, Hsla, IntoElement, MouseButton, Path, ScreenCaptureSource, Styled, TaskExt,
+    WeakEntity, canvas, point,
 };
 use gpui::{App, Task, Window};
 use icons::IconName;
@@ -123,21 +123,18 @@ fn render_color_ribbon(color: Hsla) -> impl Element {
             let height = bounds.size.height;
             let horizontal_offset = height;
             let vertical_offset = height / 2.0;
-            let mut builder = PathBuilder::fill();
-            builder.move_to(bounds.bottom_left());
-            builder.curve_to(
+            let mut path = Path::new(bounds.bottom_left());
+            path.curve_to(
                 bounds.origin + point(horizontal_offset, vertical_offset),
                 bounds.origin + point(px(0.0), vertical_offset),
             );
-            builder.line_to(bounds.top_right() + point(-horizontal_offset, vertical_offset));
-            builder.curve_to(
+            path.line_to(bounds.top_right() + point(-horizontal_offset, vertical_offset));
+            path.curve_to(
                 bounds.bottom_right(),
                 bounds.top_right() + point(px(0.0), vertical_offset),
             );
-            builder.close();
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
-            }
+            path.line_to(bounds.bottom_left());
+            window.paint_path(path, color);
         },
     )
     .h_1()
@@ -244,7 +241,7 @@ impl TitleBar {
                                 .occlude()
                                 .tooltip({
                                     let login = collaborator.user.username.clone();
-                                    Tooltip::text(format!("Follow {login}"))
+                                    Tooltip::text(i18n::t!("1095bd5ec81dbac8", login = login))
                                 }),
                         )
                     }))
@@ -399,7 +396,7 @@ impl TitleBar {
                     .gap_1()
                     .child(
                         IconButton::new("leave-call", IconName::Exit)
-                            .tooltip(Tooltip::text("Leave Call"))
+                            .tooltip(Tooltip::text(i18n::t!("3446876b684782f8")))
                             .icon_size(IconSize::Small)
                             .on_click(move |_, _window, cx| {
                                 ActiveCall::global(cx)
@@ -440,7 +437,10 @@ impl TitleBar {
                                 h_flex()
                                     .gap_4()
                                     .justify_between()
-                                    .child(Label::new(format!("Connection: {quality_label}")))
+                                    .child(Label::new(i18n::t!(
+                                        "0143dd4387560631",
+                                        quality_label = quality_label
+                                    )))
                                     .when(has_key_binding, |this| this.child(key_binding)),
                             )
                             .child(
@@ -448,8 +448,8 @@ impl TitleBar {
                                     .gap_0p5()
                                     .child(stat_row("Latency", latency))
                                     .child(stat_row("Jitter", jitter))
-                                    .child(stat_row("Packet loss", packet_loss))
-                                    .child(stat_row("Input lag", input_lag)),
+                                    .child(stat_row(i18n::t!("37772187ab854191"), packet_loss))
+                                    .child(stat_row(i18n::t!("71431fb005dfb3d2"), input_lag)),
                             )
                             .into_any_element()
                     }))
@@ -477,10 +477,10 @@ impl TitleBar {
                                     cx,
                                 )
                             } else {
-                                Tooltip::simple("Unmute Microphone", cx)
+                                Tooltip::simple(i18n::t!("1764712907a21517"), cx)
                             }
                         } else {
-                            Tooltip::simple("Mute Microphone", cx)
+                            Tooltip::simple(i18n::t!("5bc000c230bf355f"), cx)
                         }
                     })
                     .icon_size(IconSize::Small)
@@ -506,7 +506,7 @@ impl TitleBar {
                         let label = "Unmute Audio";
 
                         if !muted_by_user {
-                            Tooltip::with_meta(label, None, "Microphone will be unmuted", cx)
+                            Tooltip::with_meta(label, None, i18n::t!("ca7645940904bdc9"), cx)
                         } else {
                             Tooltip::simple(label, cx)
                         }
@@ -514,7 +514,7 @@ impl TitleBar {
                         let label = "Mute Audio";
 
                         if !muted_by_user {
-                            Tooltip::with_meta(label, None, "Microphone will be muted", cx)
+                            Tooltip::with_meta(label, None, i18n::t!("cab1c7059bd77e3a"), cx)
                         } else {
                             Tooltip::simple(label, cx)
                         }

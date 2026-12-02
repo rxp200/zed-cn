@@ -432,36 +432,42 @@ impl StickyHeaders {
         let line_height = layout.position_map.line_height;
 
         for line in self.lines.iter_mut().rev() {
-            window.paint_layer(|window| {
-                let gutter_bounds = Bounds::new(
+            window.paint_layer(
+                Bounds::new(
                     layout.gutter_hitbox.origin + point(Pixels::ZERO, line.offset),
-                    size(layout.gutter_hitbox.size.width, line_height),
-                );
-                window.paint_quad(fill(gutter_bounds, self.gutter_background));
+                    size(line.hitbox.size.width, line_height),
+                ),
+                |window| {
+                    let gutter_bounds = Bounds::new(
+                        layout.gutter_hitbox.origin + point(Pixels::ZERO, line.offset),
+                        size(layout.gutter_hitbox.size.width, line_height),
+                    );
+                    window.paint_quad(fill(gutter_bounds, self.gutter_background));
 
-                let text_bounds = Bounds::new(
-                    layout.position_map.text_hitbox.origin + point(Pixels::ZERO, line.offset),
-                    size(line.available_text_width, line_height),
-                );
-                window.paint_quad(fill(text_bounds, self.content_background));
+                    let text_bounds = Bounds::new(
+                        layout.position_map.text_hitbox.origin + point(Pixels::ZERO, line.offset),
+                        size(line.available_text_width, line_height),
+                    );
+                    window.paint_quad(fill(text_bounds, self.content_background));
 
-                if line.hitbox.is_hovered(window) {
-                    let hover_overlay = cx.theme().colors().panel_overlay_hover;
-                    window.paint_quad(fill(gutter_bounds, hover_overlay));
-                    window.paint_quad(fill(text_bounds, hover_overlay));
-                }
+                    if line.hitbox.is_hovered(window) {
+                        let hover_overlay = cx.theme().colors().panel_overlay_hover;
+                        window.paint_quad(fill(gutter_bounds, hover_overlay));
+                        window.paint_quad(fill(text_bounds, hover_overlay));
+                    }
 
-                line.paint(
-                    layout,
-                    self.gutter_right_padding,
-                    line.available_text_width,
-                    layout.content_origin,
-                    line_height,
-                    whitespace_setting,
-                    window,
-                    cx,
-                );
-            });
+                    line.paint(
+                        layout,
+                        self.gutter_right_padding,
+                        line.available_text_width,
+                        layout.content_origin,
+                        line_height,
+                        whitespace_setting,
+                        window,
+                        cx,
+                    );
+                },
+            );
 
             window.set_cursor_style(CursorStyle::IBeam, &line.hitbox);
         }
@@ -870,7 +876,7 @@ pub(crate) fn render_buffer_header(
                                             )
                                             .tooltip(move |_, cx| {
                                                 Tooltip::with_meta(
-                                                    "Open File",
+                                                    i18n::t!("4c8a4e3da39e5c2a"),
                                                     None,
                                                     full_path.clone(),
                                                     cx,
@@ -938,19 +944,23 @@ pub(crate) fn render_buffer_header(
                                 })
                                 .when(show_open_file_button, |this| {
                                     this.child(
-                                        Button::new("open-file-button", "Open File")
-                                            .style(ButtonStyle::OutlinedCustom(
-                                                cx.theme().colors().border.opacity(0.6),
+                                        Button::new(
+                                            "open-file-button",
+                                            i18n::t!("4c8a4e3da39e5c2a"),
+                                        )
+                                        .style(ButtonStyle::OutlinedCustom(
+                                            cx.theme().colors().border.opacity(0.6),
+                                        ))
+                                        .layer(ui::ElevationIndex::ElevatedSurface)
+                                        .when(is_selected, |this| {
+                                            this.key_binding(KeyBinding::for_action_in(
+                                                &OpenExcerpts,
+                                                &focus_handle,
+                                                cx,
                                             ))
-                                            .layer(ui::ElevationIndex::ElevatedSurface)
-                                            .when(is_selected, |this| {
-                                                this.key_binding(KeyBinding::for_action_in(
-                                                    &OpenExcerpts,
-                                                    &focus_handle,
-                                                    cx,
-                                                ))
-                                            })
-                                            .on_click(window.listener_for(editor, {
+                                        })
+                                        .on_click(
+                                            window.listener_for(editor, {
                                                 let jump_data = jump_data.clone();
                                                 move |editor, e: &ClickEvent, window, cx| {
                                                     editor.open_excerpts_common(
@@ -960,7 +970,8 @@ pub(crate) fn render_buffer_header(
                                                         cx,
                                                     );
                                                 }
-                                            })),
+                                            }),
+                                        ),
                                     )
                                 }),
                         )
@@ -1030,7 +1041,7 @@ pub(crate) fn render_buffer_header(
                     menu = menu
                         .when_some(abs_path, |menu, abs_path| {
                             menu.entry(
-                                "Copy Path",
+                                i18n::t!("b97c49acb93028ec"),
                                 Some(Box::new(zed_actions::workspace::CopyPath)),
                                 window.handler_for(&editor, move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1041,7 +1052,7 @@ pub(crate) fn render_buffer_header(
                         })
                         .when_some(relative_path, |menu, relative_path| {
                             menu.entry(
-                                "Copy Relative Path",
+                                i18n::t!("02bcdbc5a1453cb0"),
                                 Some(Box::new(zed_actions::workspace::CopyRelativePath)),
                                 window.handler_for(&editor, move |_, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(
@@ -1056,7 +1067,7 @@ pub(crate) fn render_buffer_header(
                         )
                         .when_some(reveal_in_project_panel, |menu, entry_id| {
                             menu.entry(
-                                "Reveal In Project Panel",
+                                i18n::t!("8ab39adcd02f4d5b"),
                                 Some(Box::new(RevealInProjectPanel::default())),
                                 window.handler_for(&editor, move |editor, _, cx| {
                                     if let Some(project) = &mut editor.project {
@@ -1069,7 +1080,7 @@ pub(crate) fn render_buffer_header(
                         })
                         .when_some(parent_abs_path, |menu, parent_abs_path| {
                             menu.entry(
-                                "Open in Terminal",
+                                i18n::t!("a04c3bc562c5f568"),
                                 Some(Box::new(OpenInTerminal)),
                                 window.handler_for(&editor, move |_, window, cx| {
                                     window.dispatch_action(

@@ -3,12 +3,11 @@ mod icon_decoration;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
 
 pub use decorated_icon::*;
 use gpui::{
     AnimationElement, AnyElement, Hsla, ImgResourceLoader, IntoElement, Rems, Resource,
-    TimedTransformation, Transformation, img, svg,
+    Transformation, img, svg,
 };
 pub use icon_decoration::*;
 pub use icons::*;
@@ -152,7 +151,6 @@ pub struct Icon {
     group_hover_color: Option<Color>,
     size: Rems,
     transformation: Transformation,
-    rotation_period: Option<Duration>,
 }
 
 impl Icon {
@@ -163,7 +161,6 @@ impl Icon {
             group_hover_color: None,
             size: IconSize::default().rems(),
             transformation: Transformation::default(),
-            rotation_period: None,
         }
     }
 
@@ -183,7 +180,6 @@ impl Icon {
             group_hover_color: None,
             size: IconSize::default().rems(),
             transformation: Transformation::default(),
-            rotation_period: None,
         }
     }
 
@@ -194,7 +190,6 @@ impl Icon {
             group_hover_color: None,
             size: IconSize::default().rems(),
             transformation: Transformation::default(),
-            rotation_period: None,
         }
     }
 
@@ -237,12 +232,6 @@ impl Transformable for Icon {
         self.transformation = transformation;
         self
     }
-
-    /// Has no effect on icons loaded from raster image files.
-    fn animate_rotation(mut self, period: Duration) -> Self {
-        self.rotation_period = Some(period);
-        self
-    }
 }
 
 impl RenderOnce for Icon {
@@ -262,12 +251,6 @@ impl RenderOnce for Icon {
         let group_hover_color = self.group_hover_color.map(|color| color.color(cx));
 
         svg.with_transformation(self.transformation)
-            .when_some(self.rotation_period, |svg, period| {
-                svg.with_timed_transformation(TimedTransformation::rotation(
-                    period,
-                    self.transformation,
-                ))
-            })
             .size(self.size)
             .flex_none()
             .text_color(color)
@@ -322,15 +305,29 @@ impl RenderOnce for IconWithIndicator {
             .relative()
             .child(self.icon)
             .when_some(self.indicator, |this, indicator| {
+                let content_sized = indicator.is_custom();
                 this.child(
                     div()
                         .absolute()
-                        .size_2p5()
-                        .border_2()
-                        .border_color(indicator_border_color)
                         .rounded_full()
-                        .bottom_neg_0p5()
-                        .right_neg_0p5()
+                        .border_color(indicator_border_color)
+                        // A custom indicator supplies its own content, so it
+                        // gets a content-sized pill; anchored inside the icon so
+                        // the status-bar overflow clip cannot cut its border.
+                        .when(content_sized, |badge| {
+                            badge
+                                .bottom_0()
+                                .right_0()
+                                .h_3p5()
+                                .min_w_3p5()
+                                .p_px()
+                                .border_1()
+                                .items_center()
+                                .justify_center()
+                        })
+                        .when(!content_sized, |badge| {
+                            badge.bottom_neg_0p5().right_neg_0p5().size_2p5().border_2()
+                        })
                         .child(indicator),
                 )
             })

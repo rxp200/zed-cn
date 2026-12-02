@@ -7,6 +7,9 @@ pub mod connection_manager;
 pub mod context_server_store;
 pub mod debounced_delay;
 pub mod debugger;
+pub mod epub;
+pub mod file_download;
+pub mod file_transfer;
 pub mod git_store;
 pub mod image_store;
 pub mod lsp_command;
@@ -41,7 +44,7 @@ use crate::{
     git_store::GitStore,
     lsp_store::{SymbolLocation, log_store::LogKind},
     project_search::SearchResultsHandle,
-    trusted_worktrees::{PathTrust, TrustedWorktrees},
+    trusted_worktrees::{PathTrust, RemoteHostLocation, TrustedWorktrees},
     worktree_store::WorktreeIdCounter,
 };
 pub use agent_registry_store::{AgentRegistryStore, RegistryAgent};
@@ -50,7 +53,7 @@ pub use git_store::{
     ConflictRegion, ConflictSet, ConflictSetSnapshot, ConflictSetUpdate,
     git_traversal::{ChildEntriesGitIter, GitEntry, GitEntryRef, GitTraversal},
     is_submodule_git_dir, linked_worktree_short_name, repo_identity_path,
-    worktrees_directory_for_repo,
+    repo_identity_path_if_local, worktrees_directory_for_repo,
 };
 pub use manifest_tree::ManifestTree;
 pub use project_search::{Search, SearchResults};
@@ -81,7 +84,10 @@ pub use environment::ProjectEnvironment;
 
 use futures::{
     StreamExt,
-    channel::mpsc::{self, UnboundedReceiver},
+    channel::{
+        mpsc::{self, UnboundedReceiver},
+        oneshot,
+    },
     future::try_join_all,
 };
 pub use image_store::{ImageItem, ImageStore};
@@ -89,8 +95,8 @@ use image_store::{ImageItemEvent, ImageStoreEvent};
 
 use ::git::{blame::Blame, status::FileStatus};
 use gpui::{
-    App, AppContext, AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, Hsla, SharedString,
-    Task, TaskExt, WeakEntity, Window,
+    App, AppContext, AsyncApp, BorrowAppContext, Context, Entity, EventEmitter, FutureExt as _,
+    Hsla, SharedString, Task, TaskExt, WeakEntity, Window,
 };
 use language::{
     Buffer, BufferEditSource, BufferEvent, Capability, CodeLabel, CursorShape, DiskState, Language,
@@ -113,7 +119,10 @@ pub use prettier_store::PrettierStore;
 use project_settings::{ProjectSettings, SettingsObserver, SettingsObserverEvent};
 #[cfg(target_os = "windows")]
 use remote::wsl_path_to_windows_path;
-use remote::{RemoteClient, RemoteConnectionIdentity, RemoteConnectionOptions};
+use remote::{
+    RemoteClient, RemoteConnectionIdentity, RemoteConnectionOptions, remote_connection_identity,
+    same_remote_connection_identity,
+};
 use rpc::{
     AnyProtoClient, ErrorCode,
     proto::{LanguageServerPromptResponse, REMOTE_SERVER_PROJECT_ID},
@@ -212,10 +221,88 @@ pub enum OpenedBufferEvent {
     Err(BufferId, Arc<anyhow::Error>),
 }
 
-#[derive(Debug, Clone)]
-pub enum ProjectHost<'a> {
-    Local,
-    Remote(&'a RemoteConnectionOptions),
+pub const DOCUMENT_CHUNK_SIZE: usize = 1024 * 1024;
+
+pub fn document_file_size_limit(extension: &str) -> Option<u64> {
+    match extension.to_ascii_lowercase().as_str() {
+        "stl" | "obj" | "ply" => Some(128 * 1024 * 1024),
+        "pdf" | "epub" => Some(512 * 1024 * 1024),
+        "xlsx" | "xlsm" | "xlsb" => Some(256 * 1024 * 1024),
+        "xls" | "ods" => Some(64 * 1024 * 1024),
+        // ASCII DXF is a verbose text format, so even a large drawing stays
+        // well under this cap. DWG is compressed, but decoding it materializes
+        // the whole object table (roughly 16 times the file size on the
+        // drawings measured so far), so it shares the same cap.
+        "dxf" | "dwg" => Some(64 * 1024 * 1024),
+        // STEP assemblies routinely exceed the plain mesh cap while remaining
+        // far below the parser's own budgets.
+        "step" | "stp" => Some(256 * 1024 * 1024),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod document_loading_tests {
+    use super::*;
+
+    #[test]
+    fn document_chunk_bounds() {
+        let size = DOCUMENT_CHUNK_SIZE as u64 + 3;
+        assert!(validate_document_chunk(0, 0, size, DOCUMENT_CHUNK_SIZE, size).is_ok());
+        assert!(validate_document_chunk(DOCUMENT_CHUNK_SIZE as u64, size, size, 3, size).is_ok());
+        assert!(validate_document_chunk(0, 0, 0, 0, size).is_ok());
+        assert!(validate_document_chunk(0, 0, size, 0, size).is_err());
+        assert!(validate_document_chunk(0, 0, size, DOCUMENT_CHUNK_SIZE + 1, size).is_err());
+        assert!(validate_document_chunk(size + 1, size, size, 0, size).is_err());
+        assert!(validate_document_chunk(1, size + 1, size, DOCUMENT_CHUNK_SIZE, size).is_err());
+        assert!(validate_document_chunk(0, 0, size, DOCUMENT_CHUNK_SIZE, size - 1).is_err());
+    }
+
+    #[test]
+    fn document_formats_and_size_limits() {
+        for extension in [
+            "pdf", "EPUB", "xlsx", "xlsm", "xlsb", "xls", "ods", "DXF", "DWG", "step", "STP",
+        ] {
+            assert!(document_file_size_limit(extension).is_some());
+        }
+        assert!(document_file_size_limit("txt").is_none());
+    }
+}
+
+/// Reports `(bytes transferred, total bytes)` while a previewable document is
+/// being read, so callers can show transfer progress in the open tab.
+pub type DocumentLoadProgress = Box<dyn FnMut(&mut App, u64, u64) + 'static>;
+
+/// Where the bytes of a previewable document are read from.
+enum DocumentLoadRoute {
+    Local(Entity<Worktree>),
+    Remote {
+        worktree: Entity<Worktree>,
+        client: AnyProtoClient,
+    },
+}
+
+fn validate_document_chunk(
+    offset: u64,
+    expected_size: u64,
+    total_size: u64,
+    chunk_size: usize,
+    limit: u64,
+) -> Result<()> {
+    anyhow::ensure!(total_size <= limit, "document is too large to preview");
+    anyhow::ensure!(
+        offset == 0 || expected_size == total_size,
+        "document changed while loading"
+    );
+    anyhow::ensure!(
+        offset <= total_size && chunk_size <= DOCUMENT_CHUNK_SIZE,
+        "invalid document chunk"
+    );
+    anyhow::ensure!(
+        chunk_size as u64 == (total_size - offset).min(DOCUMENT_CHUNK_SIZE as u64),
+        "incomplete document chunk"
+    );
+    Ok(())
 }
 
 /// Semantics-aware entity that is relevant to one or more [`Worktree`] with the files.
@@ -262,7 +349,8 @@ pub struct Project {
     settings_observer: Entity<SettingsObserver>,
     toolchain_store: Option<Entity<ToolchainStore>>,
     agent_location: Option<AgentLocation>,
-    downloading_files: Arc<Mutex<HashMap<(WorktreeId, String), DownloadingFile>>>,
+    file_transfers: Option<Entity<file_transfer::FileTransfers>>,
+    downloading_files: Arc<Mutex<HashMap<(WorktreeId, String, u64), DownloadingFile>>>,
     last_worktree_paths: WorktreePaths,
 }
 
@@ -270,7 +358,32 @@ struct DownloadingFile {
     destination_path: PathBuf,
     chunks: Vec<u8>,
     total_size: u64,
-    file_id: Option<u64>, // Set when we receive the State message
+    file_id: Option<u64>,
+    progress: file_transfer::TransferHandle,
+    completion: oneshot::Sender<Result<()>>,
+}
+
+impl DownloadingFile {
+    async fn write(self) {
+        let result = async {
+            anyhow::ensure!(
+                self.chunks.len() as u64 == self.total_size,
+                i18n::t!("f149bf73e30550ce")
+            );
+            if let Some(parent) = self.destination_path.parent() {
+                smol::fs::create_dir_all(parent)
+                    .await
+                    .with_context(|| i18n::t_args!("82f83796064558c7", parent.display()))?;
+            }
+            smol::fs::write(&self.destination_path, &self.chunks)
+                .await
+                .with_context(|| i18n::t_args!("ca501ea4078e56a6", self.destination_path.display()))
+        }
+        .await;
+        if let Err(result) = self.completion.send(result) {
+            result.log_err();
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -437,6 +550,10 @@ pub enum Event {
         server_id: Option<LanguageServerId>,
     },
     RevealInProjectPanel(ProjectEntryId),
+    /// Reveal an absolute host path in the project panel, loading entries on
+    /// demand when they are not scanned yet (e.g. in shallowly scanned
+    /// terminal workspaces).
+    RevealPathInProjectPanel(PathBuf),
     SnippetEdit(BufferId, Vec<(lsp::Range, Snippet)>),
     ExpandedAllForEntry(WorktreeId, ProjectEntryId),
     EntryRenamed {
@@ -1128,22 +1245,11 @@ impl DirectoryLister {
         project
             .visible_worktrees(cx)
             .next()
-            .map(|worktree| {
-                let worktree = worktree.read(cx);
-                let abs_path = worktree.abs_path();
-                let directory = if worktree.root_entry().is_some_and(|entry| entry.is_file()) {
-                    path_style.parent(&abs_path).unwrap_or(&abs_path)
-                } else {
-                    &abs_path
-                };
-                directory.to_string_lossy().into_owned()
-            })
+            .map(|worktree| worktree.read(cx).abs_path().to_string_lossy().into_owned())
             .or_else(|| std::env::home_dir().map(|dir| dir.to_string_lossy().into_owned()))
-            .map(|mut query| {
-                if !query.ends_with(path_style.separators_ch()) {
-                    query.push_str(path_style.primary_separator());
-                }
-                query
+            .map(|mut s| {
+                s.push_str(path_style.primary_separator());
+                s
             })
             .unwrap_or_else(|| {
                 if path_style.is_windows() {
@@ -1498,6 +1604,7 @@ impl Project {
                 search_excluded_history: Self::new_search_history(),
 
                 toolchain_store: Some(toolchain_store),
+                file_transfers: None,
 
                 agent_location: None,
                 downloading_files: Default::default(),
@@ -1522,13 +1629,14 @@ impl Project {
                 .detach();
             let snippets = SnippetProvider::new(fs.clone(), BTreeSet::from_iter([]), cx);
 
-            let (remote_proto, path_style, remote_host) = remote.read_with(cx, |remote, _| {
-                (
-                    remote.proto_client(),
-                    remote.path_style(),
-                    remote.connection_options().identity().into_owned(),
-                )
-            });
+            let (remote_proto, path_style, connection_options) =
+                remote.read_with(cx, |remote, _| {
+                    (
+                        remote.proto_client(),
+                        remote.path_style(),
+                        remote.connection_options(),
+                    )
+                });
             let worktree_store = cx.new(|cx| {
                 WorktreeStore::remote(
                     false,
@@ -1544,7 +1652,7 @@ impl Project {
             if init_worktree_trust {
                 trusted_worktrees::track_worktree_trust(
                     worktree_store.clone(),
-                    Some(remote_host),
+                    Some(RemoteHostLocation::from(connection_options)),
                     None,
                     Some((remote_proto.clone(), ProjectId(REMOTE_SERVER_PROJECT_ID))),
                     cx,
@@ -1741,6 +1849,7 @@ impl Project {
                 search_excluded_history: Self::new_search_history(),
 
                 toolchain_store: Some(toolchain_store),
+                file_transfers: None,
                 agent_location: None,
                 downloading_files: Default::default(),
                 last_worktree_paths: WorktreePaths::default(),
@@ -2032,6 +2141,7 @@ impl Project {
                 environment,
                 remotely_created_models: Arc::new(Mutex::new(RemotelyCreatedModels::default())),
                 toolchain_store: None,
+                file_transfers: None,
                 agent_location: None,
                 downloading_files: Default::default(),
                 last_worktree_paths: WorktreePaths::default(),
@@ -2322,6 +2432,14 @@ impl Project {
     }
 
     #[inline]
+    /// Sets the scan-depth override applied to subsequently created remote
+    /// worktrees. Terminal workspaces use this to avoid indexing the entire
+    /// remote home directory eagerly.
+    pub fn set_scan_depth_override(&self, depth: Option<u32>, cx: &mut App) {
+        self.worktree_store
+            .update(cx, |store, _| store.set_scan_depth_override(depth));
+    }
+
     pub fn worktree_store(&self) -> Entity<WorktreeStore> {
         self.worktree_store.clone()
     }
@@ -2352,9 +2470,181 @@ impl Project {
         self.collab_client.clone()
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn set_remote_client_for_test(
+        &mut self,
+        client: Entity<RemoteClient>,
+        cx: &mut Context<Self>,
+    ) {
+        self.remote_client = Some(client);
+        cx.notify();
+    }
+
     #[inline]
     pub fn remote_client(&self) -> Option<Entity<RemoteClient>> {
         self.remote_client.clone()
+    }
+
+    pub fn supports_hosted_terminals(&self, cx: &App) -> bool {
+        self.remote_client.as_ref().is_some_and(|client| {
+            client.read(cx).supports_hosted_terminals() && self.supports_terminal(cx)
+        })
+    }
+
+    /// The root that scopes this project's hosted terminals.
+    ///
+    /// A Remote Server stores this same root as the scope of every session the
+    /// project creates, so a shell started in a subdirectory of the worktree is
+    /// still listed and re-attached here. Both sides derive it from the first
+    /// worktree, which keeps sessions of the project's other folders together
+    /// while excluding another project's sessions.
+    pub fn hosted_terminal_root(&self, cx: &App) -> Option<String> {
+        self.worktrees(cx)
+            .next()
+            .map(|worktree| worktree.read(cx).abs_path().display().to_string())
+    }
+
+    pub fn supports_temporary_files(&self, cx: &App) -> bool {
+        self.remote_client
+            .as_ref()
+            .is_some_and(|client| client.read(cx).supports_temporary_files())
+    }
+
+    pub fn supports_create_remote_directory(&self, cx: &App) -> bool {
+        self.remote_client
+            .as_ref()
+            .is_some_and(|client| client.read(cx).supports_create_remote_directory())
+    }
+
+    /// Creates a directory at an arbitrary path on the remote host, outside of
+    /// any worktree. This changes wire semantics, so it requires a server that
+    /// advertised the capability; callers must check
+    /// [`Self::supports_create_remote_directory`] first.
+    ///
+    /// Returns the path reported by the server, which may be canonicalized
+    /// (symlinks resolved), so callers should use it instead of the input.
+    pub fn create_remote_directory(&self, path: String, cx: &App) -> Task<Result<String>> {
+        let Some(remote_client) = &self.remote_client else {
+            return Task::ready(Err(anyhow!("project is not connected to a remote server")));
+        };
+        if !remote_client.read(cx).supports_create_remote_directory() {
+            return Task::ready(Err(anyhow!(
+                "remote server does not support creating directories"
+            )));
+        }
+
+        let request = remote_client
+            .read(cx)
+            .proto_client()
+            .request(proto::CreateRemoteDirectory { path });
+        cx.spawn(async move |_| {
+            let response = request.await?;
+            Ok(response.path)
+        })
+    }
+
+    /// Whether files dropped into this project can be uploaded in chunks. This
+    /// changes wire semantics, so it requires a server that advertised the
+    /// upload capability as well as an explicit Zed CN SSH connection, never
+    /// the application version alone.
+    pub fn supports_remote_chunked_uploads(&self, cx: &App) -> bool {
+        self.remote_client.as_ref().is_some_and(|client| {
+            let client = client.read(cx);
+            client.supports_upload_chunks()
+        })
+    }
+
+    /// Whether files downloaded from this project can be pulled in chunks. This
+    /// changes wire semantics, so it requires a server that advertised the
+    /// download capability as well as an explicit Zed CN SSH connection, never
+    /// the application version alone.
+    pub fn supports_remote_chunked_downloads(&self, cx: &App) -> bool {
+        self.remote_client.as_ref().is_some_and(|client| {
+            let client = client.read(cx);
+            client.supports_download_chunks()
+        })
+    }
+
+    /// Whether a directory selected for download can be enumerated on the
+    /// remote server. This changes wire semantics, so it requires a server that
+    /// advertised the listing capability; official and older servers keep
+    /// enumerating the worktree snapshot instead.
+    pub fn supports_remote_worktree_file_listing(&self, cx: &App) -> bool {
+        self.remote_client.as_ref().is_some_and(|client| {
+            let client = client.read(cx);
+            client.supports_list_worktree_files()
+        })
+    }
+
+    /// Lists one page of the regular files below a remote worktree directory.
+    ///
+    /// The paths are worktree-relative and only regular files are returned, so
+    /// gitignored directories that the worktree scanner leaves unloaded are
+    /// still covered.
+    pub fn list_remote_worktree_files(
+        &mut self,
+        worktree_id: WorktreeId,
+        root: Arc<RelPath>,
+        cursor: Option<Arc<RelPath>>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<file_download::WorktreeFilePage>> {
+        let Some(remote_client) = &self.remote_client else {
+            return Task::ready(Err(anyhow!("not a remote project")));
+        };
+        let proto_client = remote_client.read(cx).proto_client();
+        cx.background_spawn(async move {
+            file_download::list_files_page(&proto_client, worktree_id, &root, cursor.as_ref()).await
+        })
+    }
+
+    /// Whether a git network operation running on this project's remote server
+    /// can be cancelled from the client. This changes wire semantics, so it
+    /// requires a server that advertised the cancellation capability as well as
+    /// an explicit Zed CN SSH connection, never the application version alone.
+    pub fn supports_remote_git_cancellation(&self, cx: &App) -> bool {
+        self.remote_client.as_ref().is_some_and(|client| {
+            let client = client.read(cx);
+            client.supports_git_operation_cancellation()
+        })
+    }
+
+    /// Whether the host that owns this project's repositories can list the
+    /// commits that a push would send. Local projects always can; a remote
+    /// project needs a server that advertised the push-preview capability, so
+    /// older or official servers are never sent the request.
+    pub fn supports_remote_git_outgoing_commits(&self, cx: &App) -> bool {
+        self.remote_client.as_ref().is_none_or(|client| {
+            let client = client.read(cx);
+            client.supports_git_outgoing_commits()
+        })
+    }
+
+    pub fn create_temporary_file(
+        &self,
+        suggested_name: String,
+        content: Vec<u8>,
+        cx: &App,
+    ) -> Task<Result<PathBuf>> {
+        let Some(remote_client) = &self.remote_client else {
+            return Task::ready(Err(anyhow!("project is not connected to a remote server")));
+        };
+        if !remote_client.read(cx).supports_temporary_files() {
+            return Task::ready(Err(anyhow!(
+                "remote server does not support temporary clipboard files"
+            )));
+        }
+
+        let request = remote_client
+            .read(cx)
+            .proto_client()
+            .request(proto::CreateTemporaryFile {
+                suggested_name,
+                content,
+            });
+        cx.spawn(async move |_| {
+            let response = request.await?;
+            Ok(PathBuf::from(response.path))
+        })
     }
 
     #[inline]
@@ -2430,20 +2720,10 @@ impl Project {
     }
 
     #[inline]
-    pub fn remote_connection_options<'a>(
-        &self,
-        cx: &'a App,
-    ) -> Option<&'a RemoteConnectionOptions> {
+    pub fn remote_connection_options(&self, cx: &App) -> Option<RemoteConnectionOptions> {
         self.remote_client
             .as_ref()
             .map(|remote| remote.read(cx).connection_options())
-    }
-
-    pub fn remote_connection_identity<'a>(
-        &self,
-        cx: &'a App,
-    ) -> Option<RemoteConnectionIdentity<'a>> {
-        self.remote_connection_options(cx).map(|o| o.identity())
     }
 
     /// Reveals the given path in the system file manager.
@@ -2454,11 +2734,11 @@ impl Project {
         #[cfg(target_os = "windows")]
         if let Some(RemoteConnectionOptions::Wsl(wsl_options)) = self.remote_connection_options(cx)
         {
-            let windows_path = wsl_path_to_windows_path(wsl_options, path);
+            let path = path.to_path_buf();
             cx.spawn(async move |_, cx| {
-                windows_path
+                wsl_path_to_windows_path(&wsl_options, &path)
                     .await
-                    .map(|path| cx.update(|cx| cx.reveal_path(&path)))
+                    .map(|windows_path| cx.update(|cx| cx.reveal_path(&windows_path)))
             })
             .detach_and_log_err(cx);
             return;
@@ -2640,14 +2920,15 @@ impl Project {
     #[inline]
     pub fn visibility_for_paths(
         &self,
-        paths: &[impl AsRef<Path>],
+        paths: &[PathBuf],
         exclude_sub_dirs: bool,
         cx: &App,
     ) -> Option<bool> {
         paths
             .iter()
-            .filter_map(|path| self.visibility_for_path(path.as_ref(), exclude_sub_dirs, cx))
+            .map(|path| self.visibility_for_path(path, exclude_sub_dirs, cx))
             .max()
+            .flatten()
     }
 
     pub fn visibility_for_path(
@@ -2662,8 +2943,10 @@ impl Project {
             .filter_map(|worktree| {
                 let worktree = worktree.read(cx);
                 let abs_path = worktree.abs_path();
-                let relative_path = path_style.strip_prefix(path, abs_path.as_ref()).ok()?;
-                let relative_path = RelPath::new(relative_path, path_style).ok()?;
+                let relative_path = path_style
+                    .strip_prefix(path, abs_path.as_ref())
+                    .ok()
+                    .and_then(|path| RelPath::new(path, path_style).ok())?;
                 // Don't exclude the worktree root itself, only actual subdirectories
                 let is_subpath = !relative_path.is_empty();
                 // Gitignored subtrees aren't scanned, so their contents don't
@@ -2682,11 +2965,12 @@ impl Project {
             .max()
     }
 
-    pub fn visibility_for_subpaths(&self, paths: &[impl AsRef<Path>], cx: &App) -> Option<bool> {
+    pub fn visibility_for_subpaths(&self, paths: &[PathBuf], cx: &App) -> Option<bool> {
         paths
             .iter()
-            .filter_map(|path| self.visibility_for_subpath(path.as_ref(), cx))
+            .map(|path| self.visibility_for_subpath(path, cx))
             .max()
+            .flatten()
     }
 
     fn visibility_for_subpath(&self, path: &Path, cx: &App) -> Option<bool> {
@@ -2696,8 +2980,10 @@ impl Project {
             .filter_map(|worktree| {
                 let worktree = worktree.read(cx);
                 let abs_path = worktree.abs_path();
-                let relative_path = path_style.strip_prefix(path, abs_path.as_ref()).ok()?;
-                let relative_path = RelPath::new(relative_path, path_style).ok()?;
+                let relative_path = path_style
+                    .strip_prefix(path, abs_path.as_ref())
+                    .ok()
+                    .and_then(|path| RelPath::new(path, path_style).ok())?;
                 let is_subpath =
                     !relative_path.is_empty() && !worktree.is_path_ignored(&relative_path);
                 is_subpath.then(|| worktree.is_visible())
@@ -3260,6 +3546,7 @@ impl Project {
         path: ProjectPath,
         cx: &mut Context<Self>,
     ) -> Task<Result<(Option<ProjectEntryId>, Entity<Buffer>)>> {
+        log::debug!("[open-debug] opening buffer {:?}", path.path.as_unix_str());
         let task = self.open_buffer(path, cx);
         cx.spawn(async move |_project, cx| {
             let buffer = task.await?;
@@ -3299,6 +3586,262 @@ impl Project {
         }
     }
 
+    /// Reads one chunk of an entry of a Word/OOXML document.
+    ///
+    /// This shares the archive-entry protocol with [`Project::read_epub_entry`]
+    /// but is gated by the office capability, so servers that only know EPUB
+    /// archives keep showing their unsupported notice instead of an empty tab.
+    /// The container itself is never transferred in full.
+    pub fn read_office_entry(
+        &self,
+        path: ProjectPath,
+        entry_path: String,
+        offset: u64,
+        snapshot: Option<(u64, proto::Timestamp)>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<proto::ReadEpubEntryResponse>> {
+        let Some(worktree) = self.worktree_for_id(path.worktree_id, cx) else {
+            return Task::ready(Err(anyhow!("worktree not found")));
+        };
+        let request = proto::ReadEpubEntry {
+            worktree_id: path.worktree_id.to_proto(),
+            path: path.path.as_unix_str().to_owned(),
+            entry_path,
+            offset,
+            expected_size: snapshot.map_or(0, |snapshot| snapshot.0),
+            expected_mtime: snapshot.map(|snapshot| snapshot.1),
+        };
+        if let Some(local) = worktree.read(cx).as_local() {
+            let abs_path = local.absolutize(&path.path);
+            let fs = self.fs.clone();
+            let executor = cx.background_executor().clone();
+            return cx.spawn(async move |_, _| {
+                epub::read_office_entry_chunk(fs, abs_path, request, executor).await
+            });
+        }
+        let Some(client) = self.remote_client.as_ref().filter(|client| {
+            let client = client.read(cx);
+            client.supports_office_entries()
+        }) else {
+            return Task::ready(Err(anyhow!(i18n::t!("05720b24baa5d61e"))));
+        };
+        let client = client.read(cx).proto_client();
+        cx.spawn(async move |_, _| client.request(request).await)
+    }
+
+    pub fn read_epub_entry(
+        &self,
+        path: ProjectPath,
+        entry_path: String,
+        offset: u64,
+        snapshot: Option<(u64, proto::Timestamp)>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<proto::ReadEpubEntryResponse>> {
+        let Some(worktree) = self.worktree_for_id(path.worktree_id, cx) else {
+            return Task::ready(Err(anyhow!("worktree not found")));
+        };
+        let request = proto::ReadEpubEntry {
+            worktree_id: path.worktree_id.to_proto(),
+            path: path.path.as_unix_str().to_owned(),
+            entry_path,
+            offset,
+            expected_size: snapshot.map_or(0, |snapshot| snapshot.0),
+            expected_mtime: snapshot.map(|snapshot| snapshot.1),
+        };
+        if let Some(local) = worktree.read(cx).as_local() {
+            let abs_path = local.absolutize(&path.path);
+            let fs = self.fs.clone();
+            let executor = cx.background_executor().clone();
+            return cx.spawn(async move |_, _| {
+                epub::read_entry_chunk(fs, abs_path, request, executor).await
+            });
+        }
+        let Some(client) = self.remote_client.as_ref().filter(|client| {
+            let client = client.read(cx);
+            client.supports_epub_entries()
+        }) else {
+            return Task::ready(Err(anyhow!(i18n::t!("05720b24baa5d61e"))));
+        };
+        let client = client.read(cx).proto_client();
+        cx.spawn(async move |_, _| client.request(request).await)
+    }
+
+    /// The extension a document preview is dispatched on.
+    ///
+    /// A project path usually carries the file name, but a file opened directly
+    /// from the file manager or the CLI lives in a single-file worktree whose
+    /// root is the file itself: its project path is empty, so the worktree root
+    /// supplies the extension. Directories never qualify, even when their name
+    /// ends in a known extension.
+    pub fn document_extension(&self, path: &ProjectPath, cx: &App) -> Option<String> {
+        if let Some(extension) = path.path.extension() {
+            return Some(extension.to_owned());
+        }
+        if !path.path.is_empty() {
+            return None;
+        }
+        let worktree = self.worktree_for_id(path.worktree_id, cx)?;
+        let worktree = worktree.read(cx);
+        if !worktree.is_single_file() {
+            return None;
+        }
+        worktree
+            .abs_path()
+            .extension()
+            .map(|extension| extension.to_string_lossy().into_owned())
+    }
+
+    /// Resolves how a previewable document is read without touching its bytes.
+    ///
+    /// Callers use this before they open a tab so unsupported formats and
+    /// remote servers that cannot transfer documents fail immediately.
+    fn document_load_route(&self, path: &ProjectPath, cx: &App) -> Result<DocumentLoadRoute> {
+        let extension = self
+            .document_extension(path, cx)
+            .context("unsupported document format")?;
+        anyhow::ensure!(
+            document_file_size_limit(&extension).is_some(),
+            "unsupported document format"
+        );
+        let worktree = self
+            .worktree_for_id(path.worktree_id, cx)
+            .context("worktree not found")?;
+        if worktree.read(cx).is_local() {
+            return Ok(DocumentLoadRoute::Local(worktree));
+        }
+        let extension = extension.to_ascii_lowercase();
+        let is_model = matches!(extension.as_str(), "stl" | "obj" | "ply" | "step" | "stp");
+        let is_cad = matches!(extension.as_str(), "dxf" | "dwg");
+        let Some(client) = self.remote_client.as_ref().filter(|client| {
+            let client = client.read(cx);
+            if is_model {
+                client.supports_model_chunks()
+            } else if is_cad {
+                client.supports_cad_documents()
+            } else {
+                client.supports_document_chunks()
+            }
+        }) else {
+            let message = if is_model {
+                i18n::t!("3eb2f17c6a2710fa")
+            } else if is_cad {
+                i18n::t!("86eb01ea60817189")
+            } else {
+                i18n::t!("05720b24baa5d61e")
+            };
+            return Err(anyhow!(message));
+        };
+        Ok(DocumentLoadRoute::Remote {
+            worktree,
+            client: client.read(cx).proto_client(),
+        })
+    }
+
+    /// Returns an error when `path` cannot be previewed as a document, without
+    /// reading any bytes.
+    pub fn validate_document_file(&self, path: &ProjectPath, cx: &App) -> Result<()> {
+        self.document_load_route(path, cx).map(|_| ())
+    }
+
+    /// Reads a previewable document, reporting transfer progress when a
+    /// callback is given. Gating errors are returned before any byte is read;
+    /// the returned task only fails on transfer errors.
+    pub fn load_document_file(
+        &self,
+        path: ProjectPath,
+        progress: Option<DocumentLoadProgress>,
+        cx: &mut Context<Self>,
+    ) -> Result<Task<Result<worktree::LoadedBinaryFile>>> {
+        let Some(limit) = self
+            .document_extension(&path, cx)
+            .and_then(|extension| document_file_size_limit(&extension))
+        else {
+            return Err(anyhow!("unsupported document format"));
+        };
+        log::debug!(
+            "[open-debug] load_document_file {:?} limit={limit}",
+            path.path.as_unix_str()
+        );
+        let route = self.document_load_route(&path, cx)?;
+        let (worktree, client) = match route {
+            DocumentLoadRoute::Local(worktree) => {
+                let load =
+                    worktree.update(cx, |worktree, cx| worktree.load_binary_file(&path.path, cx));
+                return Ok(cx.spawn(async move |_, _| {
+                    let loaded = load.await?;
+                    anyhow::ensure!(
+                        loaded.content.len() as u64 <= limit,
+                        "document is too large to preview"
+                    );
+                    Ok(loaded)
+                }));
+            }
+            DocumentLoadRoute::Remote { worktree, client } => (worktree, client),
+        };
+        Ok(cx.spawn(async move |_, cx| {
+            let mut progress = progress;
+            let mut content = Vec::new();
+            let mut file = None;
+            let mut expected_size = 0;
+            let mut expected_mtime = None;
+            loop {
+                let response = client
+                    .request(proto::ReadDocumentChunk {
+                        worktree_id: path.worktree_id.to_proto(),
+                        path: path.path.as_unix_str().to_owned(),
+                        offset: content.len() as u64,
+                        expected_size,
+                        expected_mtime,
+                    })
+                    .await?;
+                validate_document_chunk(
+                    content.len() as u64,
+                    expected_size,
+                    response.total_size,
+                    response.content.len(),
+                    limit,
+                )?;
+                let proto_file = response.file.context("missing document file metadata")?;
+                anyhow::ensure!(
+                    proto_file.worktree_id == path.worktree_id.to_proto(),
+                    "document worktree does not match request"
+                );
+                anyhow::ensure!(
+                    proto_file.path == path.path.as_unix_str(),
+                    "document path does not match request"
+                );
+                if file.is_none() {
+                    expected_size = response.total_size;
+                    expected_mtime = proto_file.mtime;
+                    content.try_reserve_exact(usize::try_from(expected_size)?)?;
+                    file = Some(cx.update(|cx| {
+                        worktree::File::from_proto(proto_file, worktree.clone(), cx)
+                    })?);
+                } else {
+                    anyhow::ensure!(
+                        proto_file.mtime == expected_mtime,
+                        "document changed while loading"
+                    );
+                }
+                content.extend_from_slice(&response.content);
+                if let Some(progress) = progress.as_mut() {
+                    let transferred = content.len() as u64;
+                    cx.update(|cx| progress(cx, transferred, expected_size));
+                }
+                if content.len() as u64 == expected_size {
+                    let mut file = file.context("missing document file")?;
+                    if let language::DiskState::Present { size, .. } = &mut file.disk_state {
+                        *size = expected_size;
+                    }
+                    return Ok(worktree::LoadedBinaryFile {
+                        file: Arc::new(file),
+                        content,
+                    });
+                }
+            }
+        }))
+    }
+
     pub fn download_file(
         &mut self,
         worktree_id: WorktreeId,
@@ -3319,6 +3862,40 @@ impl Project {
         };
 
         let proto_client = remote_client.read(cx).proto_client();
+        let transfers = self
+            .file_transfers
+            .get_or_insert_with(|| cx.new(file_transfer::FileTransfers::new))
+            .clone();
+        let progress = transfers.update(cx, |transfers, cx| {
+            transfers.start(
+                file_transfer::TransferDirection::Download,
+                path.to_string(),
+                destination_path.display().to_string(),
+                cx,
+            )
+        });
+
+        if self.supports_remote_chunked_downloads(cx) {
+            let executor = cx.background_executor().clone();
+            let task_progress = progress.clone();
+            let task = cx.background_spawn({
+                let path = path.clone();
+                async move {
+                    file_download::download_in_chunks(
+                        &proto_client,
+                        worktree_id,
+                        &path,
+                        &destination_path,
+                        &task_progress,
+                        &executor,
+                    )
+                    .await
+                }
+            });
+            return progress.track(task, cx);
+        }
+
+        let (completion, completed) = oneshot::channel();
         // For SSH remote projects, use REMOTE_SERVER_PROJECT_ID instead of remote_id()
         // because SSH projects have client_state: Local but still need to communicate with remote server
         let project_id = self.remote_id().unwrap_or(REMOTE_SERVER_PROJECT_ID);
@@ -3329,19 +3906,21 @@ impl Project {
         let file_id = NEXT_FILE_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
         // Register BEFORE sending request to avoid race condition
-        let key = (worktree_id, path_str.clone());
+        let key = (worktree_id, path_str.clone(), file_id);
         log::debug!(
             "download_file: pre-registering download with key={:?}, file_id={}",
             key,
             file_id
         );
         downloading_files.lock().insert(
-            key,
+            key.clone(),
             DownloadingFile {
-                destination_path: destination_path,
+                destination_path,
                 chunks: Vec::new(),
                 total_size: 0,
                 file_id: Some(file_id),
+                progress: progress.clone(),
+                completion,
             },
         );
         log::debug!(
@@ -3349,21 +3928,34 @@ impl Project {
             path_str
         );
 
-        cx.spawn(async move |_this, _cx| {
+        let cleanup = util::defer(move || {
+            downloading_files.lock().remove(&key);
+        });
+        let task = cx.spawn(async move |_this, cx| {
+            let _cleanup = cleanup;
             log::debug!("download_file: sending request with file_id={}...", file_id);
             let response = proto_client
                 .request(proto::DownloadFileByPath {
                     project_id,
                     worktree_id: worktree_id.to_proto(),
-                    path: path_str.clone(),
+                    path: path_str,
                     file_id,
                 })
                 .await?;
 
             log::debug!("download_file: got response, file_id={}", response.file_id);
-            // The file_id is set from the State message, we just confirm the request succeeded
-            Ok(())
-        })
+            smol::future::or(
+                async { completed.await.context(i18n::t!("138df8abaf1c8971"))? },
+                async {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(60))
+                        .await;
+                    anyhow::bail!(i18n::t!("87006af8ad166a78"))
+                },
+            )
+            .await
+        });
+        progress.track(task, cx)
     }
 
     #[ztracing::instrument(skip_all)]
@@ -4033,7 +4625,7 @@ impl Project {
                     cx.emit(Event::Toast {
                         notification_id: format!("local-tasks-{path:?}").into(),
                         link: Some(ToastLink {
-                            label: "Open Tasks Documentation",
+                            label: i18n::t!("b9bf3d790d0e0433"),
                             url: "https://zed.dev/docs/tasks",
                         }),
                         message,
@@ -5249,6 +5841,48 @@ impl Project {
         }
     }
 
+    /// Checks whether an absolute path exists on the project host without
+    /// treating an unavailable check as a missing path.
+    pub fn path_exists_on_project_host(&self, path: &Path, cx: &App) -> Task<Result<bool>> {
+        if self.is_local() {
+            let path = path.to_path_buf();
+            let fs = self.fs.clone();
+            cx.background_spawn(async move { Ok(fs.metadata(&path).await?.is_some()) })
+        } else if let Some(remote) = self
+            .remote_client
+            .as_ref()
+            .filter(|_| self.is_via_remote_server())
+        {
+            let remote = remote.read(cx);
+            if remote.connection_state() != remote::ConnectionState::Connected {
+                return Task::ready(Err(anyhow!("project host is not connected")));
+            }
+            if !remote.path_style().is_absolute(path) {
+                return Task::ready(Err(anyhow!(
+                    "expected an absolute path on the project host"
+                )));
+            }
+            let Some(path) = path.to_str() else {
+                return Task::ready(Err(anyhow!("remote path is not valid UTF-8")));
+            };
+            let executor = cx.background_executor().clone();
+            let request = remote.proto_client().request(proto::GetPathMetadata {
+                project_id: REMOTE_SERVER_PROJECT_ID,
+                path: path.to_owned(),
+                canonicalize: false,
+            });
+            cx.background_spawn(async move {
+                let response = request
+                    .with_timeout(Duration::from_secs(10), &executor)
+                    .await
+                    .context("timed out checking path on project host")??;
+                Ok(response.exists)
+            })
+        } else {
+            Task::ready(Err(anyhow!("project has no accessible host filesystem")))
+        }
+    }
+
     pub fn resolve_abs_path(&self, path: &str, cx: &App) -> Task<Option<ResolvedPath>> {
         if self.is_local() {
             let expanded = PathBuf::from(shellexpand::tilde(&path).into_owned());
@@ -5286,40 +5920,6 @@ impl Project {
         }
     }
 
-    /// Like [`Self::resolve_abs_path`], but reports errors. Returns `None` for collab guests,
-    /// who can't check the host.
-    pub fn host_path_is_dir(
-        &self,
-        abs_path: &Path,
-        cx: &App,
-    ) -> Option<Task<Result<Option<bool>>>> {
-        if self.is_local() {
-            let fs = self.fs.clone();
-            let abs_path = abs_path.to_path_buf();
-            Some(cx.background_spawn(async move {
-                Ok(fs
-                    .metadata(&abs_path)
-                    .await?
-                    .map(|metadata| metadata.is_dir))
-            }))
-        } else if let Some(remote_client) = self.remote_client.as_ref() {
-            let request = remote_client
-                .read(cx)
-                .proto_client()
-                .request(proto::GetPathMetadata {
-                    project_id: REMOTE_SERVER_PROJECT_ID,
-                    path: abs_path.to_string_lossy().into_owned(),
-                    canonicalize: false,
-                });
-            Some(cx.background_spawn(async move {
-                let response = request.await?;
-                Ok(response.exists.then_some(response.is_dir))
-            }))
-        } else {
-            None
-        }
-    }
-
     fn resolve_path_in_worktrees(
         &self,
         path: &str,
@@ -5335,8 +5935,9 @@ impl Project {
         if let Some(file) = buffer.read(cx).file()
             && let Some(dir) = file.path().parent()
         {
-            let joined = path_style.join(&*dir.display(path_style), path);
-            if let Some(joined) = RelPath::new(joined.as_ref(), path_style).ok() {
+            if let Some(joined) = path_style.join(&*dir.display(path_style), path)
+                && let Some(joined) = RelPath::new(joined.as_ref(), path_style).ok()
+            {
                 candidates.push(joined.into_arc());
             }
         }
@@ -6401,7 +7002,7 @@ impl Project {
         use proto::create_file_for_peer::Variant;
         log::debug!("handle_create_file_for_peer: received message");
 
-        let downloading_files: Arc<Mutex<HashMap<(WorktreeId, String), DownloadingFile>>> =
+        let downloading_files: Arc<Mutex<HashMap<(WorktreeId, String, u64), DownloadingFile>>> =
             this.update(&mut cx, |this, _| this.downloading_files.clone());
 
         match &envelope.payload.variant {
@@ -6416,10 +7017,10 @@ impl Project {
                 if let Some(ref file) = state.file {
                     let worktree_id = WorktreeId::from_proto(file.worktree_id);
                     let path = file.path.clone();
-                    let key = (worktree_id, path);
+                    let key = (worktree_id, path, state.id);
                     log::debug!("handle_create_file_for_peer: looking up key={:?}", key);
 
-                    let empty_file_destination: Option<PathBuf> = {
+                    let empty_file = {
                         let mut files = downloading_files.lock();
                         log::trace!(
                             "handle_create_file_for_peer: current downloading_files keys: {:?}",
@@ -6427,8 +7028,16 @@ impl Project {
                         );
 
                         if let Some(file_entry) = files.get_mut(&key) {
+                            if file_entry.file_id != Some(state.id) {
+                                return Ok(());
+                            }
                             file_entry.total_size = state.content_size;
-                            file_entry.file_id = Some(state.id);
+                            file_entry
+                                .progress
+                                .progress(worktree::FileTransferProgress::Bytes(
+                                    0,
+                                    state.content_size,
+                                ));
                             log::debug!(
                                 "handle_create_file_for_peer: updated file entry: total_size={}, file_id={}",
                                 state.content_size,
@@ -6443,27 +7052,14 @@ impl Project {
 
                         if state.content_size == 0 {
                             // No chunks will arrive for an empty file; write it now.
-                            files.remove(&key).map(|entry| entry.destination_path)
+                            files.remove(&key)
                         } else {
                             None
                         }
                     };
 
-                    if let Some(destination) = empty_file_destination {
-                        log::debug!(
-                            "handle_create_file_for_peer: writing empty file to {:?}",
-                            destination
-                        );
-                        match smol::fs::write(&destination, &[] as &[u8]).await {
-                            Ok(_) => log::info!(
-                                "handle_create_file_for_peer: successfully wrote file to {:?}",
-                                destination
-                            ),
-                            Err(e) => log::error!(
-                                "handle_create_file_for_peer: failed to write empty file: {:?}",
-                                e
-                            ),
-                        }
+                    if let Some(file) = empty_file {
+                        file.write().await;
                     }
                 } else {
                     log::warn!("handle_create_file_for_peer: State has no file field");
@@ -6477,17 +7073,19 @@ impl Project {
                 );
 
                 // Extract data while holding the lock, then release it before await
-                let (key_to_remove, write_info): (
-                    Option<(WorktreeId, String)>,
-                    Option<(PathBuf, Vec<u8>)>,
-                ) = {
+                let completed_file = {
                     let mut files = downloading_files.lock();
-                    let mut found_key: Option<(WorktreeId, String)> = None;
-                    let mut write_data: Option<(PathBuf, Vec<u8>)> = None;
+                    let mut found_key = None;
 
                     for (key, file_entry) in files.iter_mut() {
                         if file_entry.file_id == Some(chunk.file_id) {
                             file_entry.chunks.extend_from_slice(&chunk.data);
+                            file_entry
+                                .progress
+                                .progress(worktree::FileTransferProgress::Bytes(
+                                    file_entry.chunks.len() as u64,
+                                    file_entry.total_size,
+                                ));
                             log::debug!(
                                 "handle_create_file_for_peer: accumulated {} bytes, total_size={}",
                                 file_entry.chunks.len(),
@@ -6497,40 +7095,15 @@ impl Project {
                             if file_entry.chunks.len() as u64 >= file_entry.total_size
                                 && file_entry.total_size > 0
                             {
-                                let destination = file_entry.destination_path.clone();
-                                let content = std::mem::take(&mut file_entry.chunks);
                                 found_key = Some(key.clone());
-                                write_data = Some((destination, content));
                             }
                             break;
                         }
                     }
-                    (found_key, write_data)
-                }; // MutexGuard is dropped here
-
-                // Perform the async write outside the lock
-                if let Some((destination, content)) = write_info {
-                    log::debug!(
-                        "handle_create_file_for_peer: writing {} bytes to {:?}",
-                        content.len(),
-                        destination
-                    );
-                    match smol::fs::write(&destination, &content).await {
-                        Ok(_) => log::info!(
-                            "handle_create_file_for_peer: successfully wrote file to {:?}",
-                            destination
-                        ),
-                        Err(e) => log::error!(
-                            "handle_create_file_for_peer: failed to write file: {:?}",
-                            e
-                        ),
-                    }
-                }
-
-                // Remove the completed entry
-                if let Some(key) = key_to_remove {
-                    downloading_files.lock().remove(&key);
-                    log::debug!("handle_create_file_for_peer: removed completed download entry");
+                    found_key.and_then(|key| files.remove(&key))
+                };
+                if let Some(file) = completed_file {
+                    file.write().await;
                 }
             }
             None => {
@@ -6787,7 +7360,11 @@ impl Project {
         &self.agent_server_store
     }
 
-    #[cfg(feature = "test-support")]
+    /// Waits until the current worktrees finished their initial scan and the
+    /// git repositories processed their queued jobs.
+    ///
+    /// Worktree import uses this so a freshly added root is addressable by the
+    /// Git panel switcher instead of appearing only after an unrelated event.
     pub fn git_scans_complete(&self, cx: &Context<Self>) -> Task<()> {
         use futures::future::join_all;
         cx.spawn(async move |this, cx| {
@@ -6797,7 +7374,7 @@ impl Project {
                         .filter_map(|worktree| Some(worktree.read(cx).as_local()?.scan_complete()))
                         .collect::<Vec<_>>()
                 })
-                .unwrap();
+                .unwrap_or_default();
             join_all(scans_complete).await;
             let barriers = this
                 .update(cx, |this, cx| {
@@ -6807,7 +7384,7 @@ impl Project {
                         .map(|repo| repo.update(cx, |repo, _| repo.barrier()))
                         .collect::<Vec<_>>()
                 })
-                .unwrap();
+                .unwrap_or_default();
             join_all(barriers).await;
         })
     }
@@ -6894,11 +7471,34 @@ impl Project {
 ///
 /// Paths are mapped to their main worktree path first so we can group
 /// workspaces by main repos.
-#[derive(PartialEq, Eq, Hash, Clone, Debug, Default)]
+///
+/// Groups are compared by their paths and by the stable identity of the remote
+/// host, so runtime-only connection fields (nicknames, SSH key arguments,
+/// download settings) never split one project into several groups.
+#[derive(Clone, Debug, Default)]
 pub struct ProjectGroupKey {
     /// The paths of the main worktrees for this project group.
     paths: PathList,
     host: Option<RemoteConnectionOptions>,
+}
+
+impl PartialEq for ProjectGroupKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.paths.distinct_paths() == other.paths.distinct_paths()
+            && same_remote_connection_identity(self.host.as_ref(), other.host.as_ref())
+    }
+}
+
+impl Eq for ProjectGroupKey {}
+
+impl std::hash::Hash for ProjectGroupKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.paths.distinct_paths().hash(state);
+        match self.host.as_ref() {
+            Some(host) => Some(remote_connection_identity(host)).hash(state),
+            None => Option::<RemoteConnectionIdentity>::None.hash(state),
+        }
+    }
 }
 
 impl ProjectGroupKey {
@@ -6911,7 +7511,7 @@ impl ProjectGroupKey {
 
     pub fn from_project(project: &Project, cx: &App) -> Self {
         let paths = project.worktree_paths(cx);
-        let host = project.remote_connection_options(cx).cloned();
+        let host = project.remote_connection_options(cx);
         Self {
             paths: paths.main_worktree_path_list().clone(),
             host,
@@ -6958,13 +7558,16 @@ impl ProjectGroupKey {
         }
     }
 
-    pub fn host(&self) -> Option<&RemoteConnectionOptions> {
-        self.host.as_ref()
+    pub fn host(&self) -> Option<RemoteConnectionOptions> {
+        self.host.clone()
     }
 
-    pub fn matches_identity(&self, other: &Self) -> bool {
-        self.paths == other.paths
-            && self.host.as_ref().map(|o| o.identity()) == other.host.as_ref().map(|o| o.identity())
+    /// Whether this key identifies the same project group as `other`.
+    ///
+    /// This is the same comparison as [`PartialEq`], named for call sites that
+    /// match one key against several candidates.
+    pub fn matches(&self, other: &ProjectGroupKey) -> bool {
+        self == other
     }
 }
 

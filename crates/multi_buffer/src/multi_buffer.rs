@@ -38,7 +38,7 @@ use smallvec::SmallVec;
 use std::{
     any::type_name,
     borrow::Cow,
-    cell::{OnceCell, Ref, RefCell},
+    cell::{Cell, OnceCell, Ref, RefCell},
     cmp::{self, Ordering},
     fmt,
     future::Future,
@@ -89,9 +89,7 @@ pub struct MultiBuffer {
     title: Option<String>,
     /// The writing capability of the multi-buffer.
     capability: Capability,
-    /// Ids of the buffers that changed or were added since the last sync. Buffers add their ids
-    /// through [`Buffer::record_changes`].
-    changed_buffers: Rc<RefCell<HashSet<BufferId>>>,
+    buffer_changed_since_sync: Rc<Cell<bool>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -680,78 +678,6 @@ struct BufferStateSnapshot {
     pub(crate) path_key: PathKey,
     path_key_index: PathKeyIndex,
     buffer_snapshot: BufferSnapshot,
-    status: BufferStatus,
-}
-
-/// Buffer flags that `MultiBufferSnapshot` aggregates across its buffers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct BufferStatus {
-    is_dirty: bool,
-    has_deleted_file: bool,
-    has_conflict: bool,
-}
-
-impl BufferStatus {
-    fn new(buffer: &Buffer) -> Self {
-        Self {
-            is_dirty: buffer.is_dirty(),
-            has_deleted_file: buffer
-                .file()
-                .is_some_and(|file| file.disk_state().is_deleted()),
-            has_conflict: buffer.has_conflict(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct BufferStatusCounts {
-    dirty: usize,
-    deleted_file: usize,
-    conflict: usize,
-}
-
-impl BufferStatusCounts {
-    fn add(&mut self, status: BufferStatus) {
-        self.dirty += status.is_dirty as usize;
-        self.deleted_file += status.has_deleted_file as usize;
-        self.conflict += status.has_conflict as usize;
-    }
-
-    fn remove(&mut self, status: BufferStatus) {
-        self.dirty -= status.is_dirty as usize;
-        self.deleted_file -= status.has_deleted_file as usize;
-        self.conflict -= status.has_conflict as usize;
-    }
-}
-
-/// Buffer state snapshots by buffer id, with counts of the buffers that have each status flag.
-#[derive(Clone, Debug, Default)]
-struct BufferStateSnapshots {
-    snapshots: TreeMap<BufferId, BufferStateSnapshot>,
-    status_counts: BufferStatusCounts,
-}
-
-impl std::ops::Deref for BufferStateSnapshots {
-    type Target = TreeMap<BufferId, BufferStateSnapshot>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.snapshots
-    }
-}
-
-impl BufferStateSnapshots {
-    fn insert(&mut self, buffer_id: BufferId, buffer_state: BufferStateSnapshot) {
-        self.status_counts.add(buffer_state.status);
-        if let Some(old_buffer_state) = self.snapshots.insert_or_replace(buffer_id, buffer_state) {
-            self.status_counts.remove(old_buffer_state.status);
-        }
-    }
-
-    fn remove(&mut self, buffer_id: &BufferId) {
-        if let Some(buffer_state) = self.snapshots.remove(buffer_id) {
-            self.status_counts.remove(buffer_state.status);
-        }
-    }
 }
 
 impl fmt::Debug for BufferStateSnapshot {
@@ -767,12 +693,15 @@ impl fmt::Debug for BufferStateSnapshot {
 #[derive(Clone, Default)]
 pub struct MultiBufferSnapshot {
     excerpts: SumTree<Excerpt>,
-    buffers: BufferStateSnapshots,
+    buffers: TreeMap<BufferId, BufferStateSnapshot>,
     path_keys: Arc<IndexSet<PathKey>>,
     diffs: SumTree<DiffStateSnapshot>,
     diff_transforms: SumTree<DiffTransform>,
     non_text_state_update_count: usize,
     edit_count: usize,
+    is_dirty: bool,
+    has_deleted_file: bool,
+    has_conflict: bool,
     has_inverted_diff: bool,
     singleton: bool,
     trailing_excerpt_update_count: usize,
@@ -1357,17 +1286,17 @@ impl MultiBuffer {
             singleton: false,
             capability,
             title: None,
-            changed_buffers: Default::default(),
+            buffer_changed_since_sync: Default::default(),
             history: History::default(),
         }
     }
 
     pub fn clone(&self, new_cx: &mut Context<Self>) -> Self {
         let mut buffers = BTreeMap::default();
-        let changed_buffers = Rc::new(RefCell::new(self.changed_buffers.borrow().clone()));
+        let buffer_changed_since_sync = Rc::new(Cell::new(false));
         for (buffer_id, buffer_state) in self.buffers.iter() {
             buffer_state.buffer.update(new_cx, |buffer, _| {
-                buffer.record_changes(Rc::downgrade(&changed_buffers));
+                buffer.record_changes(Rc::downgrade(&buffer_changed_since_sync));
             });
             buffers.insert(
                 *buffer_id,
@@ -1393,7 +1322,7 @@ impl MultiBuffer {
             capability: self.capability,
             history: self.history.clone(),
             title: self.title.clone(),
-            changed_buffers,
+            buffer_changed_since_sync,
         }
     }
 
@@ -1631,7 +1560,7 @@ impl MultiBuffer {
                             original_indent_columns.push(original_indent_column);
                             insertions.push((
                                 buffer.anchor_before(range.start)..buffer.anchor_before(range.end),
-                                new_text,
+                                new_text.clone(),
                             ));
                         } else if !range.is_empty() {
                             deletions.push((
@@ -1939,6 +1868,9 @@ impl MultiBuffer {
             diff_transforms: _,
             non_text_state_update_count: _,
             edit_count: _,
+            is_dirty,
+            has_deleted_file,
+            has_conflict,
             has_inverted_diff,
             singleton: _,
             trailing_excerpt_update_count,
@@ -1955,6 +1887,9 @@ impl MultiBuffer {
         *buffers = Default::default();
         *diffs = Default::default();
         *trailing_excerpt_update_count += 1;
+        *is_dirty = false;
+        *has_deleted_file = false;
+        *has_conflict = false;
         *has_inverted_diff = false;
 
         let edits = Self::sync_diff_transforms(
@@ -2224,6 +2159,11 @@ impl MultiBuffer {
         self.buffers
             .get(&buffer_id)
             .map(|state| state.buffer.clone())
+    }
+
+    pub fn diff_source_buffer(&self, buffer_id: BufferId) -> Option<Entity<Buffer>> {
+        let state = self.diffs.get(&buffer_id)?;
+        state.main_buffer.clone().or_else(|| self.buffer(buffer_id))
     }
 
     pub fn language_at<T: ToOffset>(&self, point: T, cx: &App) -> Option<Arc<Language>> {
@@ -2572,15 +2512,14 @@ impl MultiBuffer {
 
     #[ztracing::instrument(skip_all)]
     fn sync(&self, cx: &App) {
-        let changed_buffer_ids = mem::take(&mut *self.changed_buffers.borrow_mut());
-        if changed_buffer_ids.is_empty() {
+        let changed = self.buffer_changed_since_sync.replace(false);
+        if !changed {
             return;
         }
         let edits = Self::sync_from_buffer_changes(
             &mut self.snapshot.borrow_mut(),
             &self.buffers,
             &self.diffs,
-            &changed_buffer_ids,
             cx,
         );
         if !edits.is_empty() {
@@ -2590,17 +2529,11 @@ impl MultiBuffer {
 
     fn sync_mut(&mut self, cx: &App) -> &mut MultiBufferSnapshot {
         let snapshot = self.snapshot.get_mut();
-        let changed_buffer_ids = mem::take(&mut *self.changed_buffers.borrow_mut());
-        if changed_buffer_ids.is_empty() {
+        let changed = self.buffer_changed_since_sync.replace(false);
+        if !changed {
             return snapshot;
         }
-        let edits = Self::sync_from_buffer_changes(
-            snapshot,
-            &self.buffers,
-            &self.diffs,
-            &changed_buffer_ids,
-            cx,
-        );
+        let edits = Self::sync_from_buffer_changes(snapshot, &self.buffers, &self.diffs, cx);
 
         if !edits.is_empty() {
             self.subscriptions.publish(edits);
@@ -2613,7 +2546,6 @@ impl MultiBuffer {
         snapshot: &mut MultiBufferSnapshot,
         buffers: &BTreeMap<BufferId, BufferState>,
         diffs: &HashMap<BufferId, DiffState>,
-        changed_buffer_ids: &HashSet<BufferId>,
         cx: &App,
     ) -> Vec<Edit<MultiBufferOffset>> {
         let MultiBufferSnapshot {
@@ -2624,6 +2556,9 @@ impl MultiBuffer {
             diff_transforms: _,
             non_text_state_update_count,
             edit_count,
+            is_dirty,
+            has_deleted_file,
+            has_conflict,
             has_inverted_diff: _,
             singleton: _,
             trailing_excerpt_update_count: _,
@@ -2632,13 +2567,13 @@ impl MultiBuffer {
             use_extended_diff_range: _,
             show_headers: _,
         } = snapshot;
+        *is_dirty = false;
+        *has_deleted_file = false;
+        *has_conflict = false;
 
         if !diffs.is_empty() {
             let mut diffs_to_add = Vec::new();
-            for (id, diff) in changed_buffer_ids
-                .iter()
-                .filter_map(|id| diffs.get_key_value(id))
-            {
+            for (id, diff) in diffs {
                 if find_diff_state(buffer_diff, *id).is_none_or(|existing_diff| {
                     if existing_diff.main_buffer.is_none() {
                         return false;
@@ -2650,7 +2585,7 @@ impl MultiBuffer {
                             .changed_since(existing_diff.base_text().version())
                 }) {
                     if diffs_to_add.capacity() == 0 {
-                        diffs_to_add.reserve(changed_buffer_ids.len());
+                        diffs_to_add.reserve(diffs.len());
                     }
                     diffs_to_add.push(sum_tree::Edit::Insert(diff.snapshot(*id, cx)));
                 }
@@ -2661,10 +2596,7 @@ impl MultiBuffer {
         let mut paths_to_edit = Vec::new();
         let mut non_text_state_updated = false;
         let mut edited = false;
-        for buffer_state in changed_buffer_ids
-            .iter()
-            .filter_map(|buffer_id| buffers.get(buffer_id))
-        {
+        for buffer_state in buffers.values() {
             let buffer = buffer_state.buffer.read(cx);
             let last_snapshot = buffer_snapshots
                 .get(&buffer.remote_id())
@@ -2676,10 +2608,7 @@ impl MultiBuffer {
                 current_version.changed_since(last_snapshot.buffer_snapshot.version());
             let buffer_non_text_state_updated = non_text_state_update_count
                 > last_snapshot.buffer_snapshot.non_text_state_update_count();
-            if buffer_edited
-                || buffer_non_text_state_updated
-                || BufferStatus::new(buffer) != last_snapshot.status
-            {
+            if buffer_edited || buffer_non_text_state_updated {
                 paths_to_edit.push((
                     last_snapshot.path_key.clone(),
                     last_snapshot.path_key_index,
@@ -2694,6 +2623,11 @@ impl MultiBuffer {
 
             edited |= buffer_edited;
             non_text_state_updated |= buffer_non_text_state_updated;
+            *is_dirty |= buffer.is_dirty();
+            *has_deleted_file |= buffer
+                .file()
+                .is_some_and(|file| file.disk_state().is_deleted());
+            *has_conflict |= buffer.has_conflict();
         }
         if edited {
             *edit_count += 1;
@@ -2719,7 +2653,6 @@ impl MultiBuffer {
                     path_key: path.clone(),
                     path_key_index,
                     buffer_snapshot: buffer.snapshot(),
-                    status: BufferStatus::new(buffer),
                 },
             );
 
@@ -3084,7 +3017,7 @@ impl MultiBuffer {
 
                                 new_diff_transforms.push(
                                     DiffTransform::DeletedHunk {
-                                        base_text_byte_range: hunk.diff_base_byte_range,
+                                        base_text_byte_range: hunk.diff_base_byte_range.clone(),
                                         summary: base_text_summary,
                                         buffer_id: buffer_snapshot.remote_id(),
                                         hunk_info,
@@ -3455,29 +3388,7 @@ impl MultiBuffer {
     }
 
     fn check_invariants(&self, cx: &App) {
-        let snapshot = self.read(cx);
-        snapshot.check_invariants();
-
-        let mut status_counts = BufferStatusCounts::default();
-        for (buffer_id, buffer_state) in &self.buffers {
-            let buffer = buffer_state.buffer.read(cx);
-            let buffer_state_snapshot = snapshot
-                .buffers
-                .get(buffer_id)
-                .expect("each buffer should have a snapshot");
-            assert_eq!(
-                buffer_state_snapshot.buffer_snapshot.version(),
-                &buffer.version(),
-                "stale snapshot for buffer {buffer_id:?}"
-            );
-            assert_eq!(
-                buffer_state_snapshot.status,
-                BufferStatus::new(buffer),
-                "stale status for buffer {buffer_id:?}"
-            );
-            status_counts.add(buffer_state_snapshot.status);
-        }
-        assert_eq!(snapshot.buffers.status_counts, status_counts);
+        self.read(cx).check_invariants();
     }
 }
 
@@ -5965,6 +5876,55 @@ impl MultiBufferSnapshot {
         Some(results.into_iter().map(|(range, _)| range).tuples())
     }
 
+    /// Like [`Self::enclosing_bracket_ranges`], but also reports the bracket
+    /// pair's nesting depth indices so callers can resolve its colorization accent.
+    pub fn enclosing_bracket_matches<T: ToOffset>(
+        &self,
+        range: Range<T>,
+    ) -> Option<
+        impl Iterator<
+            Item = (
+                Range<MultiBufferOffset>,
+                Range<MultiBufferOffset>,
+                Option<usize>,
+                Option<usize>,
+            ),
+        >,
+    > {
+        let range = range.start.to_offset(self)..range.end.to_offset(self);
+        let results =
+            self.map_excerpt_ranges(range, |buffer, excerpt_range, input_buffer_range| {
+                buffer
+                    .enclosing_bracket_ranges(input_buffer_range)
+                    .filter(|pair| {
+                        excerpt_range.context.start.0 <= pair.open_range.start
+                            && pair.close_range.end <= excerpt_range.context.end.0
+                    })
+                    .flat_map(|pair| {
+                        let indices = (pair.color_index, pair.type_color_index);
+                        [
+                            (
+                                BufferOffset(pair.open_range.start)
+                                    ..BufferOffset(pair.open_range.end),
+                                indices,
+                            ),
+                            (
+                                BufferOffset(pair.close_range.start)
+                                    ..BufferOffset(pair.close_range.end),
+                                indices,
+                            ),
+                        ]
+                    })
+                    .collect()
+            })?;
+        Some(
+            results
+                .into_iter()
+                .tuples()
+                .map(|((open, indices), (close, _))| (open, close, indices.0, indices.1)),
+        )
+    }
+
     /// Returns enclosing bracket ranges containing the given range or returns None if the range is
     /// not contained in a single excerpt
     pub fn text_object_ranges<T: ToOffset>(
@@ -6448,15 +6408,15 @@ impl MultiBufferSnapshot {
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.buffers.status_counts.dirty > 0
+        self.is_dirty
     }
 
     pub fn has_deleted_file(&self) -> bool {
-        self.buffers.status_counts.deleted_file > 0
+        self.has_deleted_file
     }
 
     pub fn has_conflict(&self) -> bool {
-        self.buffers.status_counts.conflict > 0
+        self.has_conflict
     }
 
     pub fn has_diagnostics(&self) -> bool {

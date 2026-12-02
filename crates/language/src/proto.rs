@@ -142,7 +142,7 @@ pub fn serialize_undo_map_entry(
 
 /// Splits the given list of operations into chunks.
 pub fn split_operations(
-    operations: Vec<proto::Operation>,
+    mut operations: Vec<proto::Operation>,
 ) -> impl Iterator<Item = Vec<proto::Operation>> {
     #[cfg(any(test, feature = "test-support"))]
     const CHUNK_SIZE: usize = 5;
@@ -150,18 +150,19 @@ pub fn split_operations(
     #[cfg(not(any(test, feature = "test-support")))]
     const CHUNK_SIZE: usize = 100;
 
-    let mut operations = operations.into_iter();
     let mut done = false;
     std::iter::from_fn(move || {
         if done {
             return None;
         }
 
-        let chunk = operations.by_ref().take(CHUNK_SIZE).collect::<Vec<_>>();
-        if chunk.is_empty() {
+        let operations = operations
+            .drain(..std::cmp::min(CHUNK_SIZE, operations.len()))
+            .collect::<Vec<_>>();
+        if operations.is_empty() {
             done = true;
         }
-        Some(chunk)
+        Some(operations)
     })
 }
 

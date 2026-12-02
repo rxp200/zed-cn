@@ -4,7 +4,7 @@ use std::{
 };
 
 use agent::{ThreadStore, ZED_AGENT_ID};
-use agent_client_protocol::v2::schema as acp;
+use agent_client_protocol::schema::v2 as acp;
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
 use collections::{HashMap, HashSet};
@@ -23,7 +23,7 @@ use futures::{FutureExt, future::Shared};
 use gpui::{AppContext as _, Entity, Global, Subscription, Task, TaskExt};
 pub use project::WorktreePaths;
 use project::{AgentId, linked_worktree_short_name};
-use remote::RemoteConnectionOptions;
+use remote::{RemoteConnectionOptions, same_remote_connection_identity};
 use ui::{App, Context, SharedString, ThreadItemWorktreeInfo, WorktreeKind};
 use util::{ResultExt as _, paths::PathStyle};
 use workspace::{PathList, SerializedWorkspaceLocation, WorkspaceDb};
@@ -359,8 +359,7 @@ impl ThreadMetadata {
         &self,
         remote_connection: Option<&RemoteConnectionOptions>,
     ) -> bool {
-        self.remote_connection.as_ref().map(|o| o.identity())
-            == remote_connection.map(|o| o.identity())
+        same_remote_connection_identity(self.remote_connection.as_ref(), remote_connection)
     }
 }
 
@@ -990,9 +989,13 @@ impl ThreadMetadataStore {
             .into_iter()
             .flatten()
             .filter(|id| {
-                self.threads
-                    .get(id)
-                    .is_some_and(|t| !t.archived && t.matches_remote_connection(remote_connection))
+                self.threads.get(id).is_some_and(|t| {
+                    !t.archived
+                        && same_remote_connection_identity(
+                            t.remote_connection.as_ref(),
+                            remote_connection,
+                        )
+                })
             })
             .copied()
             .collect();
@@ -1315,7 +1318,7 @@ impl ThreadMetadataStore {
             } else {
                 let project = thread_ref.project().read(cx);
                 let worktree_paths = project.worktree_paths(cx);
-                let remote_connection = project.remote_connection_options(cx).cloned();
+                let remote_connection = project.remote_connection_options(cx);
 
                 (worktree_paths, remote_connection)
             };
@@ -1822,7 +1825,7 @@ mod tests {
     use acp_thread::StubAgentConnection;
     use action_log::ActionLog;
     use agent::DbThread;
-    use agent_client_protocol::{v1::schema as acp_v1, v2::schema as acp};
+    use agent_client_protocol::schema::{v1 as acp_v1, v2 as acp};
     use gpui::{TestAppContext, VisualTestContext};
     use project::FakeFs;
     use project::Project;

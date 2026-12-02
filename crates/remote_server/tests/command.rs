@@ -146,6 +146,7 @@ fn test_remote_command_working_directory_and_exit_status() -> Result<()> {
 fn test_remote_command_inherits_shell_environment() -> Result<()> {
     smol::block_on(async {
         let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join(".hushlogin"), "")?;
         let shell_only_binary = home.path().join("shell-only-printenv");
         std::os::unix::fs::symlink("/usr/bin/printenv", &shell_only_binary)?;
         let home_path = home.path().display().to_string();
@@ -177,7 +178,7 @@ fn test_remote_command_inherits_shell_environment() -> Result<()> {
                 working_dir: None,
             };
             let exec =
-                stdio_launcher_command(ShellKind::Posix, env!("CARGO_BIN_EXE_remote-server"))?;
+                stdio_launcher_command(ShellKind::Posix, env!("CARGO_BIN_EXE_remote_server"))?;
             let mut child = shell_launcher(home.path(), &exec).spawn()?;
             child
                 .stdin
@@ -197,6 +198,7 @@ fn test_remote_command_inherits_shell_environment() -> Result<()> {
 fn test_remote_command_inherits_default_shell_startup_environment() -> Result<()> {
     smol::block_on(async {
         let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join(".hushlogin"), "")?;
         let helper = install_helper(home.path())?;
         let startup_script = home.path().join("startup env");
         std::fs::write(
@@ -251,6 +253,7 @@ fn test_remote_command_inherits_default_shell_startup_environment() -> Result<()
 fn test_remote_command_survives_shell_startup_changing_directory() -> Result<()> {
     smol::block_on(async {
         let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join(".hushlogin"), "")?;
         let project = home.path().join("project");
         std::fs::create_dir(&project)?;
         let helper = install_helper(home.path())?;
@@ -288,6 +291,7 @@ fn test_remote_command_survives_shell_startup_changing_directory() -> Result<()>
 fn test_remote_command_runs_shell_directory_hooks() -> Result<()> {
     smol::block_on(async {
         let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join(".hushlogin"), "")?;
         let project = home.path().join("project 'with spaces'");
         let application = project.join("application");
         std::fs::create_dir_all(&application)?;
@@ -505,6 +509,7 @@ fn test_remote_command_matches_native_path_lookup() -> Result<()> {
 fn test_remote_command_launcher_expands_home_in_shell() -> Result<()> {
     smol::block_on(async {
         let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join(".hushlogin"), "")?;
         install_helper(home.path())?;
         std::fs::write(home.path().join(".bashrc"), "cd /tmp\n")?;
         let descriptor = RemoteCommand {
@@ -744,7 +749,7 @@ fn test_remote_command_launcher_survives_local_nushell() -> Result<()> {
 }
 
 fn launcher() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_remote-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_remote_server"));
     command
         .arg("exec")
         .stdin(Stdio::piped())
@@ -757,7 +762,7 @@ fn install_helper(home: &std::path::Path) -> Result<String> {
     let helper_directory = home.join(".local/share/zed");
     std::fs::create_dir_all(&helper_directory)?;
     let helper = helper_directory.join("remote server");
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_remote-server"), &helper)?;
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_remote_server"), &helper)?;
     Ok(helper.display().to_string())
 }
 

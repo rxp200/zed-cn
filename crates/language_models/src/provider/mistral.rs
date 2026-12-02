@@ -12,8 +12,7 @@ use language_model::{
     LanguageModelProviderId, LanguageModelProviderName, LanguageModelProviderState,
     LanguageModelRequest, LanguageModelToolChoice, LanguageModelToolChoiceSupport,
     LanguageModelToolResultContent, LanguageModelToolUse, MessageContent, ModelRateLimiters,
-    PromptCompactionStrategy, ProviderSettingsView, RateLimiter, Role, StopReason, TokenUsage,
-    env_var, unavailable_error,
+    ProviderSettingsView, RateLimiter, Role, StopReason, TokenUsage, env_var, unavailable_error,
 };
 pub use mistral::{MISTRAL_API_URL, StreamResponse};
 pub use settings::MistralAvailableModel as AvailableModel;
@@ -328,7 +327,6 @@ fn language_model(model: &mistral::Model) -> LanguageModel {
             any: supports_tools,
             none: supports_tools,
         },
-        prompt_compaction_strategy: PromptCompactionStrategy::PreserveRequestPrefix,
         supports_images: model.supports_images(),
         supports_thinking: model.supports_thinking(),
         supports_disabling_thinking: model.supports_disabling_thinking(),

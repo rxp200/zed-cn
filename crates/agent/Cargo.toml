@@ -18,6 +18,7 @@ e2e = []
 workspace = true
 
 [dependencies]
+i18n.workspace = true
 acp_thread.workspace = true
 action_log.workspace = true
 async-channel.workspace = true
@@ -31,7 +32,6 @@ client.workspace = true
 cloud_api_types.workspace = true
 cloud_llm_client.workspace = true
 collections.workspace = true
-const_format.workspace = true
 context_server.workspace = true
 db.workspace = true
 feature_flags.workspace = true

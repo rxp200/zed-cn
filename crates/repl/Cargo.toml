@@ -16,6 +16,7 @@ path = "src/repl.rs"
 doctest = false
 
 [dependencies]
+i18n.workspace = true
 anyhow.workspace = true
 async-dispatcher.workspace = true
 async-task.workspace = true
@@ -42,7 +43,7 @@ multi_buffer.workspace = true
 nbformat.workspace = true
 project.workspace = true
 remote.workspace = true
-jupyter-zmq-client.workspace = true
+runtimelib.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true

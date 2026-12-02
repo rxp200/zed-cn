@@ -13,7 +13,7 @@ use language_model::{
     CompactionResult, LanguageModel, LanguageModelCompletionError, LanguageModelCompletionEvent,
     LanguageModelCompletionStream, LanguageModelEffortLevel, LanguageModelId, LanguageModelName,
     LanguageModelProviderId, LanguageModelProviderName, LanguageModelRequest,
-    LanguageModelToolChoiceSupport, PromptCompactionStrategy, RateLimiter,
+    LanguageModelToolChoiceSupport, RateLimiter,
 };
 use open_ai::{
     ReasoningEffort,
@@ -120,16 +120,10 @@ impl State {
             .spawn({
                 let credentials_provider = credentials_provider.clone();
                 async move |this, cx| {
-                    let result = language_model::read_credentials(
-                        credentials_provider.as_ref(),
-                        CREDENTIALS_KEY,
-                        cx,
-                    )
-                    .await;
+                    let result = credentials_provider
+                        .read_credentials(CREDENTIALS_KEY, cx)
+                        .await;
                     let refresh_models_task = this.update(cx, |state, cx| {
-                        if state.auth_generation != 0 {
-                            return None;
-                        }
                         match result {
                             Ok(Some((_, bytes))) => {
                                 match serde_json::from_slice::<CodexCredentials>(&bytes) {
@@ -534,7 +528,7 @@ fn codex_responses_request(
     if !model.supports_priority() {
         request.speed = None;
     }
-    into_open_ai_response(
+    let mut responses_request = into_open_ai_response(
         request,
         model.id(),
         model.supports_parallel_tool_calls(),
@@ -545,7 +539,10 @@ fn codex_responses_request(
             .supported_reasoning_efforts()
             .contains(&ReasoningEffort::None),
         &PROVIDER_ID,
-    )
+    )?;
+    responses_request.store = Some(false);
+    responses_request.instructions.get_or_insert_default();
+    Ok(responses_request)
 }
 
 fn codex_extra_headers(
@@ -751,11 +748,9 @@ pub fn language_model(model: &ChatGptModel) -> LanguageModel {
         supports_tools: true,
         supports_images: model.supports_images(),
         tool_choice_support: LanguageModelToolChoiceSupport::ALL,
-        prompt_compaction_strategy: PromptCompactionStrategy::PreserveRequestPrefix,
         supports_streaming_tools: true,
         supports_thinking: true,
         supports_fast_mode: model.supports_priority(),
-        supports_ultrafast_mode: false,
         supports_server_side_compaction: true,
         supports_explicit_compaction: true,
         supported_effort_levels,
@@ -1720,7 +1715,7 @@ mod tests {
                 ))?)
         });
 
-        let state = cx.new(|cx| State::new(http.clone(), creds_provider.clone(), cx));
+        let state = cx.new(|cx| State::new(http, creds_provider, cx));
 
         let load_task = cx
             .read(|cx| state.read(cx).load_task())
@@ -1737,25 +1732,6 @@ mod tests {
                 state.available_models().first().map(ChatGptModel::id),
                 Some("gpt-account-default")
             );
-        });
-
-        let state = cx.new(|cx| State::new(http, creds_provider, cx));
-        state.update(cx, |state, _| state.auth_generation += 1);
-        let load_task = cx
-            .read(|cx| state.read(cx).load_task())
-            .expect("constructor should start the credentials load");
-        cx.run_until_parked();
-        load_task.await.expect("stale load should complete");
-        cx.read(|cx| {
-            let state = state.read(cx);
-            assert_eq!(
-                state
-                    .credentials
-                    .as_ref()
-                    .map(|creds| creds.access_token.as_str()),
-                None
-            );
-            assert!(state.load_task().is_none());
         });
     }
 

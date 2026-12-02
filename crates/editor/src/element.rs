@@ -23,8 +23,9 @@ use crate::{
         HighlightKey, HighlightedChunk, ToDisplayPoint,
     },
     editor_settings::{
-        CurrentLineHighlight, DocumentColorsRenderMode, GitGutterWidth, Minimap, MinimapThumb,
-        MinimapThumbBorder, ScrollBeyondLastLine, ScrollbarAxes, ScrollbarDiagnostics, ShowMinimap,
+        BracketPairGuides, CurrentLineHighlight, DocumentColorsRenderMode, GitGutterWidth, Minimap,
+        MinimapThumb, MinimapThumbBorder, ScrollBeyondLastLine, ScrollbarAxes,
+        ScrollbarDiagnostics, ShowMinimap,
     },
     git::blame::{BlameRenderer, GitBlame, GlobalBlameRenderer},
     hover_popover::{
@@ -409,6 +410,16 @@ impl EditorElement {
         register_action(editor, window, Editor::select_page_up);
         register_action(editor, window, Editor::cancel);
         register_action(editor, window, Editor::blame_hover);
+        register_action(
+            editor,
+            window,
+            crate::hover_translation::translate_selection,
+        );
+        register_action(
+            editor,
+            window,
+            crate::code_explanations::deep_explain_selection,
+        );
         register_action(editor, window, Editor::debugger_hover_expand_selected);
         register_action(editor, window, Editor::debugger_hover_collapse_selected);
         register_action(editor, window, Editor::debugger_hover_select_next);
@@ -499,6 +510,8 @@ impl EditorElement {
             editor.find_previous_match(action, window, cx).log_err();
         });
         register_action(editor, window, Editor::select_larger_syntax_node);
+        register_action(editor, window, Editor::expand_bracket_selection);
+        register_action(editor, window, Editor::undo_bracket_selection);
         register_action(editor, window, Editor::select_smaller_syntax_node);
         register_action(editor, window, Editor::select_next_syntax_node);
         register_action(editor, window, Editor::select_prev_syntax_node);
@@ -583,7 +596,6 @@ impl EditorElement {
         register_action(editor, window, Editor::fold_at_level_7);
         register_action(editor, window, Editor::fold_at_level_8);
         register_action(editor, window, Editor::fold_at_level_9);
-        register_action(editor, window, Editor::fold_at_current_indentation_level);
         register_action(editor, window, Editor::fold_all);
         register_action(editor, window, Editor::fold_function_bodies);
         register_action(editor, window, Editor::fold_recursive);
@@ -2470,6 +2482,111 @@ impl EditorElement {
             .unwrap_or(px(0.0))
     }
 
+    fn layout_bracket_guides(
+        &self,
+        content_origin: gpui::Point<Pixels>,
+        scroll_pixel_position: gpui::Point<ScrollPixelOffset>,
+        line_height: Pixels,
+        snapshot: &DisplaySnapshot,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Vec<BracketGuideLayout> {
+        let mode = EditorSettings::get_global(cx)
+            .rainbow_brackets
+            .bracket_pair_guides;
+        if mode == BracketPairGuides::Off {
+            return Vec::new();
+        }
+
+        let guides = self.editor.read(cx).bracket_guides.clone();
+        if guides.is_empty() {
+            return Vec::new();
+        }
+
+        let multi_buffer_snapshot = snapshot.buffer_snapshot();
+
+        // In `Active` mode only the innermost pair enclosing the cursor gets a guide.
+        let innermost = if mode == BracketPairGuides::Active {
+            let selection = self
+                .editor
+                .read(cx)
+                .selections
+                .newest::<MultiBufferOffset>(snapshot);
+            let head = multi_buffer_snapshot.anchor_before(selection.head());
+            let tail = multi_buffer_snapshot.anchor_after(selection.tail());
+            guides
+                .iter()
+                .enumerate()
+                .filter(|(_, guide)| {
+                    guide.open_range.start.cmp(&head, &multi_buffer_snapshot) != Ordering::Greater
+                        && guide.close_range.end.cmp(&tail, &multi_buffer_snapshot)
+                            != Ordering::Less
+                })
+                .max_by(|(_, left), (_, right)| {
+                    left.open_range
+                        .start
+                        .cmp(&right.open_range.start, &multi_buffer_snapshot)
+                        .then_with(|| {
+                            right
+                                .close_range
+                                .end
+                                .cmp(&left.close_range.end, &multi_buffer_snapshot)
+                        })
+                })
+                .map(|(index, _)| index)
+        } else {
+            None
+        };
+
+        if mode == BracketPairGuides::Active && innermost.is_none() {
+            return Vec::new();
+        }
+
+        guides
+            .iter()
+            .enumerate()
+            .filter_map(|(index, guide)| {
+                if mode == BracketPairGuides::Active && Some(index) != innermost {
+                    return None;
+                }
+
+                let open_point = guide.open_range.start.to_point(&multi_buffer_snapshot);
+                let close_point = guide.close_range.start.to_point(&multi_buffer_snapshot);
+                if close_point.row <= open_point.row {
+                    return None;
+                }
+
+                let open_display_point = open_point.to_display_point(snapshot);
+                let start_x = Pixels::from(
+                    ScrollOffset::from(
+                        content_origin.x
+                            + column_pixels(
+                                &self.style,
+                                open_display_point.column() as usize,
+                                window,
+                            ),
+                    ) - scroll_pixel_position.x,
+                );
+
+                let (offset_y, length, _) = Self::calculate_indent_guide_bounds(
+                    MultiBufferRow(open_point.row)..MultiBufferRow(close_point.row),
+                    line_height,
+                    snapshot,
+                );
+
+                let start_y = Pixels::from(
+                    ScrollOffset::from(content_origin.y) + offset_y - scroll_pixel_position.y,
+                );
+
+                Some(BracketGuideLayout {
+                    origin: point(start_x, start_y),
+                    length,
+                    color: guide.color,
+                })
+            })
+            .collect()
+    }
+
     fn layout_wrap_guides(
         &self,
         em_advance: Pixels,
@@ -2837,7 +2954,7 @@ impl EditorElement {
                         });
                     })
                     .tooltip(Tooltip::for_action_title(
-                        "Expand Excerpt",
+                        i18n::t!("60d4cbf2fff423ea"),
                         &crate::actions::ExpandExcerpts::default(),
                     ))
                     .into_any_element();
@@ -5084,7 +5201,7 @@ impl EditorElement {
     }
 
     fn paint_background(&self, layout: &EditorLayout, window: &mut Window, cx: &mut App) {
-        window.paint_layer(|window| {
+        window.paint_layer(layout.hitbox.bounds, |window| {
             let scroll_top = layout.position_map.scroll_position.y;
             let gutter_bg = cx.theme().colors().editor_gutter_background;
             window.paint_quad(fill(layout.gutter_hitbox.bounds, gutter_bg));
@@ -5340,6 +5457,25 @@ impl EditorElement {
         }
     }
 
+    fn paint_bracket_guides(
+        &mut self,
+        layout: &mut EditorLayout,
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        for guide in &layout.bracket_guides {
+            let mut color = guide.color;
+            color.a = BRACKET_GUIDE_ALPHA;
+            window.paint_quad(fill(
+                window.pixel_snap_bounds(Bounds {
+                    origin: guide.origin,
+                    size: size(px(1.0), guide.length),
+                }),
+                color,
+            ));
+        }
+    }
+
     fn paint_line_numbers(&mut self, layout: &mut EditorLayout, window: &mut Window, cx: &mut App) {
         let is_singleton = self.editor.read(cx).buffer_kind(cx) == ItemBufferKind::Singleton;
 
@@ -5407,7 +5543,7 @@ impl EditorElement {
         }
 
         let line_height = layout.position_map.line_height;
-        window.paint_layer(|window| {
+        window.paint_layer(layout.gutter_hitbox.bounds, |window| {
             for (hunk, hitbox) in &layout.display_hunks {
                 let hunk_to_paint = match hunk {
                     DisplayDiffHunk::Folded { .. } => {
@@ -5620,33 +5756,35 @@ impl EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        window.with_element_namespace("crease_toggles", |window| {
-            for crease_toggle in layout.crease_toggles.iter_mut().flatten() {
-                crease_toggle.paint(window, cx);
+        window.paint_layer(layout.gutter_hitbox.bounds, |window| {
+            window.with_element_namespace("crease_toggles", |window| {
+                for crease_toggle in layout.crease_toggles.iter_mut().flatten() {
+                    crease_toggle.paint(window, cx);
+                }
+            });
+
+            window.with_element_namespace("expand_toggles", |window| {
+                for (expand_toggle, _) in layout.expand_toggles.iter_mut().flatten() {
+                    expand_toggle.paint(window, cx);
+                }
+            });
+
+            for bookmark in layout.bookmarks.iter_mut() {
+                bookmark.paint(window, cx);
+            }
+
+            for breakpoint in layout.breakpoints.iter_mut() {
+                breakpoint.paint(window, cx);
+            }
+
+            for test_indicator in layout.test_indicators.iter_mut() {
+                test_indicator.paint(window, cx);
+            }
+
+            if let Some(diff_review_button) = layout.diff_review_button.as_mut() {
+                diff_review_button.paint(window, cx);
             }
         });
-
-        window.with_element_namespace("expand_toggles", |window| {
-            for (expand_toggle, _) in layout.expand_toggles.iter_mut().flatten() {
-                expand_toggle.paint(window, cx);
-            }
-        });
-
-        for bookmark in layout.bookmarks.iter_mut() {
-            bookmark.paint(window, cx);
-        }
-
-        for breakpoint in layout.breakpoints.iter_mut() {
-            breakpoint.paint(window, cx);
-        }
-
-        for test_indicator in layout.test_indicators.iter_mut() {
-            test_indicator.paint(window, cx);
-        }
-
-        if let Some(diff_review_button) = layout.diff_review_button.as_mut() {
-            diff_review_button.paint(window, cx);
-        }
     }
 
     fn paint_gutter_highlights(
@@ -5684,7 +5822,7 @@ impl EditorElement {
 
         let highlight_width = 0.275 * layout.position_map.line_height;
         let highlight_corner_radii = Corners::all(0.05 * layout.position_map.line_height);
-        window.paint_layer(|window| {
+        window.paint_layer(layout.gutter_hitbox.bounds, |window| {
             for (range, color) in &layout.highlighted_gutter_ranges {
                 let start_row = if range.start.row() < layout.visible_display_row_range.start {
                     layout.visible_display_row_range.start - DisplayRow(1)
@@ -5728,9 +5866,11 @@ impl EditorElement {
             return;
         };
 
-        for mut blame_element in blamed_display_rows.into_iter() {
-            blame_element.paint(window, cx);
-        }
+        window.paint_layer(layout.gutter_hitbox.bounds, |window| {
+            for mut blame_element in blamed_display_rows.into_iter() {
+                blame_element.paint(window, cx);
+            }
+        })
     }
 
     fn populate_point_diagnostics(
@@ -5972,7 +6112,7 @@ impl EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> SmallVec<[Range<DisplayPoint>; 32]> {
-        window.paint_layer(|window| {
+        window.paint_layer(layout.position_map.text_hitbox.bounds, |window| {
             let mut invisible_display_ranges = SmallVec::<[Range<DisplayPoint>; 32]>::new();
             let line_end_overshoot = 0.15 * layout.position_map.line_height;
             for (range, color) in &layout.highlighted_ranges {
@@ -6069,7 +6209,7 @@ impl EditorElement {
         // A softer than perfect black
         let redaction_color = gpui::rgb(0x0e1111);
 
-        window.paint_layer(|window| {
+        window.paint_layer(layout.position_map.text_hitbox.bounds, |window| {
             for range in layout.redacted_ranges.iter() {
                 self.paint_highlighted_range(
                     range.clone(),
@@ -6170,7 +6310,7 @@ impl EditorElement {
                     },
                 };
 
-                window.paint_layer(|window| {
+                window.paint_layer(hitbox.bounds, |window| {
                     window.paint_quad(quad(
                         hitbox.bounds,
                         Corners::default(),
@@ -6673,7 +6813,9 @@ impl EditorElement {
 
     fn paint_inline_blame(&mut self, layout: &mut EditorLayout, window: &mut Window, cx: &mut App) {
         if let Some(mut blame_layout) = layout.inline_blame_layout.take() {
-            blame_layout.element.paint(window, cx);
+            window.paint_layer(layout.position_map.text_hitbox.bounds, |window| {
+                blame_layout.element.paint(window, cx);
+            })
         }
     }
 
@@ -6684,7 +6826,9 @@ impl EditorElement {
         cx: &mut App,
     ) {
         if let Some(mut inline_code_actions) = layout.inline_code_actions.take() {
-            inline_code_actions.paint(window, cx);
+            window.paint_layer(layout.position_map.text_hitbox.bounds, |window| {
+                inline_code_actions.paint(window, cx);
+            })
         }
     }
 
@@ -6704,48 +6848,54 @@ impl EditorElement {
             let minimap_hitbox = layout.thumb_layout.hitbox.clone();
             let dragging_minimap = self.editor.read(cx).scroll_manager.is_dragging_minimap();
 
-            window.with_element_namespace("minimap", |window| {
-                layout.minimap.paint(window, cx);
-                if let Some(thumb_bounds) = layout.thumb_layout.thumb_bounds {
-                    let minimap_thumb_color = match layout.thumb_layout.thumb_state {
-                        ScrollbarThumbState::Idle => cx.theme().colors().minimap_thumb_background,
-                        ScrollbarThumbState::Hovered => {
-                            cx.theme().colors().minimap_thumb_hover_background
-                        }
-                        ScrollbarThumbState::Dragging => {
-                            cx.theme().colors().minimap_thumb_active_background
-                        }
-                    };
-                    let minimap_thumb_border = match layout.thumb_border_style {
-                        MinimapThumbBorder::Full => Edges::all(ScrollbarLayout::BORDER_WIDTH),
-                        MinimapThumbBorder::LeftOnly => Edges {
-                            left: ScrollbarLayout::BORDER_WIDTH,
-                            ..Default::default()
-                        },
-                        MinimapThumbBorder::LeftOpen => Edges {
-                            right: ScrollbarLayout::BORDER_WIDTH,
-                            top: ScrollbarLayout::BORDER_WIDTH,
-                            bottom: ScrollbarLayout::BORDER_WIDTH,
-                            ..Default::default()
-                        },
-                        MinimapThumbBorder::RightOpen => Edges {
-                            left: ScrollbarLayout::BORDER_WIDTH,
-                            top: ScrollbarLayout::BORDER_WIDTH,
-                            bottom: ScrollbarLayout::BORDER_WIDTH,
-                            ..Default::default()
-                        },
-                        MinimapThumbBorder::None => Default::default(),
-                    };
+            window.paint_layer(layout.thumb_layout.hitbox.bounds, |window| {
+                window.with_element_namespace("minimap", |window| {
+                    layout.minimap.paint(window, cx);
+                    if let Some(thumb_bounds) = layout.thumb_layout.thumb_bounds {
+                        let minimap_thumb_color = match layout.thumb_layout.thumb_state {
+                            ScrollbarThumbState::Idle => {
+                                cx.theme().colors().minimap_thumb_background
+                            }
+                            ScrollbarThumbState::Hovered => {
+                                cx.theme().colors().minimap_thumb_hover_background
+                            }
+                            ScrollbarThumbState::Dragging => {
+                                cx.theme().colors().minimap_thumb_active_background
+                            }
+                        };
+                        let minimap_thumb_border = match layout.thumb_border_style {
+                            MinimapThumbBorder::Full => Edges::all(ScrollbarLayout::BORDER_WIDTH),
+                            MinimapThumbBorder::LeftOnly => Edges {
+                                left: ScrollbarLayout::BORDER_WIDTH,
+                                ..Default::default()
+                            },
+                            MinimapThumbBorder::LeftOpen => Edges {
+                                right: ScrollbarLayout::BORDER_WIDTH,
+                                top: ScrollbarLayout::BORDER_WIDTH,
+                                bottom: ScrollbarLayout::BORDER_WIDTH,
+                                ..Default::default()
+                            },
+                            MinimapThumbBorder::RightOpen => Edges {
+                                left: ScrollbarLayout::BORDER_WIDTH,
+                                top: ScrollbarLayout::BORDER_WIDTH,
+                                bottom: ScrollbarLayout::BORDER_WIDTH,
+                                ..Default::default()
+                            },
+                            MinimapThumbBorder::None => Default::default(),
+                        };
 
-                    window.paint_quad(quad(
-                        thumb_bounds,
-                        Corners::default(),
-                        minimap_thumb_color,
-                        minimap_thumb_border,
-                        cx.theme().colors().minimap_thumb_border,
-                        BorderStyle::Solid,
-                    ));
-                }
+                        window.paint_layer(minimap_hitbox.bounds, |window| {
+                            window.paint_quad(quad(
+                                thumb_bounds,
+                                Corners::default(),
+                                minimap_thumb_color,
+                                minimap_thumb_border,
+                                cx.theme().colors().minimap_thumb_border,
+                                BorderStyle::Solid,
+                            ));
+                        });
+                    }
+                });
             });
 
             if dragging_minimap {
@@ -7212,7 +7362,7 @@ pub fn render_breadcrumb_text(
                                     h_flex()
                                         .gap_1()
                                         .justify_between()
-                                        .child(Label::new("Show Symbol Outline"))
+                                        .child(Label::new(i18n::t!("fd33925c1b33af21")))
                                         .child(ui::KeyBinding::for_action_in(
                                             &zed_actions::outline::ToggleOutline,
                                             &focus_handle,
@@ -7227,7 +7377,7 @@ pub fn render_breadcrumb_text(
                                             .pt_1()
                                             .border_t_1()
                                             .border_color(cx.theme().colors().border_variant)
-                                            .child(Label::new("Right-Click to Copy Path")),
+                                            .child(Label::new(i18n::t!("be7f385edd235f4a"))),
                                     )
                                 })
                                 .into_any_element()
@@ -7592,7 +7742,7 @@ impl LineWithInvisibles {
                             &Self::split_runs_by_bg_segments(&styles, segments, min_contrast, len)
                         };
                         let shaped_line = window.text_system().shape_line(
-                            line.as_str().into(),
+                            line.clone().into(),
                             font_size,
                             text_runs,
                             None,
@@ -7622,6 +7772,16 @@ impl LineWithInvisibles {
                         if row == max_line_count {
                             return layouts;
                         }
+                    }
+
+                    // The current display line has already exceeded the maximum
+                    // display length. Skip the rest of its chunks without
+                    // processing them (the visible prefix has been laid out
+                    // already, and any further text is not displayed). This
+                    // keeps rendering cost bounded for very long lines (e.g.
+                    // minified JSON), regardless of the line's length.
+                    if line_exceeded_max_len {
+                        continue;
                     }
 
                     if !line_chunk.is_empty() && !line_exceeded_max_len {
@@ -9429,6 +9589,15 @@ impl Element for EditorElement {
                             indent_guides
                         };
 
+                    let bracket_guides = self.layout_bracket_guides(
+                        content_origin,
+                        scroll_pixel_position,
+                        line_height,
+                        &snapshot,
+                        window,
+                        cx,
+                    );
+
                     let crease_trailers =
                         window.with_element_namespace("crease_trailers", |window| {
                             self.prepaint_crease_trailers(
@@ -10030,6 +10199,7 @@ impl Element for EditorElement {
                         visible_display_row_range: start_row..end_row,
                         wrap_guides,
                         indent_guides,
+                        bracket_guides,
                         hitbox,
                         gutter_hitbox,
                         display_hunks,
@@ -10141,6 +10311,8 @@ impl Element for EditorElement {
 
                         self.paint_indent_guides(layout, window, cx);
 
+                        self.paint_bracket_guides(layout, window, cx);
+
                         if layout.gutter_hitbox.size.width > Pixels::ZERO {
                             self.paint_blamed_display_rows(layout, window, cx);
                             self.paint_line_numbers(layout, window, cx);
@@ -10237,6 +10409,14 @@ impl ScrollbarLayoutInformation {
     }
 }
 
+impl IntoElement for EditorElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
 pub struct EditorLayout {
     position_map: Rc<PositionMap>,
     hitbox: Hitbox,
@@ -10247,6 +10427,7 @@ pub struct EditorLayout {
     mode: EditorMode,
     wrap_guides: SmallVec<[(Pixels, bool); 2]>,
     indent_guides: Option<Vec<IndentGuideLayout>>,
+    bracket_guides: Vec<BracketGuideLayout>,
     visible_display_row_range: Range<DisplayRow>,
     active_rows: BTreeMap<DisplayRow, LineHighlightSpec>,
     highlighted_rows: BTreeMap<DisplayRow, LineHighlight>,
@@ -10983,6 +11164,13 @@ pub struct IndentGuideLayout {
     settings: IndentGuideSettings,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct BracketGuideLayout {
+    origin: gpui::Point<Pixels>,
+    length: Pixels,
+    color: Hsla,
+}
+
 enum NavigationOverlayPaintCommand {
     Label(NavigationLabelLayout),
 }
@@ -11008,6 +11196,8 @@ struct NavigationOverlayLayoutContext<'a> {
 }
 
 const LABEL_LINE_HEIGHT_PADDING_PX: f32 = 2.0;
+
+const BRACKET_GUIDE_ALPHA: f32 = 0.45;
 
 pub struct CursorLayout {
     origin: gpui::Point<Pixels>,

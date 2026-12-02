@@ -35,9 +35,9 @@
 
 use editor::{Editor, MultiBuffer};
 use gpui::{AnyElement, ClipboardItem, Entity, EventEmitter, Render, WeakEntity};
-use jupyter_protocol::{ExecutionState, JupyterMessage, JupyterMessageContent, Media, MediaType};
 use language::Buffer;
 use menu;
+use runtimelib::{ExecutionState, JupyterMessage, JupyterMessageContent, MimeBundle, MimeType};
 use ui::{CommonAnimationExt, CopyButton, IconButton, Tooltip, prelude::*};
 
 mod image;
@@ -65,15 +65,15 @@ use crate::repl_settings::ReplSettings;
 use settings::Settings;
 
 /// When deciding what to render from a collection of mediatypes, we need to rank them in order of importance
-fn rank_mime_type(mimetype: &MediaType) -> usize {
+fn rank_mime_type(mimetype: &MimeType) -> usize {
     match mimetype {
-        MediaType::DataTable(_) => 7,
-        MediaType::Html(_) => 6,
-        MediaType::Json(_) => 5,
-        MediaType::Png(_) => 4,
-        MediaType::Jpeg(_) => 3,
-        MediaType::Markdown(_) => 2,
-        MediaType::Plain(_) => 1,
+        MimeType::DataTable(_) => 7,
+        MimeType::Html(_) => 6,
+        MimeType::Json(_) => 5,
+        MimeType::Png(_) => 4,
+        MimeType::Jpeg(_) => 3,
+        MimeType::Markdown(_) => 2,
+        MimeType::Plain(_) => 1,
         // All other media types are not supported in Zed at this time
         _ => 0,
     }
@@ -215,7 +215,7 @@ impl Output {
                             IconName::FileTextOutlined,
                         )
                         .style(ButtonStyle::Transparent)
-                        .tooltip(Tooltip::text("Open in Buffer"))
+                        .tooltip(Tooltip::text(i18n::t!("d78ade0e8894169a")))
                         .on_click({
                             let workspace = workspace.clone();
                             move |_, window, cx| {
@@ -321,7 +321,7 @@ impl Output {
                             let full_error = format!("{}: {}\n{}", ename, evalue, traceback_text);
 
                             CopyButton::new("copy-full-error", full_error)
-                                .tooltip_label("Copy Full Error")
+                                .tooltip_label(i18n::t!("81faf28b52ada60b"))
                         })
                         .child(
                             IconButton::new(
@@ -329,7 +329,7 @@ impl Output {
                                 IconName::FileTextOutlined,
                             )
                             .style(ButtonStyle::Transparent)
-                            .tooltip(Tooltip::text("Open Full Error in Buffer"))
+                            .tooltip(Tooltip::text(i18n::t!("39460b3d1df5cdfe")))
                             .on_click({
                                 let ename = err.ename.clone();
                                 let evalue = err.evalue.clone();
@@ -390,43 +390,42 @@ impl Output {
     }
 
     pub fn new(
-        data: &Media,
+        data: &MimeBundle,
         display_id: Option<String>,
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
         match data.richest(rank_mime_type) {
-            Some(MediaType::Json(json_value)) => match JsonView::from_value(json_value.clone()) {
+            Some(MimeType::Json(json_value)) => match JsonView::from_value(json_value.clone()) {
                 Ok(json_view) => Output::Json {
                     content: cx.new(|_| json_view),
                     display_id,
                 },
                 Err(_) => Output::Message("Failed to parse JSON".to_string()),
             },
-            Some(MediaType::Plain(text)) => Output::Plain {
+            Some(MimeType::Plain(text)) => Output::Plain {
                 content: cx.new(|cx| TerminalOutput::from(text, window, cx)),
                 display_id,
             },
-            Some(MediaType::Markdown(text)) => {
+            Some(MimeType::Markdown(text)) => {
                 let content = cx.new(|cx| MarkdownView::from(text.clone(), cx));
                 Output::Markdown {
                     content,
                     display_id,
                 }
             }
-            Some(MediaType::Png(data)) | Some(MediaType::Jpeg(data)) => match ImageView::from(data)
-            {
+            Some(MimeType::Png(data)) | Some(MimeType::Jpeg(data)) => match ImageView::from(data) {
                 Ok(view) => Output::Image {
                     content: cx.new(|_| view),
                     display_id,
                 },
                 Err(error) => Output::Message(format!("Failed to load image: {}", error)),
             },
-            Some(MediaType::DataTable(data)) => Output::Table {
+            Some(MimeType::DataTable(data)) => Output::Table {
                 content: cx.new(|cx| TableView::new(data, window, cx)),
                 display_id,
             },
-            Some(MediaType::Html(html_content)) => match html::html_to_markdown(html_content) {
+            Some(MimeType::Html(html_content)) => match html::html_to_markdown(html_content) {
                 Ok(markdown_text) => {
                     let content = cx.new(|cx| MarkdownView::from(markdown_text, cx));
                     Output::Markdown {
@@ -535,7 +534,7 @@ impl ExecutionView {
 
             let editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Type here and press Enter", window, cx);
+                editor.set_placeholder_text(i18n::t!("03bdfdc02daf3ba5"), window, cx);
                 if password {
                     editor.set_masked(true, cx);
                 }
@@ -592,7 +591,7 @@ impl ExecutionView {
             }
             JupyterMessageContent::ExecuteReply(reply) => {
                 for payload in reply.payload.iter() {
-                    if let jupyter_protocol::Payload::Page { data, .. } = payload {
+                    if let runtimelib::Payload::Page { data, .. } = payload {
                         let output = Output::new(data, None, window, cx);
                         self.outputs.push(output);
                     }
@@ -660,7 +659,7 @@ impl ExecutionView {
 
     pub fn update_display_data(
         &mut self,
-        data: &Media,
+        data: &MimeBundle,
         display_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -752,7 +751,7 @@ impl ExecutionView {
 impl Render for ExecutionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let status = match &self.status {
-            ExecutionStatus::ConnectingToKernel => Label::new("Connecting to kernel...")
+            ExecutionStatus::ConnectingToKernel => Label::new(i18n::t!("faa5a67edb6ad634"))
                 .color(Color::Muted)
                 .into_any_element(),
             ExecutionStatus::Executing => h_flex()
@@ -763,27 +762,25 @@ impl Render for ExecutionView {
                         .color(Color::Muted)
                         .with_rotate_animation(3),
                 )
-                .child(Label::new("Executing...").color(Color::Muted))
+                .child(Label::new(i18n::t!("85a6abca5da94fa8")).color(Color::Muted))
                 .into_any_element(),
             ExecutionStatus::Finished => Icon::new(IconName::Check)
                 .size(IconSize::Small)
                 .into_any_element(),
-            ExecutionStatus::Unknown => Label::new("Unknown status")
+            ExecutionStatus::Unknown => Label::new(i18n::t!("ec0d9bdb00a4a8f6"))
                 .color(Color::Muted)
                 .into_any_element(),
-            ExecutionStatus::ShuttingDown => Label::new("Kernel shutting down...")
+            ExecutionStatus::ShuttingDown => Label::new(i18n::t!("1d28ab468fcb518a"))
                 .color(Color::Muted)
                 .into_any_element(),
-            ExecutionStatus::Restarting => Label::new("Kernel restarting...")
+            ExecutionStatus::Restarting => Label::new(i18n::t!("469eebbf4650a9ef"))
                 .color(Color::Muted)
                 .into_any_element(),
-            ExecutionStatus::Shutdown => Label::new("Kernel shutdown")
+            ExecutionStatus::Shutdown => Label::new(i18n::t!("04ac40f5ad473261"))
                 .color(Color::Muted)
                 .into_any_element(),
-            ExecutionStatus::Queued => Label::new("Queued...")
-                .color(Color::Muted)
-                .into_any_element(),
-            ExecutionStatus::KernelErrored(error) => Label::new(format!("Kernel error: {}", error))
+            ExecutionStatus::Queued => Label::new(i18n::t!("f938cc565569c161")).color(Color::Muted).into_any_element(),
+            ExecutionStatus::KernelErrored(error) => Label::new(i18n::t_args!("222cba8ca30de9ab", error))
                 .color(Color::Error)
                 .into_any_element(),
         };
@@ -845,9 +842,9 @@ impl Render for ExecutionView {
 mod tests {
     use super::*;
     use gpui::TestAppContext;
-    use jupyter_protocol::{
+    use runtimelib::{
         ClearOutput, ErrorOutput, ExecutionState, InputRequest, JupyterMessage,
-        JupyterMessageContent, MediaType, Status, Stdio, StreamContent,
+        JupyterMessageContent, MimeType, Status, Stdio, StreamContent,
     };
     use settings::SettingsStore;
     use std::path::Path;
@@ -855,13 +852,13 @@ mod tests {
 
     #[test]
     fn test_rank_mime_type_ordering() {
-        let data_table = MediaType::DataTable(Box::default());
-        let html = MediaType::Html(String::new());
-        let json = MediaType::Json(serde_json::json!({}));
-        let png = MediaType::Png(String::new());
-        let jpeg = MediaType::Jpeg(String::new());
-        let markdown = MediaType::Markdown(String::new());
-        let plain = MediaType::Plain(String::new());
+        let data_table = MimeType::DataTable(Box::default());
+        let html = MimeType::Html(String::new());
+        let json = MimeType::Json(serde_json::json!({}));
+        let png = MimeType::Png(String::new());
+        let jpeg = MimeType::Jpeg(String::new());
+        let markdown = MimeType::Markdown(String::new());
+        let plain = MimeType::Plain(String::new());
 
         assert_eq!(rank_mime_type(&data_table), 7);
         assert_eq!(rank_mime_type(&html), 6);
@@ -881,8 +878,8 @@ mod tests {
 
     #[test]
     fn test_rank_mime_type_unsupported_returns_zero() {
-        let svg = MediaType::Svg(String::new());
-        let latex = MediaType::Latex(String::new());
+        let svg = MimeType::Svg(String::new());
+        let latex = MimeType::Latex(String::new());
 
         assert_eq!(rank_mime_type(&svg), 0);
         assert_eq!(rank_mime_type(&latex), 0);

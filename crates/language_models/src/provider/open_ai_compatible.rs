@@ -9,8 +9,8 @@ use language_model::{
     LanguageModelCompletionStream, LanguageModelEffortLevel, LanguageModelId, LanguageModelName,
     LanguageModelProvider, LanguageModelProviderId, LanguageModelProviderName,
     LanguageModelProviderState, LanguageModelRequest, LanguageModelToolChoiceSupport,
-    ModelRateLimiters, PromptCompactionStrategy, ProviderSettingsView, RateLimiter,
-    SubPageProviderSettings, unavailable_error,
+    ModelRateLimiters, ProviderSettingsView, RateLimiter, SubPageProviderSettings,
+    unavailable_error,
 };
 use open_ai::{
     ResponseStreamEvent,
@@ -95,7 +95,6 @@ impl OpenAiCompatibleLanguageModelProvider {
                 any: model.capabilities.tools,
                 none: true,
             },
-            prompt_compaction_strategy: PromptCompactionStrategy::RebuildPrompt,
             supports_streaming_tools: true,
             supports_thinking: default_thinking_reasoning_effort(model).is_some(),
             supported_effort_levels: supported_thinking_effort_levels(model).into(),
@@ -138,10 +137,7 @@ impl OpenAiCompatibleLanguageModelProvider {
     ) -> BoxFuture<
         'static,
         Result<
-            futures::stream::BoxStream<
-                'static,
-                Result<ResponseStreamEvent, LanguageModelCompletionError>,
-            >,
+            futures::stream::BoxStream<'static, Result<ResponseStreamEvent>>,
             LanguageModelCompletionError,
         >,
     > {
@@ -284,6 +280,14 @@ impl LanguageModelProvider for OpenAiCompatibleLanguageModelProvider {
                 .into()
             },
         )))
+    }
+
+    fn configuration_api_key(&self, api_url: &str, cx: &App) -> Option<String> {
+        self.state
+            .read(cx)
+            .api_key_state
+            .key(api_url)
+            .map(|key| key.to_string())
     }
 
     fn set_api_key(&self, api_key: Option<String>, cx: &mut App) -> Task<Result<()>> {

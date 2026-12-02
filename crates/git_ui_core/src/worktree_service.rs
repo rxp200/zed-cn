@@ -128,6 +128,17 @@ enum WorktreeOperation {
     Switch,
 }
 
+/// Where a newly created git worktree should appear.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorktreeOpenTarget {
+    /// Attach the worktree to the project that is already open. This keeps its
+    /// files and git status visible next to the main checkout.
+    CurrentProject,
+    /// Open the worktree as its own workspace, which is what agent threads and
+    /// the title-bar "open in new window" flow expect.
+    NewWorkspace,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RemoteBranchFetchMode {
     Fetch,
@@ -277,6 +288,7 @@ impl Render for WorktreeFetchFailedToast {
                                 RemoteBranchFetchMode::UseLocal,
                                 // User-initiated retry of a foreground create.
                                 true,
+                                WorktreeOpenTarget::CurrentProject,
                                 cx,
                             );
                             task.detach_and_log_err(cx);
@@ -285,7 +297,7 @@ impl Render for WorktreeFetchFailedToast {
                 })),
             )
             .child(
-                Button::new("view-worktree-fetch-log", "Show Error Logs")
+                Button::new("view-worktree-fetch-log", i18n::t!("88e5cebeafca6466"))
                     .color(Color::Muted)
                     .on_click(cx.listener(move |_, _event, window, cx| {
                         cx.emit(DismissEvent);
@@ -433,7 +445,7 @@ async fn fetch_remote_for_worktree_base(
                         FetchOptions::Remote(Remote {
                             name: remote_name.clone().into(),
                         }),
-                        Some(askpass),
+                        askpass,
                         cx,
                     )
                 })
@@ -629,26 +641,26 @@ pub async fn await_and_rollback_on_failure(
 /// Propagates worktree trust from the source workspace to the new workspace.
 /// If the source project's worktrees are all trusted, the new worktree paths
 /// will also be trusted automatically.
-async fn maybe_propagate_worktree_trust(
+fn maybe_propagate_worktree_trust(
     source_workspace: &WeakEntity<Workspace>,
     new_workspace: &Entity<Workspace>,
     paths: &[PathBuf],
     cx: &mut AsyncWindowContext,
 ) {
-    let inherit_restriction = cx.update(|window, cx| {
+    cx.update(|_, cx| {
         if ProjectSettings::get_global(cx).session.trust_all_worktrees {
-            return None;
+            return;
         }
-        let source_workspace = source_workspace.upgrade()?;
-        let source_worktree_store = source_workspace
-            .read(cx)
-            .project()
-            .read(cx)
-            .worktree_store();
-        if TrustedWorktrees::has_restricted_worktrees(&source_worktree_store, cx) {
-            return Some(new_workspace.update(cx, |new_workspace, cx| {
-                new_workspace.inherit_restricted_worktrees(&source_workspace, window, cx)
-            }));
+        let source_is_trusted = source_workspace
+            .upgrade()
+            .map(|workspace| {
+                let source_worktree_store = workspace.read(cx).project().read(cx).worktree_store();
+                !TrustedWorktrees::has_restricted_worktrees(&source_worktree_store, cx)
+            })
+            .unwrap_or(false);
+
+        if !source_is_trusted {
+            return;
         }
 
         let worktree_store = new_workspace.read(cx).project().read(cx).worktree_store();
@@ -667,11 +679,8 @@ async fn maybe_propagate_worktree_trust(
                 });
             }
         }
-        None
-    });
-    if let Ok(Some(inherit_restriction)) = inherit_restriction {
-        inherit_restriction.await;
-    }
+    })
+    .ok();
 
     // After trust propagation, refresh the security modal on the new workspace
     // so it dismisses itself if there are no more restricted worktrees.
@@ -703,6 +712,33 @@ pub fn handle_create_worktree(
         RemoteBranchFetchMode::Fetch,
         // The user explicitly asked to create a worktree, so foreground it.
         true,
+        WorktreeOpenTarget::CurrentProject,
+        cx,
+    );
+    task.detach_and_log_err(cx);
+}
+
+/// Creates a worktree and opens it as its own workspace.
+///
+/// The sidebar's new-thread menu needs the new workspace to host the thread, so
+/// it keeps the pre-import behavior. Other create-worktree entry points use
+/// [`handle_create_worktree`], which imports the worktree into the current
+/// project instead.
+pub fn handle_create_worktree_in_new_workspace(
+    workspace: &mut Workspace,
+    action: &zed_actions::CreateWorktree,
+    window: &mut gpui::Window,
+    fallback_focused_dock: Option<DockPosition>,
+    cx: &mut gpui::Context<Workspace>,
+) {
+    let task = create_worktree_workspace_inner(
+        workspace,
+        action,
+        window,
+        fallback_focused_dock,
+        RemoteBranchFetchMode::Fetch,
+        true,
+        WorktreeOpenTarget::NewWorkspace,
         cx,
     );
     task.detach_and_log_err(cx);
@@ -751,6 +787,7 @@ pub fn create_worktree_workspace(
         RemoteBranchFetchMode::Fetch,
         // Agent-created worktree workspaces open in the background.
         false,
+        WorktreeOpenTarget::NewWorkspace,
         cx,
     )
 }
@@ -762,6 +799,7 @@ fn create_worktree_workspace_inner(
     fallback_focused_dock: Option<DockPosition>,
     remote_branch_fetch_mode: RemoteBranchFetchMode,
     activate: bool,
+    open_target: WorktreeOpenTarget,
     cx: &mut gpui::Context<Workspace>,
 ) -> Task<anyhow::Result<CreatedWorktreeWorkspace>> {
     let project = workspace.project().clone();
@@ -789,7 +827,7 @@ fn create_worktree_workspace_inner(
         workspace.capture_state_for_worktree_switch(window, fallback_focused_dock, cx);
     let workspace_handle = workspace.weak_handle();
     let window_handle = window.window_handle().downcast::<MultiWorkspace>();
-    let remote_connection_options = project.read(cx).remote_connection_options(cx).cloned();
+    let remote_connection_options = project.read(cx).remote_connection_options(cx);
 
     let (git_repos, non_git_paths) = classify_worktrees(project.read(cx), cx);
 
@@ -865,6 +903,7 @@ fn create_worktree_workspace_inner(
             window_handle,
             remote_connection_options,
             activate,
+            open_target,
             &mut cx,
         )
         .await;
@@ -924,7 +963,7 @@ pub fn handle_switch_worktree(
         workspace.capture_state_for_worktree_switch(window, fallback_focused_dock, cx);
     let workspace_handle = workspace.weak_handle();
     let window_handle = window.window_handle().downcast::<MultiWorkspace>();
-    let remote_connection_options = project.read(cx).remote_connection_options(cx).cloned();
+    let remote_connection_options = project.read(cx).remote_connection_options(cx);
 
     let (git_repos, non_git_paths) = classify_worktrees(project.read(cx), cx);
 
@@ -979,6 +1018,7 @@ async fn do_create_worktree(
     window_handle: Option<gpui::WindowHandle<MultiWorkspace>>,
     remote_connection_options: Option<RemoteConnectionOptions>,
     activate: bool,
+    open_target: WorktreeOpenTarget,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<CreatedWorktreeWorkspace> {
     // List existing worktrees from all repos to detect name collisions
@@ -1009,7 +1049,7 @@ async fn do_create_worktree(
                     {
                         existing_worktree_names.push(name.to_string());
                     }
-                    existing_worktree_paths.insert(worktree.path);
+                    existing_worktree_paths.insert(worktree.path.clone());
                 }
             }
             Ok(Err(err)) => {
@@ -1089,6 +1129,49 @@ async fn do_create_worktree(
     let mut all_paths = created_paths;
     let has_non_git = !non_git_paths.is_empty();
     all_paths.extend(non_git_paths.iter().cloned());
+
+    if open_target == WorktreeOpenTarget::CurrentProject {
+        let current_workspace = workspace
+            .upgrade()
+            .ok_or_else(|| anyhow!("the workspace was closed while creating the worktree"))?;
+        let current_project =
+            current_workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        let propagate_trust = cx
+            .update(|_, cx| crate::worktree_import::should_propagate_trust(&current_project, cx))?;
+        let imported = crate::worktree_import::import_worktrees(
+            current_project.clone(),
+            all_paths,
+            propagate_trust,
+            cx,
+        )
+        .await?;
+        let imported_worktree_ids = cx.update(|_, cx| {
+            imported
+                .iter()
+                .filter_map(|path| {
+                    let worktree = crate::worktree_import::find_project_root(
+                        current_project.read(cx),
+                        path,
+                        cx,
+                    )?;
+                    Some(worktree.read(cx).id())
+                })
+                .collect::<HashSet<_>>()
+        })?;
+
+        current_workspace.update(cx, |workspace, cx| {
+            workspace.set_active_worktree_creation(None, false, cx);
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.show_worktree_trust_security_modal(false, window, cx);
+            workspace.run_create_worktree_tasks_for(&imported_worktree_ids, window, cx);
+        })?;
+
+        return Ok(CreatedWorktreeWorkspace {
+            workspace: current_workspace,
+            consolidated_worktrees,
+        });
+    }
 
     let workspace = open_worktree_workspace(
         all_paths,
@@ -1261,7 +1344,7 @@ async fn open_worktree_workspace(
         })
         .await;
 
-    maybe_propagate_worktree_trust(&workspace, &new_workspace, &all_paths, cx).await;
+    maybe_propagate_worktree_trust(&workspace, &new_workspace, &all_paths, cx);
 
     if transfer_state {
         window_handle.update(cx, |_multi_workspace, window, cx| {
@@ -1490,6 +1573,103 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_create_worktree_imports_into_current_project(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.background_executor.clone());
+        cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
+        fs.insert_tree(
+            "/root",
+            json!({
+                "project": {
+                    ".git": {},
+                    "src": {
+                        "main.rs": "fn main() {}",
+                    },
+                },
+            }),
+        )
+        .await;
+
+        let main_project_root = PathBuf::from(path!("/root/project"));
+        let project = Project::test(fs.clone(), [main_project_root.as_path()], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        multi_workspace.update(cx, |multi_workspace, cx| {
+            multi_workspace.retain_active_workspace(cx);
+        });
+
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        workspace.update_in(cx, |workspace, window, cx| {
+            handle_create_worktree(
+                workspace,
+                &zed_actions::CreateWorktree {
+                    worktree_name: Some("feature".to_string()),
+                    branch_target: NewWorktreeBranchTarget::CurrentBranch,
+                },
+                window,
+                None,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+
+        let project_roots = project.read_with(cx, |project, cx| {
+            project
+                .visible_worktrees(cx)
+                .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(
+            project_roots.len(),
+            2,
+            "the new worktree must be attached to the current project"
+        );
+        assert!(
+            project_roots.iter().any(|path| {
+                path != &main_project_root
+                    && path.file_name().and_then(|name| name.to_str()).is_some()
+            }),
+            "the linked worktree directory should be a visible root: {project_roots:?}"
+        );
+
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let repository_count = project.read_with(cx, |project, cx| {
+            project.git_store().read(cx).repositories().len()
+        });
+        assert_eq!(
+            repository_count, 2,
+            "each imported worktree should have its own git repository entry"
+        );
+        let active_repository_path = project.read_with(cx, |project, cx| {
+            project
+                .active_repository(cx)
+                .map(|repository| repository.read(cx).work_directory_abs_path.to_path_buf())
+        });
+        assert!(
+            active_repository_path
+                .as_ref()
+                .is_some_and(|path| path != &main_project_root),
+            "the imported worktree should become the active git repository"
+        );
+
+        let workspace_count = multi_workspace.read_with(cx, |multi_workspace, _| {
+            multi_workspace.workspaces().count()
+        });
+        assert_eq!(
+            workspace_count, 1,
+            "creating a worktree must not open a second workspace"
+        );
+    }
+
+    #[gpui::test]
     async fn test_create_worktree_hook_does_not_run_when_switching_back_to_main_worktree(
         cx: &mut TestAppContext,
     ) {
@@ -1710,100 +1890,6 @@ mod tests {
             !has_modal,
             "security modal should not show for a linked worktree created from a trusted main worktree"
         );
-    }
-
-    #[gpui::test]
-    async fn test_linked_worktree_inherits_stay_in_restricted_mode(cx: &mut TestAppContext) {
-        init_test(cx);
-        cx.update(|cx| {
-            cx.set_global(db::AppDatabase::test_new());
-            project::trusted_worktrees::init(collections::HashMap::default(), cx);
-        });
-
-        let fs = FakeFs::new(cx.background_executor.clone());
-        cx.update(|cx| <dyn Fs>::set_global(fs.clone(), cx));
-        fs.insert_tree(
-            "/root",
-            json!({
-                "project": {
-                    ".git": {},
-                    "src": {
-                        "main.rs": "fn main() {}",
-                    },
-                },
-            }),
-        )
-        .await;
-        let main_project_root = PathBuf::from(path!("/root/project"));
-
-        for (worktree_name, stay_restricted_in_source) in [("undecided", false), ("declined", true)]
-        {
-            let project =
-                Project::test_with_worktree_trust(fs.clone(), [main_project_root.as_path()], cx)
-                    .await;
-            project
-                .update(cx, |project, cx| project.git_scans_complete(cx))
-                .await;
-            let (multi_workspace, window_cx) = cx.add_window_view(|window, cx| {
-                MultiWorkspace::test_new(project.clone(), window, cx)
-            });
-            multi_workspace.update(window_cx, |multi_workspace, cx| {
-                multi_workspace.retain_active_workspace(cx);
-            });
-            let main_workspace = multi_workspace.read_with(window_cx, |multi_workspace, _| {
-                multi_workspace.workspace().clone()
-            });
-
-            if stay_restricted_in_source {
-                main_workspace.update_in(window_cx, |workspace, window, cx| {
-                    workspace.show_worktree_trust_security_modal(true, window, cx);
-                });
-                window_cx.run_until_parked();
-                window_cx.dispatch_action(workspace::ToggleWorktreeSecurity);
-                window_cx.run_until_parked();
-            }
-
-            main_workspace.update_in(window_cx, |workspace, window, cx| {
-                assert!(
-                    workspace
-                        .active_modal::<workspace::security_modal::SecurityModal>(cx)
-                        .is_none(),
-                    "{worktree_name}"
-                );
-                handle_create_worktree(
-                    workspace,
-                    &zed_actions::CreateWorktree {
-                        worktree_name: Some(worktree_name.to_string()),
-                        branch_target: NewWorktreeBranchTarget::CurrentBranch,
-                    },
-                    window,
-                    None,
-                    cx,
-                );
-            });
-            window_cx.run_until_parked();
-
-            let new_workspace = multi_workspace.read_with(window_cx, |multi_workspace, _| {
-                multi_workspace.workspace().clone()
-            });
-            assert_ne!(new_workspace, main_workspace, "{worktree_name}");
-            new_workspace.read_with(window_cx, |workspace, cx| {
-                assert!(
-                    project::trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(
-                        &workspace.project().read(cx).worktree_store(),
-                        cx,
-                    ),
-                    "{worktree_name}"
-                );
-                assert_eq!(
-                    workspace
-                        .active_modal::<workspace::security_modal::SecurityModal>(cx)
-                        .is_some(),
-                    !stay_restricted_in_source,
-                    "{worktree_name}"
-                );
-            });
-        }
     }
 
     #[test]

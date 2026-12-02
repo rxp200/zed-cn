@@ -224,11 +224,8 @@ impl CachedMermaidDiagram {
             async move |this, cx| {
                 let value = cx
                     .background_spawn(async move {
-                        let svg_string = mermaid_render::render_to_svg(
-                            &contents.contents,
-                            &mermaid_theme,
-                            &svg_renderer,
-                        )?;
+                        let svg_string =
+                            mermaid_render::render_to_svg(&contents.contents, &mermaid_theme)?;
                         let tree = svg_renderer
                             .parse_svg(svg_string.as_bytes())
                             .map_err(|error| anyhow::anyhow!("{error}"))?;
@@ -347,6 +344,27 @@ impl CachedMermaidDiagram {
     }
 }
 
+/// Merman has somewhat limited text measurement capabilities.
+///
+/// When it doesn't have metrics for any of the specified fonts, it chooses a
+/// fairly narrow width, which causes visible overflow. Adding `sans-serif`
+/// allows it to fall back to a more conservative (i.e. wider) measurement.
+///
+/// This isn't perfect - very wide fonts will likely still cause overflow. A
+/// proper fix would involve somehow piping `resvg`'s actual measurements into
+/// `merman`, but that is a lot of work for a fairly uncommon edge case.
+fn mermaid_font_family(font_family: &str) -> String {
+    let font_family = gpui::font_name_with_fallbacks(font_family, "system-ui");
+    if font_family
+        .split(',')
+        .any(|family| family.trim().eq_ignore_ascii_case("sans-serif"))
+    {
+        font_family.to_string()
+    } else {
+        format!("{font_family}, sans-serif")
+    }
+}
+
 fn build_mermaid_theme(cx: &Context<Markdown>) -> mermaid_render::MermaidTheme {
     let colors = cx.theme().colors();
     let theme_settings = ThemeSettings::get_global(cx);
@@ -358,11 +376,7 @@ fn build_mermaid_theme(cx: &Context<Markdown>) -> mermaid_render::MermaidTheme {
 
     mermaid_render::MermaidTheme {
         dark_mode: is_dark,
-        font_family: gpui::font_name_with_fallbacks(
-            theme_settings.mermaid_font_family().as_ref(),
-            "system-ui",
-        )
-        .to_string(),
+        font_family: mermaid_font_family(theme_settings.mermaid_font_family().as_ref()),
         background: colors.editor_background,
         primary_color: colors.surface_background,
         primary_text_color: colors.text,
@@ -588,10 +602,8 @@ pub(crate) fn render_mermaid_diagram(
                 render_mermaid_code_view(&parsed.contents.contents)
             } else {
                 let rasterized_scale = cached.map_or(1.0, |cached| cached.rasterized_scale);
-                let image_element =
-                    img(ImageSource::Render(render_image.clone())).with_fallback(|| {
-                        Label::new("Failed to Load Mermaid Diagram").into_any_element()
-                    });
+                let image_element = img(ImageSource::Render(render_image.clone()))
+                    .with_fallback(|| Label::new(i18n::t!("8e2276eca39ce1b6")).into_any_element());
                 let scroll_handle = markdown.update(cx, |markdown, _| {
                     markdown.mermaid_scroll_handle(source_offset)
                 });
@@ -651,7 +663,7 @@ pub(crate) fn render_mermaid_diagram(
                 let fallback_element =
                     img(ImageSource::Render(fallback.clone())).with_fallback(|| {
                         div()
-                            .child(Label::new("Failed to load mermaid diagram"))
+                            .child(Label::new(i18n::t!("8e2276eca39ce1b6")))
                             .into_any_element()
                     });
                 let scroll_handle = markdown.update(cx, |markdown, _| {
@@ -706,7 +718,7 @@ pub(crate) fn render_mermaid_diagram(
                     .child(render_mermaid_code_view(&parsed.contents.contents))
                     .child(
                         div().absolute().top_1().right_2().child(
-                            Label::new("Rendering...")
+                            Label::new(i18n::t!("7bcbd9f8989cb958"))
                                 .size(LabelSize::XSmall)
                                 .color(Color::Muted)
                                 .with_animation(
@@ -813,7 +825,7 @@ fn render_mermaid_tab_header(
         .gap_0p5()
         .mb_2p5()
         .child(
-            Button::new(preview_id, "Preview")
+            Button::new(preview_id, i18n::t!("13d61fea9f174905"))
                 .label_size(LabelSize::Small)
                 .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                 .toggle_state(!showing_code)
@@ -827,7 +839,7 @@ fn render_mermaid_tab_header(
                 }),
         )
         .child(
-            Button::new(code_id, "Code")
+            Button::new(code_id, i18n::t!("e6f04ffbaa424001"))
                 .label_size(LabelSize::Small)
                 .selected_style(ButtonStyle::Tinted(TintColor::Accent))
                 .toggle_state(showing_code)
@@ -882,7 +894,7 @@ fn render_mermaid_zoom_indicator(
     h_flex()
         .gap_0p5()
         .child(
-            Label::new(format!("Zoom {percentage}%"))
+            Label::new(i18n::t!("a56e03fa3eb2bf67", percentage = percentage))
                 .size(LabelSize::Small)
                 .color(Color::Muted),
         )
@@ -893,7 +905,7 @@ fn render_mermaid_zoom_indicator(
             )
             .icon_size(IconSize::Small)
             .icon_color(Color::Muted)
-            .tooltip(Tooltip::text("Reset Zoom"))
+            .tooltip(Tooltip::text(i18n::t!("c9cdc9678c5163e9")))
             .on_click(move |_event, window, cx| {
                 let zoom_changed = markdown.update(cx, |markdown, cx| {
                     let current_zoom = markdown.mermaid_zoom_level(source_offset);
@@ -1101,6 +1113,31 @@ mod tests {
             .position(|diagram| diagram == &new_content)?;
         MermaidState::get_fallback_image(idx, old_full_order, new_full_order.len(), cache)
             .map(|(image, _)| image)
+    }
+
+    #[test]
+    fn test_mermaid_font_family_resolves_zed_virtual_fonts() {
+        assert_eq!(
+            super::mermaid_font_family(".ZedSans"),
+            "IBM Plex Sans, sans-serif"
+        );
+        assert_eq!(
+            super::mermaid_font_family("Zed Plex Sans"),
+            "IBM Plex Sans, sans-serif"
+        );
+        assert_eq!(super::mermaid_font_family(".ZedMono"), "Lilex, sans-serif");
+        assert_eq!(
+            super::mermaid_font_family(".SystemUIFont"),
+            "system-ui, sans-serif"
+        );
+        assert_eq!(
+            super::mermaid_font_family("Custom Font"),
+            "Custom Font, sans-serif"
+        );
+        assert_eq!(
+            super::mermaid_font_family("Custom Font, sans-serif"),
+            "Custom Font, sans-serif"
+        );
     }
 
     #[test]

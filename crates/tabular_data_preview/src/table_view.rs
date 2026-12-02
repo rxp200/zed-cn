@@ -9,12 +9,12 @@
 
 use std::{
     collections::HashMap,
-    ops::RangeInclusive,
     time::{Duration, Instant},
 };
 
 use gpui::{
-    App, AppContext, Entity, FocusHandle, Focusable, ListAlignment, ListState, Point, Task, Window,
+    App, AppContext, Entity, EventEmitter, FocusHandle, Focusable, ListAlignment, ListState, Point,
+    Subscription, Task, Window,
 };
 use ui::{
     AbsoluteLength, ResizableColumnsState, SharedString, TableInteractionState,
@@ -22,10 +22,10 @@ use ui::{
 };
 
 use crate::{
-    ClearSelection, ExtendSelection, MoveFocusedCell, MoveUnit, NavigationDirection,
+    EditCell, MoveFocusedCell, NavigationDirection,
     settings::TableViewSettings,
     table_data_engine::{DisplayToDataMapping, TableDataEngine},
-    types::{AnyColumn, DataCellId, DisplayRow, TableLikeContent},
+    types::{AnyColumn, DataCellId, DisplayRow, TableCell, TableLikeContent},
 };
 
 /// The keyboard cursor: which cell is currently focused for navigation.
@@ -51,20 +51,6 @@ impl CellSelection {
 
     pub fn is_single_cell(&self) -> bool {
         self.anchor == self.focus
-    }
-
-    /// Returns display-space bounding box `(min_display_row..=max_display_row, min_col..=max_col)` if both anchor and focus are visible.
-    pub fn display_bounds(
-        &self,
-        d2d: &DisplayToDataMapping,
-    ) -> Option<(RangeInclusive<usize>, RangeInclusive<usize>)> {
-        let anchor_row = d2d.get_display_row(self.anchor.row)?.0;
-        let focus_row = d2d.get_display_row(self.focus.row)?.0;
-        let min_row = anchor_row.min(focus_row);
-        let max_row = anchor_row.max(focus_row);
-        let min_col = self.anchor.col.0.min(self.focus.col.0);
-        let max_col = self.anchor.col.0.max(self.focus.col.0);
-        Some((min_row..=max_row, min_col..=max_col))
     }
 }
 
@@ -109,6 +95,26 @@ impl PerformanceMetrics {
     }
 }
 
+/// Emitted when a user commits an inline cell edit.
+///
+/// Producers that can write edits back (a delimited-text file backing a buffer, for example)
+/// subscribe to this and translate the value into their own storage. Producers that only
+/// render content never enable editing and therefore never see this event.
+pub struct CellEdited {
+    pub cell: DataCellId,
+    pub value: SharedString,
+}
+
+impl EventEmitter<CellEdited> for TableView {}
+
+/// The inline editor for the cell currently being edited.
+pub(crate) struct CellEditState {
+    pub(crate) cell: DataCellId,
+    pub(crate) editor: Entity<editor::Editor>,
+    /// Commits the edit when the inline editor loses focus, as spreadsheets do.
+    _blur_subscription: Subscription,
+}
+
 pub struct TableView {
     pub(crate) engine: TableDataEngine,
     pub(crate) focus_handle: FocusHandle,
@@ -130,6 +136,11 @@ pub struct TableView {
     pub(crate) is_loading: bool,
     /// The keyboard navigation cursor. `None` until the user first navigates.
     pub(crate) selection: Option<CellSelection>,
+    /// Whether the producer accepts edited cell values. Disabled by default so read-only
+    /// content (spreadsheets, database result sets, ...) cannot be edited by accident.
+    pub(crate) editable: bool,
+    /// The cell currently being edited inline, if any.
+    pub(crate) editing: Option<CellEditState>,
 }
 
 impl TableView {
@@ -161,6 +172,8 @@ impl TableView {
             row_height,
             is_loading: false,
             selection: None,
+            editable: false,
+            editing: None,
         }
     }
 
@@ -206,6 +219,21 @@ impl TableView {
                 );
             }
         });
+    }
+
+    /// Sets the width of every data column; the row-number column keeps its
+    /// own width. Producers that know their content (for example a worksheet
+    /// whose columns should fit their values) use this after `set_contents`.
+    pub fn set_data_column_widths(&mut self, widths: &[AbsoluteLength], cx: &mut Context<Self>) {
+        self.column_widths.update(cx, |state, _cx| {
+            for (index, width) in widths.iter().enumerate() {
+                if index + 1 >= state.cols() {
+                    break;
+                }
+                state.set_column_configuration(index + 1, *width, TableResizeBehavior::Resizable);
+            }
+        });
+        cx.notify();
     }
 
     pub fn clear_filters(&mut self, col: AnyColumn, cx: &mut Context<Self>) {
@@ -255,32 +283,149 @@ impl TableView {
 
     #[inline]
     pub(crate) fn is_selection_enabled(&self) -> bool {
-        cfg!(any(test, debug_assertions))
+        self.editable || cfg!(any(test, debug_assertions))
+    }
+
+    /// Allow or forbid inline cell editing. A producer that does not call this keeps the grid
+    /// read-only, which is the default for every non-delimited source.
+    pub fn set_editable(&mut self, editable: bool, cx: &mut Context<Self>) {
+        if self.editable == editable {
+            return;
+        }
+        self.editable = editable;
+        if !editable {
+            self.editing = None;
+        }
+        cx.notify();
+    }
+
+    /// The cursor cell, if the user has navigated the grid yet.
+    pub fn selection(&self) -> Option<CellSelection> {
+        self.selection
+    }
+
+    /// The value an inline editor starts from: the decoded cell content, without the quoting
+    /// the source file may use for it. A padding cell starts empty.
+    pub fn cell_display_value(&self, cell: DataCellId) -> Option<SharedString> {
+        match self.engine.contents.get_row(cell.row)?.get(cell.col)? {
+            TableCell::Real { cached_value, .. } => Some(cached_value.clone()),
+            TableCell::Generated(value) => Some(value.clone()),
+            TableCell::Virtual => Some(SharedString::default()),
+        }
+    }
+
+    /// Opens an inline editor over `cell`.
+    pub(crate) fn begin_cell_edit(
+        &mut self,
+        cell: DataCellId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.editable {
+            return;
+        }
+        // Committing first keeps the previous value from being silently dropped when the user
+        // double-clicks straight from one cell into another.
+        self.commit_cell_edit(cx);
+
+        let Some(value) = self.cell_display_value(cell) else {
+            return;
+        };
+
+        let editor = cx.new(|cx| {
+            let mut editor = editor::Editor::single_line(window, cx);
+            editor.set_text(value.as_ref(), window, cx);
+            editor.select_all(&editor::actions::SelectAll, window, cx);
+            editor
+        });
+
+        let blur_subscription =
+            cx.subscribe(&editor, |this, _, event: &editor::EditorEvent, cx| {
+                if matches!(event, editor::EditorEvent::Blurred) {
+                    this.commit_cell_edit(cx);
+                }
+            });
+
+        let focus_handle = editor.read(cx).focus_handle(cx);
+        window.focus(&focus_handle, cx);
+
+        self.selection = Some(CellSelection::single_cell(cell));
+        self.editing = Some(CellEditState {
+            cell,
+            editor,
+            _blur_subscription: blur_subscription,
+        });
+        cx.notify();
+    }
+
+    /// Sends the inline editor's text to the producer and closes the editor.
+    pub(crate) fn commit_cell_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.editing.take() else {
+            return;
+        };
+        let value: SharedString = state.editor.read(cx).text(cx).into();
+        cx.emit(CellEdited {
+            cell: state.cell,
+            value,
+        });
+        cx.notify();
+    }
+
+    /// Closes the inline editor without reporting a value.
+    pub(crate) fn cancel_cell_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editing.take().is_none() {
+            return;
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Opens an inline editor over the focused cell (Enter, F2).
+    pub(crate) fn edit_focused_cell(
+        &mut self,
+        _: &EditCell,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(selection) = self.selection else {
+            return;
+        };
+        self.begin_cell_edit(selection.focus, window, cx);
+    }
+
+    /// Commits the inline editor (Enter). Propagates so an unrelated `menu::Confirm` still
+    /// reaches handlers outside the grid.
+    pub(crate) fn confirm_cell_edit(
+        &mut self,
+        _: &menu::Confirm,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing.is_none() {
+            cx.propagate();
+            return;
+        }
+        self.commit_cell_edit(cx);
+        self.focus_handle.focus(window, cx);
+    }
+
+    /// Discards the inline editor (Escape).
+    pub(crate) fn cancel_inline_edit(
+        &mut self,
+        _: &editor::actions::Cancel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editing.is_none() {
+            cx.propagate();
+            return;
+        }
+        self.cancel_cell_edit(window, cx);
     }
 
     pub(crate) fn move_focused_cell(
         &mut self,
         action: &MoveFocusedCell,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.navigate(action.direction, action.unit, false, window, cx);
-    }
-
-    pub(crate) fn extend_selection(
-        &mut self,
-        action: &ExtendSelection,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.navigate(action.direction, action.unit, true, window, cx);
-    }
-
-    fn navigate(
-        &mut self,
-        direction: NavigationDirection,
-        unit: MoveUnit,
-        extend: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -295,63 +440,27 @@ impl TableView {
             return;
         }
 
-        let (anchor, (current_row, current_col)) = match self.selection.as_ref() {
-            Some(selection) => {
-                let focus_pos = self
-                    .engine
-                    .d2d_mapping()
-                    .get_display_row(selection.focus.row)
-                    .map(|r| (r.0, selection.focus.col.0))
-                    .unwrap_or((0, 0));
-                (selection.anchor, focus_pos)
-            }
-            None => {
-                let Some(initial_row) = self.engine.d2d_mapping().get_data_row(DisplayRow(0))
-                else {
-                    return;
-                };
-                let initial_cell = DataCellId::new(initial_row, AnyColumn(0));
-                (initial_cell, (0, 0))
-            }
-        };
+        let current_pos = self.selection.as_ref().and_then(|selection| {
+            self.engine
+                .d2d_mapping()
+                .get_display_row(selection.focus.row)
+                .map(|r| (r.0, selection.focus.col.0))
+        });
 
-        let (new_row, new_column) = if self.selection.is_none() && !extend && unit == MoveUnit::Cell
-        {
-            // First single-cell move initializes focus at (0, 0) without skipping
-            (0, 0)
-        } else {
-            self.compute_move((current_row, current_col), direction, unit, cx)
+        let (new_row, new_column) = match current_pos {
+            Some(pos) => self.compute_move(pos, action.direction),
+            None => (0, 0),
         };
 
         let Some(new_data_row) = self.engine.d2d_mapping().get_data_row(DisplayRow(new_row)) else {
             return;
         };
         let new_cell = DataCellId::new(new_data_row, AnyColumn(new_column));
+        self.selection = Some(CellSelection::single_cell(new_cell));
 
-        self.selection = Some(if extend {
-            CellSelection::new(anchor, new_cell)
-        } else {
-            CellSelection::single_cell(new_cell)
-        });
-
-        self.scroll_to_reveal_row(new_row, direction);
+        self.scroll_to_reveal_row(new_row, action.direction);
         self.scroll_to_reveal_column(new_column, window, cx);
         cx.notify();
-    }
-
-    pub fn clear_selection(
-        &mut self,
-        _: &ClearSelection,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.is_selection_enabled() {
-            return;
-        }
-
-        if self.selection.take().is_some() {
-            cx.notify();
-        }
     }
 
     pub(crate) fn scroll_to_reveal_row(&self, row: usize, direction: NavigationDirection) {
@@ -382,55 +491,16 @@ impl TableView {
         &self,
         current: (usize, usize),
         direction: NavigationDirection,
-        unit: MoveUnit,
-        _cx: &App,
     ) -> (usize, usize) {
         let row_count = self.engine.d2d_mapping().visible_row_count();
         let column_count = self.engine.contents.number_of_cols;
         let (row, column) = current;
 
-        let item_height = self.row_height + px(1.0);
-        let viewport_height = self.list_state.viewport_bounds().size.height;
-        let visible_rows = if item_height > px(0.) && viewport_height > px(0.) {
-            (viewport_height / item_height).floor() as usize
-        } else {
-            1
-        };
-        // 1 row of context overlap: moving by (visible_rows - 2) ensures that
-        // jumping from an edge leaves exactly 1 row of context, perfectly matching the 1-row reveal cushion.
-        let page_rows = visible_rows.saturating_sub(2).max(1);
-
         match direction {
-            NavigationDirection::Up => {
-                let delta = match unit {
-                    MoveUnit::Cell => 1,
-                    MoveUnit::Page => page_rows,
-                    MoveUnit::Edge => row,
-                };
-                (row.saturating_sub(delta), column)
-            }
-            NavigationDirection::Down => {
-                let delta = match unit {
-                    MoveUnit::Cell => 1,
-                    MoveUnit::Page => page_rows,
-                    MoveUnit::Edge => row_count.saturating_sub(1).saturating_sub(row),
-                };
-                ((row + delta).min(row_count.saturating_sub(1)), column)
-            }
-            NavigationDirection::Left => {
-                let delta = match unit {
-                    MoveUnit::Cell | MoveUnit::Page => 1,
-                    MoveUnit::Edge => column,
-                };
-                (row, column.saturating_sub(delta))
-            }
-            NavigationDirection::Right => {
-                let delta = match unit {
-                    MoveUnit::Cell | MoveUnit::Page => 1,
-                    MoveUnit::Edge => column_count.saturating_sub(1).saturating_sub(column),
-                };
-                (row, (column + delta).min(column_count.saturating_sub(1)))
-            }
+            NavigationDirection::Up => (row.saturating_sub(1), column),
+            NavigationDirection::Down => ((row + 1).min(row_count.saturating_sub(1)), column),
+            NavigationDirection::Left => (row, column.saturating_sub(1)),
+            NavigationDirection::Right => (row, (column + 1).min(column_count.saturating_sub(1))),
         }
     }
 
@@ -475,8 +545,6 @@ impl Focusable for TableView {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use gpui::{Action, TestAppContext, VisualTestContext};
 
     use super::*;
@@ -527,17 +595,6 @@ mod tests {
         });
     }
 
-    fn selection_bounds(
-        view: &Entity<TableView>,
-        cx: &VisualTestContext,
-    ) -> Option<(RangeInclusive<usize>, RangeInclusive<usize>)> {
-        view.read_with(cx, |this, _| {
-            this.selection
-                .as_ref()?
-                .display_bounds(this.engine.d2d_mapping())
-        })
-    }
-
     fn selection_cells(
         view: &Entity<TableView>,
         cx: &VisualTestContext,
@@ -548,55 +605,32 @@ mod tests {
         })
     }
 
-    #[test]
-    fn test_cell_selection_display_bounds() {
-        let mut d2d = DisplayToDataMapping::default();
-        d2d.mapping = Arc::new(HashMap::from([
-            (DisplayRow(0), DataRow(5)),
-            (DisplayRow(1), DataRow(2)),
-            (DisplayRow(2), DataRow(8)),
-        ]));
-
-        let selection = CellSelection::new(
-            DataCellId::new(DataRow(5), AnyColumn(1)),
-            DataCellId::new(DataRow(8), AnyColumn(3)),
-        );
-
-        assert_eq!(selection.display_bounds(&d2d), Some((0..=2, 1..=3)));
-    }
-
     #[gpui::test]
-    fn test_compute_move_directions_and_edges(cx: &mut TestAppContext) {
+    fn test_compute_move_directions(cx: &mut TestAppContext) {
         let (view, cx) = setup_test_view(cx, 10, 5);
 
-        view.read_with(cx, |this, cx| {
-            use MoveUnit as U;
-            use NavigationDirection as N;
-            assert_eq!(this.compute_move((0, 0), N::Down, U::Cell, cx), (1, 0));
-            assert_eq!(this.compute_move((0, 0), N::Right, U::Cell, cx), (0, 1));
-            assert_eq!(this.compute_move((0, 0), N::Up, U::Cell, cx), (0, 0));
-            assert_eq!(this.compute_move((0, 0), N::Left, U::Cell, cx), (0, 0));
-            assert_eq!(this.compute_move((9, 4), N::Down, U::Cell, cx), (9, 4));
-            assert_eq!(this.compute_move((9, 4), N::Right, U::Cell, cx), (9, 4));
-            assert_eq!(this.compute_move((3, 2), N::Up, U::Edge, cx), (0, 2));
-            assert_eq!(this.compute_move((3, 2), N::Down, U::Edge, cx), (9, 2));
-            assert_eq!(this.compute_move((3, 2), N::Left, U::Edge, cx), (3, 0));
-            assert_eq!(this.compute_move((3, 2), N::Right, U::Edge, cx), (3, 4));
+        use NavigationDirection as Nav;
+        view.read_with(cx, |this, _| {
+            assert_eq!(this.compute_move((0, 0), Nav::Down), (1, 0));
+            assert_eq!(this.compute_move((0, 0), Nav::Right), (0, 1));
+            assert_eq!(this.compute_move((0, 0), Nav::Up), (0, 0));
+            assert_eq!(this.compute_move((0, 0), Nav::Left), (0, 0));
+            assert_eq!(this.compute_move((9, 4), Nav::Down), (9, 4));
+            assert_eq!(this.compute_move((9, 4), Nav::Right), (9, 4));
         });
     }
 
     #[gpui::test]
-    fn test_navigation_and_selection_actions(cx: &mut TestAppContext) {
+    fn test_move_focused_cell_action(cx: &mut TestAppContext) {
         let (view, cx) = setup_test_view(cx, 10, 5);
-
         let cell = |row, column| DataCellId::new(DataRow(row), AnyColumn(column));
-        let move_focus = |direction, unit| MoveFocusedCell { direction, unit };
-        let extend = |direction, unit| ExtendSelection { direction, unit };
 
         // 1. First move initializes focus at (0, 0)
         dispatch(
             &view,
-            &move_focus(NavigationDirection::Down, MoveUnit::Cell),
+            &MoveFocusedCell {
+                direction: NavigationDirection::Down,
+            },
             cx,
         );
         assert_eq!(selection_cells(&view, cx), Some((cell(0, 0), cell(0, 0))));
@@ -604,41 +638,18 @@ mod tests {
         // 2. Step Down and Right -> single cell focus at (1, 1)
         dispatch(
             &view,
-            &move_focus(NavigationDirection::Down, MoveUnit::Cell),
+            &MoveFocusedCell {
+                direction: NavigationDirection::Down,
+            },
             cx,
         );
         dispatch(
             &view,
-            &move_focus(NavigationDirection::Right, MoveUnit::Cell),
+            &MoveFocusedCell {
+                direction: NavigationDirection::Right,
+            },
             cx,
         );
         assert_eq!(selection_cells(&view, cx), Some((cell(1, 1), cell(1, 1))));
-
-        // 3. Extend selection Down and Right -> bounding box (1..=2, 1..=2)
-        dispatch(
-            &view,
-            &extend(NavigationDirection::Down, MoveUnit::Cell),
-            cx,
-        );
-        dispatch(
-            &view,
-            &extend(NavigationDirection::Right, MoveUnit::Cell),
-            cx,
-        );
-        assert_eq!(selection_cells(&view, cx), Some((cell(1, 1), cell(2, 2))));
-        assert_eq!(selection_bounds(&view, cx), Some((1..=2, 1..=2)));
-
-        // 4. Extend to bottom edge -> bounding box (1..=9, 1..=2)
-        dispatch(
-            &view,
-            &extend(NavigationDirection::Down, MoveUnit::Edge),
-            cx,
-        );
-        assert_eq!(selection_cells(&view, cx), Some((cell(1, 1), cell(9, 2))));
-        assert_eq!(selection_bounds(&view, cx), Some((1..=9, 1..=2)));
-
-        // 5. Clear selection
-        dispatch(&view, &ClearSelection, cx);
-        assert_eq!(selection_bounds(&view, cx), None);
     }
 }

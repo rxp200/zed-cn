@@ -50,7 +50,6 @@ pub struct Call {
     pub target: Location,
     pub site_count: usize,
     pub label: Option<Arc<CodeLabel>>,
-    pub label_includes_detail: bool,
     pub display: CallDisplay,
 }
 
@@ -61,7 +60,6 @@ pub struct CallDisplay {
     pub path: Option<SharedString>,
     pub full_signature: SharedString,
     pub label_text: Option<SharedString>,
-    pub separate_detail: Option<SharedString>,
     pub needs_tooltip: bool,
 }
 
@@ -129,7 +127,6 @@ pub async fn fetch_calls(
                         target,
                         site_count,
                         label: None,
-                        label_includes_detail: false,
                         display: CallDisplay::default(),
                     }
                 })
@@ -539,19 +536,19 @@ impl PickerDelegate for CallHierarchyDelegate {
     type ListItem = ListItem;
 
     fn name() -> &'static str {
-        "call hierarchy"
+        i18n::t!("9b05add60f67a49e")
     }
 
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str> {
         match (&self.root_item, self.mode) {
             (Some(root), CallHierarchyMode::Incoming) => {
-                Arc::from(format!("Search calls to `{}`...", root.name))
+                Arc::from(i18n::t_args!("b9efef0fbfc291b0", root.name))
             }
             (Some(root), CallHierarchyMode::Outgoing) => {
-                Arc::from(format!("Search calls from `{}`...", root.name))
+                Arc::from(i18n::t_args!("8a81239e38769353", root.name))
             }
-            (None, CallHierarchyMode::Incoming) => Arc::from("Search incoming calls..."),
-            (None, CallHierarchyMode::Outgoing) => Arc::from("Search outgoing calls..."),
+            (None, CallHierarchyMode::Incoming) => Arc::from(i18n::t!("db7eb3e6b8484ec0")),
+            (None, CallHierarchyMode::Outgoing) => Arc::from(i18n::t!("1b73745e841173a3")),
         }
     }
 
@@ -565,16 +562,16 @@ impl PickerDelegate for CallHierarchyDelegate {
 
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
         Some(SharedString::new_static(match self.state {
-            FetchState::Loading => "Fetching call hierarchy…",
-            FetchState::NoSymbol => "No callable symbol under the cursor",
+            FetchState::Loading => i18n::t!("07f15566382e0879"),
+            FetchState::NoSymbol => i18n::t!("0761063ca196ccdc"),
             FetchState::Loaded => {
                 if self.calls.is_empty() {
                     match self.mode {
-                        CallHierarchyMode::Incoming => "No incoming calls found",
-                        CallHierarchyMode::Outgoing => "No outgoing calls found",
+                        CallHierarchyMode::Incoming => i18n::t!("6264b4d81c83575d"),
+                        CallHierarchyMode::Outgoing => i18n::t!("f17bf670c3e1c67e"),
                     }
                 } else {
-                    "No matches"
+                    i18n::t!("336cba9a92414d13")
                 }
             }
         }))
@@ -700,8 +697,8 @@ impl PickerDelegate for CallHierarchyDelegate {
         }
         let focus_handle = self.focus_handle.clone();
         let expand_label = match self.mode {
-            CallHierarchyMode::Incoming => "Show Callers",
-            CallHierarchyMode::Outgoing => "Show Callees",
+            CallHierarchyMode::Incoming => i18n::t!("4927c84269b8a769"),
+            CallHierarchyMode::Outgoing => i18n::t!("95af978f789dc461"),
         };
         Some(
             h_flex()
@@ -714,7 +711,7 @@ impl PickerDelegate for CallHierarchyDelegate {
                 .border_color(cx.theme().colors().border_variant)
                 .when(!self.root_stack.is_empty(), |this| {
                     this.child(
-                        Button::new("collapse-call", "Back")
+                        Button::new("collapse-call", i18n::t!("572cf45ba43634b3"))
                             .key_binding(
                                 KeyBinding::for_action_in(&menu::SelectParent, &focus_handle, cx)
                                     .map(|key_binding| key_binding.size(rems_from_px(12_f32))),
@@ -737,7 +734,7 @@ impl PickerDelegate for CallHierarchyDelegate {
                     )
                 })
                 .child(
-                    Button::new("toggle-direction", "Switch Direction")
+                    Button::new("toggle-direction", i18n::t!("14c2d57b1803e5d9"))
                         .key_binding(
                             KeyBinding::for_action_in(&ToggleDirection, &focus_handle, cx)
                                 .map(|key_binding| key_binding.size(rems_from_px(12_f32))),
@@ -765,7 +762,6 @@ impl PickerDelegate for CallHierarchyDelegate {
         let tooltip_max_width = self.modal_width;
         let full_signature = call.display.full_signature.clone();
         let full_path = call.display.path.clone();
-        let separate_detail = call.display.separate_detail.clone();
 
         Some(
             ListItem::new(ix)
@@ -777,7 +773,6 @@ impl PickerDelegate for CallHierarchyDelegate {
                         .text_ui(cx)
                         .child(
                             h_flex()
-                                .gap_1()
                                 .overflow_x_hidden()
                                 .text_size(ThemeSettings::get_global(cx).buffer_font_size(cx))
                                 .child(name_styled)
@@ -795,7 +790,6 @@ impl PickerDelegate for CallHierarchyDelegate {
                         AnyView::from(cx.new(|_| CallSignatureTooltip {
                             label: tooltip_label.clone(),
                             full_signature: full_signature.clone(),
-                            separate_detail: separate_detail.clone(),
                             path: full_path.clone(),
                             max_width: tooltip_max_width,
                         }))
@@ -808,7 +802,6 @@ impl PickerDelegate for CallHierarchyDelegate {
 struct CallSignatureTooltip {
     label: Option<(Arc<CodeLabel>, SharedString)>,
     full_signature: SharedString,
-    separate_detail: Option<SharedString>,
     path: Option<SharedString>,
     max_width: Pixels,
 }
@@ -818,9 +811,8 @@ impl Render for CallSignatureTooltip {
         let mut signature_style = buffer_text_style(cx);
         signature_style.line_height =
             relative(ThemeSettings::get_global(cx).buffer_line_height.value());
-        let separate_detail = self.separate_detail.clone();
         let signature = match &self.label {
-            Some((label, label_text)) => StyledText::new(label_text)
+            Some((label, label_text)) => StyledText::new(label_text.clone())
                 .with_default_highlights(
                     &signature_style,
                     cx.theme().syntax().resolve_runs(&label.runs),
@@ -831,26 +823,10 @@ impl Render for CallSignatureTooltip {
         let buffer_font_size = ThemeSettings::get_global(cx).buffer_font_size(cx);
         let max_width = self.max_width;
         let path = self.path.clone();
-        let detail_styled = separate_detail.map(|detail| {
-            let mut detail_style = signature_style.clone();
-            detail_style.color = cx.theme().colors().text_muted;
-            StyledText::new(detail).with_default_highlights(&detail_style, std::iter::empty())
-        });
-
         tooltip_container(cx, move |el, _| {
             el.max_w(max_width)
                 .gap_0p5()
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .flex_wrap()
-                        .text_size(buffer_font_size)
-                        .child(div().min_w_0().max_w(max_width).child(signature))
-                        .children(
-                            detail_styled
-                                .map(|detail| div().min_w_0().max_w(max_width).child(detail)),
-                        ),
-                )
+                .child(div().text_size(buffer_font_size).child(signature))
                 .children(
                     path.map(|path| Label::new(path).size(LabelSize::Small).color(Color::Muted)),
                 )
@@ -907,7 +883,6 @@ async fn attach_labels(calls: &mut [Call], project: &Entity<Project>, cx: &mut A
         };
         if let Some(label) = signature_label(&call.item, &language) {
             call.label = Some(Arc::new(label));
-            call.label_includes_detail = true;
             continue;
         }
         match fallback_groups
@@ -946,9 +921,6 @@ async fn attach_labels(calls: &mut [Call], project: &Entity<Project>, cx: &mut A
             continue;
         };
         for (index, label) in indices.into_iter().zip(labels) {
-            calls[index].label_includes_detail = label
-                .as_ref()
-                .is_some_and(|label| detail_from_label_suffix(label).is_some());
             calls[index].label = label.map(Arc::new);
         }
     }
@@ -976,40 +948,17 @@ async fn load_and_apply_calls(
             let buffer_font_size = settings.buffer_font_size(cx);
             let path_font_size = TextSize::Small.rems(cx).to_pixels(window.rem_size());
             for call in calls.iter_mut() {
-                let name_text = call
+                let signature = call
                     .display
                     .label_text
-                    .as_ref()
-                    .unwrap_or(&call.display.name);
-                let detail_text = if call.label_includes_detail {
-                    None
-                } else {
-                    call.display.detail.as_ref()
-                };
-
-                let gap = rems(0.25).to_pixels(window.rem_size());
-                let name_width = shaped_width(
-                    name_text.clone(),
+                    .clone()
+                    .unwrap_or_else(|| call.display.full_signature.clone());
+                let signature_width = shaped_width(
+                    signature,
                     settings.buffer_font.clone(),
                     buffer_font_size,
                     window,
-                )
-                .ceil();
-                let detail_width = match detail_text {
-                    Some(detail) => {
-                        shaped_width(
-                            detail.clone(),
-                            settings.buffer_font.clone(),
-                            buffer_font_size,
-                            window,
-                        )
-                        .ceil()
-                            + gap
-                    }
-                    None => px(0.),
-                };
-                let signature_width = name_width + detail_width;
-
+                );
                 let path_width = call
                     .display
                     .path
@@ -1162,18 +1111,13 @@ fn compute_call_display(call: &Call, cx: &App) -> CallDisplay {
 
     let detail = extract_call_detail(call).map(SharedString::from);
     let full_signature = SharedString::from(match &detail {
-        Some(detail) => format!("{} {detail}", call.item.name),
+        Some(detail) => format!("{}{detail}", call.item.name),
         None => call.item.name.clone(),
     });
     let label_text = call
         .label
         .as_ref()
         .map(|label| SharedString::from(label.text.clone()));
-    let separate_detail = if label_text.is_some() && !call.label_includes_detail {
-        detail.clone()
-    } else {
-        None
-    };
 
     CallDisplay {
         name: SharedString::from(call.item.name.clone()),
@@ -1181,7 +1125,6 @@ fn compute_call_display(call: &Call, cx: &App) -> CallDisplay {
         path,
         full_signature,
         label_text,
-        separate_detail,
         needs_tooltip: false,
     }
 }
@@ -1251,7 +1194,11 @@ fn render_item(
         ..HighlightStyle::default()
     };
 
-    let detail_styled = if call_item.label_includes_detail {
+    let label_carries_detail = call_item
+        .label
+        .as_ref()
+        .is_some_and(|label| detail_from_label_suffix(label).is_some());
+    let detail_styled = if label_carries_detail {
         None
     } else {
         call_item.display.detail.clone().map(|detail| {
@@ -1596,83 +1543,6 @@ mod tests {
                 (39..41, lifetime),
             ]
         );
-    }
-
-    #[gpui::test]
-    async fn test_tooltip_appends_detail_only_when_label_lacks_it(cx: &mut TestAppContext) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(path!("/test"), json!({"src": {"main.rs": source()}}))
-            .await;
-        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
-        let _fake_servers = project.read_with(cx, |project, _| {
-            project.languages().add(rust_lang());
-            project.languages().register_fake_lsp(
-                "Rust",
-                FakeLspAdapter {
-                    label_for_symbol: Some(Box::new(|symbol, _| {
-                        let (text, filter_range) = match symbol.name.as_str() {
-                            "helper" => ("func helper", 5..11),
-                            "Foo" => ("type Foo struct {}", 5..8),
-                            _ => return None,
-                        };
-                        Some(CodeLabel::new(text.to_string(), filter_range, Vec::new()))
-                    })),
-                    ..FakeLspAdapter::default()
-                },
-            )
-        });
-        let mut window_cx = cx
-            .add_empty_window()
-            .update(|window, cx| window.to_async(cx));
-
-        let cases = [
-            (
-                "helper",
-                "github.com/foo/bar",
-                "func helper",
-                Some("github.com/foo/bar"),
-            ),
-            ("Foo", "pkg/path", "type Foo struct {}", None),
-            (
-                "helper",
-                "fn helper(&self) -> i32",
-                "fn helper(&self) -> i32",
-                None,
-            ),
-            ("Widget", "ns::Widget", "ns::Widget", None),
-        ];
-        let mut calls = Vec::new();
-        for (name, detail, _, _) in cases {
-            calls.push(
-                make_call(
-                    name,
-                    path!("/test/src/main.rs").as_ref(),
-                    5,
-                    Some(detail.to_string()),
-                    &project,
-                    cx,
-                )
-                .await,
-            );
-        }
-
-        attach_labels(&mut calls, &project, &mut window_cx).await;
-
-        for (call, (name, detail, expected_label, expected_detail)) in calls.iter().zip(cases) {
-            let display = cx.update(|cx| compute_call_display(call, cx));
-            assert_eq!(
-                display.label_text.as_deref(),
-                Some(expected_label),
-                "case: name={name}, detail={detail}"
-            );
-            assert_eq!(
-                display.separate_detail.as_deref(),
-                expected_detail,
-                "case: name={name}, detail={detail}"
-            );
-        }
     }
 
     #[test]
@@ -2598,7 +2468,6 @@ mod tests {
             target,
             site_count: 1,
             label: None,
-            label_includes_detail: false,
             display: CallDisplay::default(),
         }
     }

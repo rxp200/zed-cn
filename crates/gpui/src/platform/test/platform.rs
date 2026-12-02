@@ -1,14 +1,16 @@
+#[cfg(any(test, feature = "test-support"))]
+use crate::NoopTextSystem;
+#[cfg(any(test, feature = "test-support"))]
+use crate::PathPromptOptions;
 use crate::{
     ActivityGuard, AnyWindowHandle, AppLifecyclePhase, BackgroundExecutor, ClipboardItem,
-    CursorStyle, DevicePixels, DummyKeyboardMapper, ForegroundExecutor, Keymap, OwnedMenu,
-    Platform, PlatformDisplay, PlatformHeadlessRenderer, PlatformKeyboardLayout,
+    CursorStyle, DevicePixels, DisplayId, DummyKeyboardMapper, ForegroundExecutor, Keymap,
+    OwnedMenu, Platform, PlatformDisplay, PlatformHeadlessRenderer, PlatformKeyboardLayout,
     PlatformKeyboardMapper, PlatformTextSystem, PromptButton, ScreenCaptureFrame,
     ScreenCaptureSource, ScreenCaptureStream, SharedString, SourceMetadata, SystemNotification,
     SystemNotificationResponse, Task, TestDisplay, TestWindow, ThermalState, WindowAppearance,
     WindowParams, size,
 };
-#[cfg(any(test, feature = "test-support"))]
-use crate::{DisplayId, NoopTextSystem, PathPromptOptions};
 use anyhow::Result;
 #[cfg(any(test, feature = "test-support"))]
 use collections::VecDeque;
@@ -81,7 +83,7 @@ impl ScreenCaptureSource for TestScreenCaptureSource {
         _foreground_executor: &ForegroundExecutor,
         _frame_callback: Box<dyn Fn(ScreenCaptureFrame) + Send>,
     ) -> oneshot::Receiver<Result<Box<dyn ScreenCaptureStream>>> {
-        let (tx, rx) = oneshot::channel();
+        let (mut tx, rx) = oneshot::channel();
         let stream = TestScreenCaptureStream {};
         tx.send(Ok(Box::new(stream) as Box<dyn ScreenCaptureStream>))
             .ok();
@@ -124,11 +126,6 @@ pub(crate) struct TestPrompts {
 }
 
 impl TestPlatform {
-    #[cfg(test)]
-    pub(crate) fn cursor_style(&self) -> CursorStyle {
-        *self.active_cursor.lock()
-    }
-
     #[cfg(any(test, feature = "test-support"))]
     pub fn new(executor: BackgroundExecutor, foreground_executor: ForegroundExecutor) -> Rc<Self> {
         Self::with_platform(
@@ -148,7 +145,6 @@ impl TestPlatform {
         Self::with_platform(executor, foreground_executor, text_system, None)
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_display_added(
         &self,
         display_id: DisplayId,
@@ -160,7 +156,6 @@ impl TestPlatform {
 
     /// Adds a display without telling App yet, as when the platform's
     /// notifications about a window arrive before those about displays.
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn connect_display(
         &self,
         display_id: DisplayId,
@@ -171,7 +166,6 @@ impl TestPlatform {
         self.displays.borrow_mut().push(display);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_display_removed(&self, display_id: DisplayId) {
         self.displays
             .borrow_mut()
@@ -179,7 +173,6 @@ impl TestPlatform {
         self.report_displays_changed();
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn simulate_display_refresh_interval_change(
         &self,
         display_id: DisplayId,
@@ -193,7 +186,6 @@ impl TestPlatform {
         self.report_displays_changed();
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     fn report_displays_changed(&self) {
         let callback = self.displays_changed_callback.borrow_mut().take();
         if let Some(mut callback) = callback {
@@ -581,7 +573,7 @@ impl Platform for TestPlatform {
     fn screen_capture_sources(
         &self,
     ) -> oneshot::Receiver<Result<Vec<Rc<dyn ScreenCaptureSource>>>> {
-        let (tx, rx) = oneshot::channel();
+        let (mut tx, rx) = oneshot::channel();
         tx.send(Ok(self
             .screen_capture_sources
             .borrow()
@@ -733,7 +725,7 @@ impl Platform for TestPlatform {
         system_notifications.shown.push(notification);
     }
 
-    fn dismiss_system_notification(&self, tag: &str) -> Task<()> {
+    fn dismiss_system_notification(&self, tag: &str) {
         let mut system_notifications = self.system_notifications.borrow_mut();
         system_notifications
             .delivered
@@ -741,7 +733,6 @@ impl Platform for TestPlatform {
         system_notifications
             .dismissed
             .push(SharedString::from(tag.to_string()));
-        Task::ready(())
     }
 
     fn on_system_notification_response(

@@ -3,10 +3,7 @@ use gpui::{Action, Context, Window};
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::{
-    Vim,
-    state::{Mode, Register},
-};
+use crate::{Vim, state::Mode};
 
 /// Pastes text from the specified register at the cursor position.
 #[derive(Clone, Deserialize, JsonSchema, PartialEq, Action)]
@@ -15,36 +12,6 @@ use crate::{
 pub struct HelixPaste {
     #[serde(default)]
     before: bool,
-}
-
-pub(super) fn replacement_texts(register: Register, selection_count: usize) -> Vec<String> {
-    let text = register.text;
-    let clipboard_selections = register.clipboard_selections;
-    let mut replacement_texts: Vec<String> = Vec::with_capacity(selection_count);
-    let mut start_offset = 0;
-
-    for index in 0..selection_count {
-        let to_insert = if let Some(clipboard_selection) = clipboard_selections
-            .as_ref()
-            .and_then(|selections| selections.get(index))
-        {
-            let end_offset = start_offset + clipboard_selection.len;
-            let text = text[start_offset..end_offset].to_string();
-            start_offset = if clipboard_selection.is_entire_line {
-                end_offset
-            } else {
-                end_offset + 1
-            };
-            text
-        } else if let Some(last_text) = replacement_texts.last() {
-            last_text.to_owned()
-        } else {
-            text.to_string()
-        };
-        replacement_texts.push(to_insert);
-    }
-
-    replacement_texts
 }
 
 impl Vim {
@@ -76,6 +43,8 @@ impl Vim {
                 .filter(|reg| !reg.text.is_empty()) else {
                     return;
                 };
+                let text = register.text;
+                let clipboard_selections = register.clipboard_selections;
 
                 let display_map = editor.display_snapshot(cx);
                 let current_selections = editor.selections.all_adjusted_display(&display_map);
@@ -91,7 +60,30 @@ impl Vim {
 
                 let mut edits = Vec::new();
                 let mut new_selections = Vec::new();
-                let replacement_texts = replacement_texts(register, current_selections.len());
+                let mut start_offset = 0;
+
+                let mut replacement_texts: Vec<String> = Vec::new();
+
+                for ix in 0..current_selections.len() {
+                    let to_insert = if let Some(clip_sel) =
+                        clipboard_selections.as_ref().and_then(|s| s.get(ix))
+                    {
+                        let end_offset = start_offset + clip_sel.len;
+                        let text = text[start_offset..end_offset].to_string();
+                        start_offset = if clip_sel.is_entire_line {
+                            end_offset
+                        } else {
+                            end_offset + 1
+                        };
+                        text
+                    } else if let Some(last_text) = replacement_texts.last() {
+                        // We have more current selections than clipboard selections: repeat the last one.
+                        last_text.to_owned()
+                    } else {
+                        text.to_string()
+                    };
+                    replacement_texts.push(to_insert);
+                }
 
                 let line_mode = replacement_texts.iter().any(|text| text.ends_with('\n'));
 
@@ -151,12 +143,11 @@ mod test {
     use indoc::indoc;
 
     use gpui::ClipboardItem;
-    use settings::UseSystemClipboard;
 
     use crate::{state::Mode, test::VimTestContext};
 
     #[gpui::test]
-    async fn test_helix_paste_honors_system_clipboard_by_default(cx: &mut gpui::TestAppContext) {
+    async fn test_system_clipboard_paste(cx: &mut gpui::TestAppContext) {
         let mut cx = VimTestContext::new(cx, true).await;
         cx.enable_helix();
         cx.set_state(
@@ -176,32 +167,31 @@ mod test {
             the lazy dog."},
             Mode::HelixNormal,
         );
-    }
 
-    #[gpui::test]
-    async fn test_helix_paste_ignores_system_clipboard_when_disabled(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let mut cx = VimTestContext::new(cx, true).await;
-        cx.set_use_system_clipboard(UseSystemClipboard::Never);
-        cx.enable_helix();
+        // Multiple cursors with system clipboard (no metadata) pastes
+        // the same text at each cursor.
         cx.set_state(
             indoc! {"
-            The quiˇck brown
-            fox jumps over
+            ˇThe quick brown
+            fox ˇjumps over
             the lazy dog."},
             Mode::HelixNormal,
         );
-
-        cx.write_to_clipboard(ClipboardItem::new_string("clipboard".to_string()));
+        cx.write_to_clipboard(ClipboardItem::new_string("hi".to_string()));
         cx.simulate_keystrokes("p");
         cx.assert_state(
             indoc! {"
-            The quiˇck brown
-            fox jumps over
+            T«hiˇ»he quick brown
+            fox j«hiˇ»umps over
             the lazy dog."},
             Mode::HelixNormal,
         );
+
+        // Multiple cursors on empty lines should paste on those same lines.
+        cx.set_state("ˇ\nˇ\nˇ\nend", Mode::HelixNormal);
+        cx.write_to_clipboard(ClipboardItem::new_string("X".to_string()));
+        cx.simulate_keystrokes("p");
+        cx.assert_state("«Xˇ»\n«Xˇ»\n«Xˇ»\nend", Mode::HelixNormal);
     }
 
     #[gpui::test]
@@ -211,7 +201,7 @@ mod test {
         cx.set_state("ˇ", Mode::HelixNormal);
 
         cx.write_to_clipboard(ClipboardItem::new_string("a\r\nb".to_string()));
-        cx.simulate_keystrokes("\" + p");
+        cx.simulate_keystrokes("p");
 
         cx.assert_state("«a\nbˇ»", Mode::HelixNormal);
     }

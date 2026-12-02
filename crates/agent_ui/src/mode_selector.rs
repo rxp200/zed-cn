@@ -1,5 +1,5 @@
 use acp_thread::AgentSessionModes;
-use agent_client_protocol::v2::schema as acp;
+use agent_client_protocol::schema::v2 as acp;
 use agent_servers::AgentServer;
 
 use fs::Fs;
@@ -112,7 +112,7 @@ impl ModeSelector {
                 };
 
                 menu.push_item(entry.handler({
-                    let mode_id = mode.value;
+                    let mode_id = mode.value.clone();
                     let weak_self = weak_self.clone();
                     move |_window, cx| {
                         weak_self
@@ -165,7 +165,7 @@ impl Render for ModeSelector {
                                 h_flex()
                                     .gap_2()
                                     .justify_between()
-                                    .child(Label::new("Change Mode"))
+                                    .child(Label::new(i18n::t!("b6ee7040af3fe865")))
                                     .child(KeyBinding::for_action(&ToggleProfileSelector, cx)),
                             )
                             .child(
@@ -175,7 +175,7 @@ impl Render for ModeSelector {
                                     .border_t_1()
                                     .border_color(cx.theme().colors().border_variant)
                                     .justify_between()
-                                    .child(Label::new("Cycle Through Modes"))
+                                    .child(Label::new(i18n::t!("aa5381484b19633e")))
                                     .child(KeyBinding::for_action(&CycleModeSelector, cx)),
                             )
                             .into_any()

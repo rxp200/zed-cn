@@ -1,13 +1,13 @@
 use crate::{
     AnyElement, AnyEntity, App, AppContext, Asset, AssetLogger, Bounds, Element, ElementId, Entity,
-    GlobalElementId, ImageAssetLoader, ImageCacheError, InspectorElementId, LayoutId,
+    GlobalElementId, ImageAssetLoader, ImageCacheError, InspectorElementId, IntoElement, LayoutId,
     ParentElement, Pixels, RenderImage, Resource, Style, StyleRefinement, Styled, Window, hash,
 };
 
 use crate::asset_cache::CachedLoad;
 use refineable::Refineable;
 use smallvec::SmallVec;
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{collections::HashMap, fmt, future::Future, sync::Arc};
 
 /// An image cache element, all its child img elements will use the cache specified by this element.
 /// Note that this could as simple as passing an `Entity<T: ImageCache>`
@@ -83,6 +83,14 @@ impl ParentElement for ImageCacheElement {
 impl Styled for ImageCacheElement {
     fn style(&mut self) -> &mut StyleRefinement {
         &mut self.style
+    }
+}
+
+impl IntoElement for ImageCacheElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
     }
 }
 
@@ -170,6 +178,16 @@ impl ImageCacheItem {
     /// Starts loading an image into a new cache entry.
     pub fn new(source: &Resource, cx: &mut App) -> Self {
         let future = AssetLogger::<ImageAssetLoader>::load(source.clone(), cx);
+        Self(CachedLoad::new(future, cx))
+    }
+
+    /// Starts loading an image through a caller-supplied loader into a new cache
+    /// entry. Use this for image sources that are not addressable as a
+    /// [`Resource`], such as project files fetched over the network.
+    pub fn from_load(
+        future: impl Future<Output = Result<Arc<RenderImage>, ImageCacheError>> + Send + 'static,
+        cx: &mut App,
+    ) -> Self {
         Self(CachedLoad::new(future, cx))
     }
 
@@ -312,7 +330,7 @@ impl ImageCacheProvider for RetainAllImageCacheProvider {
                 window.with_element_state::<Entity<RetainAllImageCache>, _>(
                     global_id,
                     |cache, _window| {
-                        let cache = cache.unwrap_or_else(|| RetainAllImageCache::new(cx));
+                        let mut cache = cache.unwrap_or_else(|| RetainAllImageCache::new(cx));
                         (cache.clone(), cache)
                     },
                 )

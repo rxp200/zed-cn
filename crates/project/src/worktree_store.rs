@@ -211,6 +211,10 @@ pub struct WorktreeStore {
     retain_worktrees: bool,
     worktrees: Vec<WorktreeHandle>,
     scanning_enabled: bool,
+    /// Overrides the scan depth sent to the remote host for subsequently
+    /// created worktrees. Terminal workspaces use this to avoid indexing the
+    /// entire remote home directory eagerly.
+    scan_depth_override: Option<u32>,
     #[allow(clippy::type_complexity)]
     loading_worktrees:
         HashMap<Arc<SanitizedPath>, Shared<Task<Result<Entity<Worktree>, Arc<anyhow::Error>>>>>,
@@ -233,9 +237,28 @@ pub enum WorktreeStoreEvent {
 
 impl EventEmitter<WorktreeStoreEvent> for WorktreeStore {}
 
+/// Returns whether `abs_path` can name a directory on the project host.
+///
+/// The path is interpreted with the project host's path style, because the
+/// client's own path style says nothing about where the project lives. A
+/// relative path, or an absolute path from another platform (for example a
+/// Windows drive path sent to a POSIX host), would otherwise be resolved by
+/// the host against its own working directory or home directory and produce a
+/// root that can never exist.
+fn is_path_on_project_host(abs_path: &str, path_style: PathStyle) -> bool {
+    if abs_path == "~" || abs_path.starts_with("~/") || abs_path.starts_with("~\\") {
+        return true;
+    }
+    path_style.is_absolute(Path::new(abs_path))
+}
+
 impl WorktreeStore {
     pub fn init(client: &AnyProtoClient) {
         client.add_entity_request_handler(Self::handle_create_project_entry);
+        client.add_entity_request_handler(Self::handle_begin_entry_upload);
+        client.add_entity_request_handler(Self::handle_write_entry_chunk);
+        client.add_entity_request_handler(Self::handle_finish_entry_upload);
+        client.add_entity_request_handler(Self::handle_abort_entry_upload);
         client.add_entity_request_handler(Self::handle_copy_project_entry);
         client.add_entity_request_handler(Self::handle_delete_project_entry);
         client.add_entity_request_handler(Self::handle_trash_project_entry);
@@ -260,6 +283,7 @@ impl WorktreeStore {
             downstream_client: None,
             worktrees: Vec::new(),
             scanning_enabled: true,
+            scan_depth_override: None,
             retain_worktrees,
             initial_scan_complete: watch::channel_with(true),
             state: WorktreeStoreState::Local { fs },
@@ -280,6 +304,7 @@ impl WorktreeStore {
             downstream_client: None,
             worktrees: Vec::new(),
             scanning_enabled: true,
+            scan_depth_override: None,
             retain_worktrees,
             initial_scan_complete: watch::channel_with(true),
             state: WorktreeStoreState::Remote {
@@ -288,6 +313,12 @@ impl WorktreeStore {
                 path_style,
             },
         }
+    }
+
+    /// Overrides the scan depth sent to the remote host for subsequently
+    /// created worktrees. Must be set before the worktree is created.
+    pub fn set_scan_depth_override(&mut self, depth: Option<u32>) {
+        self.scan_depth_override = depth;
     }
 
     pub fn next_worktree_id(&self) -> impl Future<Output = Result<WorktreeId>> + use<> {
@@ -507,8 +538,14 @@ impl WorktreeStore {
     ) -> Task<Result<(Entity<Worktree>, Arc<RelPath>)>> {
         let abs_path = abs_path.as_ref();
         if let Some((tree, relative_path)) = self.find_worktree(abs_path, cx) {
+            log::debug!(
+                "[open-debug] reusing worktree {} for {:?}",
+                tree.read(cx).id(),
+                abs_path
+            );
             Task::ready(Ok((tree, relative_path)))
         } else {
+            log::debug!("[open-debug] creating worktree for {:?}", abs_path);
             let worktree = self.create_worktree(abs_path, visible, cx);
             cx.background_spawn(async move { Ok((worktree.await?, RelPath::empty_arc())) })
         }
@@ -779,6 +816,10 @@ impl WorktreeStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Worktree>>> {
         let abs_path: Arc<SanitizedPath> = SanitizedPath::new_arc(&abs_path);
+        log::debug!(
+            "[open-debug] create_worktree path={:?} visible={visible}",
+            abs_path
+        );
         let is_via_collab = matches!(&self.state, WorktreeStoreState::Remote { upstream_client, .. } if upstream_client.is_via_collab());
         if !self.loading_worktrees.contains_key(&abs_path) {
             let task = match &self.state {
@@ -872,6 +913,19 @@ impl WorktreeStore {
         if abs_path.is_empty() {
             abs_path = "~/".to_string();
         }
+        if !is_path_on_project_host(&abs_path, path_style) {
+            let message = format!(
+                "cannot open `{abs_path}` on the project host: it is not an absolute {} path",
+                if path_style.is_posix() {
+                    "POSIX"
+                } else {
+                    "Windows"
+                }
+            );
+            log::warn!("{message}");
+            return Task::ready(Err(Arc::new(anyhow!(message))));
+        }
+        let scan_depth_override = self.scan_depth_override;
 
         cx.spawn(async move |this, cx| {
             let this = this.upgrade().context("Dropped worktree store")?;
@@ -882,6 +936,7 @@ impl WorktreeStore {
                     project_id: REMOTE_SERVER_PROJECT_ID,
                     path: path.to_proto(),
                     visible,
+                    file_scan_depth: scan_depth_override,
                 })
                 .await?;
 
@@ -1099,7 +1154,7 @@ impl WorktreeStore {
                 let push_strong_handle =
                     self.retain_worktrees || old_worktree.read(cx).is_visible();
                 let handle = if push_strong_handle {
-                    WorktreeHandle::Strong(old_worktree)
+                    WorktreeHandle::Strong(old_worktree.clone())
                 } else {
                     WorktreeHandle::Weak(old_worktree.downgrade())
                 };
@@ -1310,6 +1365,58 @@ impl WorktreeStore {
                 .context("worktree not found")
         })?;
         Worktree::handle_create_entry(worktree, envelope.payload, cx).await
+    }
+
+    pub async fn handle_begin_entry_upload(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::BeginProjectEntryUpload>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::BeginProjectEntryUploadResponse> {
+        let worktree = this.update(&mut cx, |this, cx| {
+            let worktree_id = WorktreeId::from_proto(envelope.payload.worktree_id);
+            this.worktree_for_id(worktree_id, cx)
+                .context("worktree not found")
+        })?;
+        Worktree::handle_begin_entry_upload(worktree, envelope.payload, cx).await
+    }
+
+    pub async fn handle_write_entry_chunk(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::WriteProjectEntryChunk>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::WriteProjectEntryChunkResponse> {
+        let worktree = this.update(&mut cx, |this, cx| {
+            let worktree_id = WorktreeId::from_proto(envelope.payload.worktree_id);
+            this.worktree_for_id(worktree_id, cx)
+                .context("worktree not found")
+        })?;
+        Worktree::handle_write_entry_chunk(worktree, envelope.payload, cx).await
+    }
+
+    pub async fn handle_finish_entry_upload(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::FinishProjectEntryUpload>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::FinishProjectEntryUploadResponse> {
+        let worktree = this.update(&mut cx, |this, cx| {
+            let worktree_id = WorktreeId::from_proto(envelope.payload.worktree_id);
+            this.worktree_for_id(worktree_id, cx)
+                .context("worktree not found")
+        })?;
+        Worktree::handle_finish_entry_upload(worktree, envelope.payload, cx).await
+    }
+
+    pub async fn handle_abort_entry_upload(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::AbortProjectEntryUpload>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::AbortProjectEntryUploadResponse> {
+        let worktree = this.update(&mut cx, |this, cx| {
+            let worktree_id = WorktreeId::from_proto(envelope.payload.worktree_id);
+            this.worktree_for_id(worktree_id, cx)
+                .context("worktree not found")
+        })?;
+        Worktree::handle_abort_entry_upload(worktree, envelope.payload, cx).await
     }
 
     pub async fn handle_copy_project_entry(
@@ -1530,5 +1637,30 @@ impl WorktreeHandle {
             WorktreeHandle::Strong(handle) => Some(handle.clone()),
             WorktreeHandle::Weak(handle) => handle.upgrade(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_paths_of_the_project_host_reach_the_project_host() {
+        let posix = PathStyle::Unix;
+        assert!(is_path_on_project_host("/home/user/project", posix));
+        assert!(is_path_on_project_host("~", posix));
+        assert!(is_path_on_project_host("~/project", posix));
+        assert!(!is_path_on_project_host(
+            r"C:\Users\user\.ssh\config",
+            posix
+        ));
+        assert!(!is_path_on_project_host(r"relative\folder", posix));
+        assert!(!is_path_on_project_host("", posix));
+
+        let windows = PathStyle::Windows;
+        assert!(is_path_on_project_host(r"C:\Users\user\project", windows));
+        assert!(is_path_on_project_host("~/project", windows));
+        assert!(!is_path_on_project_host("/home/user/project", windows));
+        assert!(!is_path_on_project_host("project", windows));
     }
 }

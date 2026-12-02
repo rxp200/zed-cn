@@ -1,3 +1,5 @@
+#![allow(non_snake_case)]
+
 pub mod error;
 mod macros;
 mod typed_envelope;
@@ -60,6 +62,7 @@ messages!(
     (Call, Foreground),
     (CallCanceled, Foreground),
     (CancelCall, Foreground),
+    (CancelGitOperation, Foreground),
     (CancelLanguageServerWork, Foreground),
     (ChannelMessageSent, Foreground),
     (ChannelMessageUpdate, Foreground),
@@ -73,6 +76,47 @@ messages!(
     (CreateChannel, Foreground),
     (CreateChannelResponse, Foreground),
     (CreateProjectEntry, Foreground),
+    (BeginProjectEntryUpload, Background),
+    (BeginProjectEntryUploadResponse, Background),
+    (WriteProjectEntryChunk, Background),
+    (WriteProjectEntryChunkResponse, Background),
+    (FinishProjectEntryUpload, Background),
+    (FinishProjectEntryUploadResponse, Background),
+    (AbortProjectEntryUpload, Background),
+    (AbortProjectEntryUploadResponse, Background),
+    (CreateTemporaryFile, Background),
+    (CreateTemporaryFileResponse, Background),
+    (CreateRemoteDirectory, Background),
+    (CreateRemoteDirectoryResponse, Background),
+    (ReadDocumentChunk, Background),
+    (ReadDocumentChunkResponse, Background),
+    (ReadEpubEntry, Background),
+    (ReadEpubEntryResponse, Background),
+    (GetSystemStats, Background),
+    (GetSystemStatsResponse, Background),
+    (CreatePersistentTerminal, Background),
+    (CreatePersistentTerminalResponse, Background),
+    (PersistentTerminalInput, Background),
+    (ResizePersistentTerminal, Background),
+    (ReadPersistentTerminal, Background),
+    (ReadPersistentTerminalResponse, Background),
+    (ClosePersistentTerminal, Background),
+    (SubscribePersistentTerminal, Background),
+    (PersistentTerminalOutput, Background),
+    (PersistentTerminalOutputCredit, Background),
+    (HostTerminal, Background),
+    (HostTerminalResponse, Background),
+    (ListHostedTerminals, Background),
+    (ListHostedTerminalsResponse, Background),
+    (AttachHostedTerminal, Background),
+    (AttachHostedTerminalResponse, Background),
+    (DetachHostedTerminal, Background),
+    (TakeHostedTerminalControl, Background),
+    (TakeHostedTerminalControlResponse, Background),
+    (RenameHostedTerminal, Background),
+    (TerminateHostedTerminal, Background),
+    (DeleteHostedTerminal, Background),
+    (UnhostTerminal, Background),
     (CreateRoom, Foreground),
     (CreateRoomResponse, Foreground),
     (DeclineCall, Foreground),
@@ -85,6 +129,10 @@ messages!(
     (RestoreProjectEntryResponse, Foreground),
     (DownloadFileByPath, Background),
     (DownloadFileResponse, Background),
+    (DownloadFileChunk, Background),
+    (DownloadFileChunkResponse, Background),
+    (ListWorktreeFiles, Background),
+    (ListWorktreeFilesResponse, Background),
     (EndStream, Foreground),
     (Error, Foreground),
     (ExpandProjectEntry, Foreground),
@@ -344,9 +392,16 @@ messages!(
     (GitAddPathToGitInfoExclude, Background),
     (GitShow, Background),
     (GitCommitDetails, Background),
+    (GitCreateCheckpoint, Background),
+    (GitCreateCheckpointResponse, Background),
     (GitCreateArchiveCheckpoint, Background),
     (GitCreateArchiveCheckpointResponse, Background),
+    (GitRestoreCheckpoint, Background),
     (GitRestoreArchiveCheckpoint, Background),
+    (GitCompareCheckpoints, Background),
+    (GitCompareCheckpointsResponse, Background),
+    (GitDiffCheckpoints, Background),
+    (GitDiffCheckpointsResponse, Background),
     (SetIndexText, Background),
     (Push, Background),
     (Fetch, Background),
@@ -365,6 +420,8 @@ messages!(
     (RestrictWorktrees, Background),
     (CheckForPushedCommits, Background),
     (CheckForPushedCommitsResponse, Background),
+    (GetOutgoingCommits, Background),
+    (GetOutgoingCommitsResponse, Background),
     (GitDiff, Background),
     (GitDiffResponse, Background),
     (GitInit, Background),
@@ -436,11 +493,37 @@ request_messages!(
     ),
     (Call, Ack),
     (CancelCall, Ack),
+    (CancelGitOperation, Ack),
     (Commit, Ack),
     (RunGitHook, Ack),
     (CopyProjectEntry, ProjectEntryResponse),
     (CreateChannel, CreateChannelResponse),
     (CreateProjectEntry, ProjectEntryResponse),
+    (BeginProjectEntryUpload, BeginProjectEntryUploadResponse),
+    (WriteProjectEntryChunk, WriteProjectEntryChunkResponse),
+    (FinishProjectEntryUpload, FinishProjectEntryUploadResponse),
+    (AbortProjectEntryUpload, AbortProjectEntryUploadResponse),
+    (CreateTemporaryFile, CreateTemporaryFileResponse),
+    (CreateRemoteDirectory, CreateRemoteDirectoryResponse),
+    (ReadDocumentChunk, ReadDocumentChunkResponse),
+    (ReadEpubEntry, ReadEpubEntryResponse),
+    (GetSystemStats, GetSystemStatsResponse),
+    (CreatePersistentTerminal, CreatePersistentTerminalResponse),
+    (PersistentTerminalInput, Ack),
+    (ResizePersistentTerminal, Ack),
+    (ReadPersistentTerminal, ReadPersistentTerminalResponse),
+    (ClosePersistentTerminal, Ack),
+    (SubscribePersistentTerminal, PersistentTerminalOutput),
+    (PersistentTerminalOutputCredit, Ack),
+    (HostTerminal, HostTerminalResponse),
+    (ListHostedTerminals, ListHostedTerminalsResponse),
+    (AttachHostedTerminal, AttachHostedTerminalResponse),
+    (DetachHostedTerminal, Ack),
+    (TakeHostedTerminalControl, TakeHostedTerminalControlResponse),
+    (RenameHostedTerminal, Ack),
+    (TerminateHostedTerminal, Ack),
+    (DeleteHostedTerminal, Ack),
+    (UnhostTerminal, Ack),
     (CreateRoom, CreateRoomResponse),
     (DeclineCall, Ack),
     (DeleteChannel, Ack),
@@ -448,6 +531,8 @@ request_messages!(
     (TrashProjectEntry, TrashProjectEntryResponse),
     (RestoreProjectEntry, RestoreProjectEntryResponse),
     (DownloadFileByPath, DownloadFileResponse),
+    (DownloadFileChunk, DownloadFileChunkResponse),
+    (ListWorktreeFiles, ListWorktreeFilesResponse),
     (ExpandProjectEntry, ExpandProjectEntryResponse),
     (ExpandAllForProjectEntry, ExpandAllForProjectEntryResponse),
     (Follow, FollowResponse),
@@ -603,11 +688,15 @@ request_messages!(
     (InstallExtension, Ack),
     (RegisterBufferWithLanguageServers, Ack),
     (GitShow, GitCommitDetails),
+    (GitCreateCheckpoint, GitCreateCheckpointResponse),
     (
         GitCreateArchiveCheckpoint,
         GitCreateArchiveCheckpointResponse
     ),
+    (GitRestoreCheckpoint, Ack),
     (GitRestoreArchiveCheckpoint, Ack),
+    (GitCompareCheckpoints, GitCompareCheckpointsResponse),
+    (GitDiffCheckpoints, GitDiffCheckpointsResponse),
     (GitReset, Ack),
     (GitDeleteBranch, Ack),
     (GitCheckoutFiles, Ack),
@@ -625,6 +714,7 @@ request_messages!(
     (GitChangeBranch, Ack),
     (GitRenameBranch, Ack),
     (CheckForPushedCommits, CheckForPushedCommitsResponse),
+    (GetOutgoingCommits, GetOutgoingCommitsResponse),
     (GitDiff, GitDiffResponse),
     (GitInit, Ack),
     (ToggleBreakpoint, Ack),
@@ -714,6 +804,10 @@ entity_messages!(
     CreateFileForPeer,
     CreateImageForPeer,
     CreateProjectEntry,
+    BeginProjectEntryUpload,
+    WriteProjectEntryChunk,
+    FinishProjectEntryUpload,
+    AbortProjectEntryUpload,
     GetDocumentColor,
     GetDocumentLinks,
     ResolveDocumentLink,
@@ -831,6 +925,10 @@ entity_messages!(
     CancelLanguageServerWork,
     RegisterBufferWithLanguageServers,
     GitShow,
+    GitCreateCheckpoint,
+    GitRestoreCheckpoint,
+    GitCompareCheckpoints,
+    GitDiffCheckpoints,
     GitReset,
     GitDeleteBranch,
     GitCheckoutFiles,
@@ -845,6 +943,7 @@ entity_messages!(
     Fetch,
     GetRemotes,
     Pull,
+    CancelGitOperation,
     AskPassRequest,
     GitChangeBranch,
     GitRenameBranch,
@@ -852,6 +951,7 @@ entity_messages!(
     GitCreateRemote,
     GitRemoveRemote,
     CheckForPushedCommits,
+    GetOutgoingCommits,
     GitDiff,
     GitInit,
     BreakpointsForFile,
@@ -948,22 +1048,29 @@ pub const MAX_WORKTREE_UPDATE_MAX_CHUNK_SIZE: usize = 256;
 
 pub fn split_worktree_update(mut message: UpdateWorktree) -> impl Iterator<Item = UpdateWorktree> {
     let mut done = false;
-    let mut updated_entries_iter = mem::take(&mut message.updated_entries).into_iter();
-    let mut removed_entries_iter = mem::take(&mut message.removed_entries).into_iter();
 
     iter::from_fn(move || {
         if done {
             return None;
         }
 
-        let updated_entries = updated_entries_iter
-            .by_ref()
-            .take(MAX_WORKTREE_UPDATE_MAX_CHUNK_SIZE)
-            .collect::<Vec<_>>();
-        let removed_entries = removed_entries_iter
-            .by_ref()
-            .take(MAX_WORKTREE_UPDATE_MAX_CHUNK_SIZE)
-            .collect::<Vec<_>>();
+        let updated_entries_chunk_size = cmp::min(
+            message.updated_entries.len(),
+            MAX_WORKTREE_UPDATE_MAX_CHUNK_SIZE,
+        );
+        let updated_entries: Vec<_> = message
+            .updated_entries
+            .drain(..updated_entries_chunk_size)
+            .collect();
+
+        let removed_entries_chunk_size = cmp::min(
+            message.removed_entries.len(),
+            MAX_WORKTREE_UPDATE_MAX_CHUNK_SIZE,
+        );
+        let removed_entries = message
+            .removed_entries
+            .drain(..removed_entries_chunk_size)
+            .collect();
 
         let mut updated_repositories = Vec::new();
         let mut limit = MAX_WORKTREE_UPDATE_MAX_CHUNK_SIZE;
@@ -993,8 +1100,8 @@ pub fn split_worktree_update(mut message: UpdateWorktree) -> impl Iterator<Item 
             }
         }
 
-        done = updated_entries_iter.as_slice().is_empty()
-            && removed_entries_iter.as_slice().is_empty()
+        done = message.updated_entries.is_empty()
+            && message.removed_entries.is_empty()
             && message.updated_repositories.is_empty();
 
         let removed_repositories = if done {

@@ -1,3 +1,4 @@
+#![allow(clippy::reversed_empty_ranges)]
 use crate::TestServer;
 use call::{ActiveCall, Room};
 use client::ChannelId;
@@ -264,7 +265,7 @@ async fn test_basic_following(
     });
     executor.run_until_parked();
     // are you sure you want to leave the call?
-    cx_c.simulate_prompt_answer("Close window and hang up");
+    cx_c.simulate_prompt_answer("关闭窗口并挂断");
     cx_c.cx.update(|_| {
         drop(workspace_c);
     });

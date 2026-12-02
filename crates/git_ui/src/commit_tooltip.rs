@@ -1,10 +1,10 @@
-use crate::commit_view::{CommitView, CommitViewOptions};
+use crate::commit_view::CommitView;
 use anyhow::Result;
 use askpass::AskPassDelegate;
 use editor::hover_markdown_style;
 use futures::Future;
 use git::blame::BlameEntry;
-use git::repository::{CommitSummary, RepoPath};
+use git::repository::CommitSummary;
 use git::{GitRemote, commit::ParsedCommitMessage};
 use git_ui_core::askpass_modal::AskPassModal;
 use git_ui_core::notifications::show_error_toast;
@@ -18,7 +18,7 @@ use project::git_store::{Repository, UnshallowState};
 use settings::Settings;
 use std::hash::Hash;
 use theme_settings::ThemeSettings;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 use ui::{Avatar, Chip, CopyButton, Divider, Tooltip, prelude::*, tooltip_container};
 use workspace::Workspace;
 
@@ -220,7 +220,6 @@ pub struct CommitTooltip {
     markdown: Entity<Markdown>,
     repository: Entity<Repository>,
     workspace: WeakEntity<Workspace>,
-    reveal_file: Option<RepoPath>,
 }
 
 impl CommitTooltip {
@@ -237,7 +236,7 @@ impl CommitTooltip {
             .and_then(|t| OffsetDateTime::from_unix_timestamp(t).ok())
             .unwrap_or(OffsetDateTime::now_utc());
 
-        let mut tooltip = Self::new(
+        Self::new(
             CommitDetails {
                 sha: blame.sha.to_string().into(),
                 commit_time,
@@ -254,9 +253,7 @@ impl CommitTooltip {
             repository,
             workspace,
             cx,
-        );
-        tooltip.reveal_file = RepoPath::new(&blame.filename).ok();
-        tooltip
+        )
     }
 
     pub fn new(
@@ -283,7 +280,6 @@ impl CommitTooltip {
             workspace,
             scroll_handle: ScrollHandle::new(),
             markdown,
-            reveal_file: None,
         }
     }
 }
@@ -303,10 +299,12 @@ impl Render for CommitTooltip {
             .map(|sha| sha.to_string().into())
             .unwrap_or_else(|| self.commit.sha.clone());
         let full_sha = self.commit.sha.to_string();
-        let absolute_timestamp = crate::git_timestamp::format_git_timestamp(
+        let local_offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
+        let absolute_timestamp = time_format::format_localized_timestamp(
             self.commit.commit_time,
+            OffsetDateTime::now_utc(),
+            local_offset,
             time_format::TimestampFormat::MediumAbsolute,
-            cx,
         );
         let markdown_style = {
             let style = hover_markdown_style(window, cx);
@@ -335,7 +333,6 @@ impl Render for CommitTooltip {
         let message_max_height = window.line_height() * 12 + (ui_font_size / 0.4);
         let repo = self.repository.clone();
         let workspace = self.workspace.clone();
-        let reveal_file = self.reveal_file.clone();
         let commit_summary = CommitSummary {
             sha: self.commit.sha.clone(),
             subject: self
@@ -451,10 +448,8 @@ impl Render for CommitTooltip {
                                                         commit_summary.sha.to_string(),
                                                         repo.downgrade(),
                                                         workspace.clone(),
-                                                        CommitViewOptions {
-                                                            reveal_file: reveal_file.clone(),
-                                                            ..Default::default()
-                                                        },
+                                                        None,
+                                                        None,
                                                         window,
                                                         cx,
                                                     );
@@ -465,7 +460,7 @@ impl Render for CommitTooltip {
                                         .child(Divider::vertical())
                                         .child(
                                             CopyButton::new("copy-commit-sha", full_sha)
-                                                .tooltip_label("Copy SHA"),
+                                                .tooltip_label(i18n::t!("bf096e515eb6a7f4")),
                                         ),
                                 ),
                         ),
@@ -474,15 +469,23 @@ impl Render for CommitTooltip {
     }
 }
 
-pub(crate) fn blame_entry_timestamp(
-    blame_entry: &BlameEntry,
-    style: settings::GitDateStyle,
-    cx: &App,
-) -> String {
+fn blame_entry_timestamp(blame_entry: &BlameEntry, format: time_format::TimestampFormat) -> String {
     match blame_entry.author_offset_date_time() {
-        Ok(timestamp) => crate::git_timestamp::format_git_date(timestamp, style, cx),
+        Ok(timestamp) => {
+            let local_offset = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
+            time_format::format_localized_timestamp(
+                timestamp,
+                time::OffsetDateTime::now_utc(),
+                local_offset,
+                format,
+            )
+        }
         Err(_) => "Error parsing date".to_string(),
     }
+}
+
+pub fn blame_entry_relative_timestamp(blame_entry: &BlameEntry) -> String {
+    blame_entry_timestamp(blame_entry, time_format::TimestampFormat::Relative)
 }
 
 pub(crate) fn shallow_boundary_notice(
@@ -521,45 +524,33 @@ pub(crate) fn shallow_boundary_notice(
                     )
                     .child(
                         div().flex_1().min_w_0().child(
-                            Label::new(
-                                "Shallow clone boundary: earlier history is missing, so these lines may come from an older commit.",
-                            )
-                            .size(LabelSize::Small)
-                            .line_height_style(LineHeightStyle::UiLabel),
+                            Label::new(i18n::t!("c172ace009967671"))
+                                .size(LabelSize::Small)
+                                .line_height_style(LineHeightStyle::UiLabel),
                         ),
                     ),
             )
             .when(can_fetch, |this| {
                 this.child(
-                    h_flex()
-                        .gap_2()
-                        .child(div().w(avatar_width))
-                        .child(
-                            Button::new(
-                                "fetch-unshallow",
-                                if in_flight {
-                                    "Fetching…"
-                                } else {
-                                    "Fetch Missing History"
-                                },
-                            )
-                            .style(ButtonStyle::Outlined)
-                            .label_size(LabelSize::Small)
-                            .disabled(in_flight)
-                            .tooltip(Tooltip::text(
-                                "Run `git fetch --unshallow` to download the full history",
-                            ))
-                            .on_click(move |_, window, cx| {
-                                cx.stop_propagation();
-                                fetch_unshallow(
-                                    repository.clone(),
-                                    workspace.clone(),
-                                    window,
-                                    cx,
-                                )
+                    h_flex().gap_2().child(div().w(avatar_width)).child(
+                        Button::new(
+                            "fetch-unshallow",
+                            if in_flight {
+                                i18n::t!("85ab30269d8fc924")
+                            } else {
+                                i18n::t!("9ce16a4ad8542f62")
+                            },
+                        )
+                        .style(ButtonStyle::Outlined)
+                        .label_size(LabelSize::Small)
+                        .disabled(in_flight)
+                        .tooltip(Tooltip::text(i18n::t!("72b05cfc42112180")))
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            fetch_unshallow(repository.clone(), workspace.clone(), window, cx)
                                 .detach_and_log_err(cx);
-                            }),
-                        ),
+                        }),
+                    ),
                 )
             }),
     )
@@ -616,17 +607,14 @@ pub(crate) fn fetch_unshallow(
             match result {
                 Ok(_) => {
                     workspace.update(cx, |workspace, cx| {
-                        let toast = StatusToast::new(
-                            "Fetched the missing commit history",
-                            cx,
-                            |this, _| {
+                        let toast =
+                            StatusToast::new(i18n::t!("528a8bb5b9f88894"), cx, |this, _| {
                                 this.icon(
                                     Icon::new(IconName::GitBranch)
                                         .size(IconSize::Small)
                                         .color(Color::Muted),
                                 )
-                            },
-                        );
+                            });
                         workspace.toggle_status_toast(toast, cx);
                     });
                     Ok(())

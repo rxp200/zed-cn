@@ -11,7 +11,7 @@ use project::{
     git_store::{Repository, resolve_git_worktree_to_main_repo, worktrees_directory_for_repo},
     project_settings::ProjectSettings,
 };
-use remote::RemoteConnectionOptions;
+use remote::{RemoteConnectionOptions, same_remote_connection_identity};
 use settings::Settings;
 use util::{ResultExt, paths::PathStyle};
 use workspace::{AppState, MultiWorkspace, Workspace};
@@ -117,13 +117,18 @@ pub fn build_root_plan(
 ) -> Option<RootPlan> {
     let path = path.to_path_buf();
 
+    let matches_target_connection = |project: &Entity<Project>, cx: &App| {
+        same_remote_connection_identity(
+            project.read(cx).remote_connection_options(cx).as_ref(),
+            remote_connection,
+        )
+    };
+
     let affected_projects = workspaces
         .iter()
         .filter_map(|workspace| {
             let project = workspace.read(cx).project().clone();
-            if project.read(cx).remote_connection_identity(cx)
-                != remote_connection.map(|o| o.identity())
-            {
+            if !matches_target_connection(&project, cx) {
                 return None;
             }
             let worktree = project
@@ -144,14 +149,7 @@ pub fn build_root_plan(
 
     let linked_repo = workspaces
         .iter()
-        .filter(|workspace| {
-            workspace
-                .read(cx)
-                .project()
-                .read(cx)
-                .remote_connection_identity(cx)
-                == remote_connection.map(|o| o.identity())
-        })
+        .filter(|workspace| matches_target_connection(workspace.read(cx).project(), cx))
         .flat_map(|workspace| {
             workspace
                 .read(cx)
@@ -371,12 +369,13 @@ async fn find_or_create_repository(
             .into_iter()
             .filter_map(|workspace| {
                 let project = workspace.read(cx).project().clone();
-                if project.read(cx).remote_connection_identity(cx)
-                    != remote_connection_owned.as_ref().map(|o| o.identity())
-                {
+                let project_connection = project.read(cx).remote_connection_options(cx);
+                if !same_remote_connection_identity(
+                    project_connection.as_ref(),
+                    remote_connection_owned.as_ref(),
+                ) {
                     return None;
                 }
-
                 Some((
                     project
                         .read(cx)

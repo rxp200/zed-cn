@@ -1354,100 +1354,6 @@ async fn test_managing_project_specific_settings(cx: &mut gpui::TestAppContext) 
 }
 
 #[gpui::test]
-async fn test_project_tasks_and_debug_scenarios_require_trust(cx: &mut gpui::TestAppContext) {
-    use project::trusted_worktrees::{self, DbTrustedPaths, PathTrust, TrustedWorktrees};
-
-    init_test(cx);
-    TaskStore::init(None);
-    cx.update(|cx| trusted_worktrees::init(DbTrustedPaths::default(), cx));
-
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(
-        path!("/dir"),
-        json!({
-            ".zed": {
-                "settings.json": r#"{ "tab_size": 8 }"#,
-                "tasks.json": r#"[{ "label": "initial", "command": "echo initial", "hooks": ["create_worktree"] }]"#,
-                "debug.json": r#"[{ "label": "debug", "adapter": "Debugpy", "request": "launch" }]"#,
-            },
-            "file.rs": ""
-        }),
-    )
-    .await;
-
-    let project = Project::test_with_worktree_trust(fs.clone(), [path!("/dir").as_ref()], cx).await;
-    cx.run_until_parked();
-    let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
-    let worktree_id = worktree_store.read_with(cx, |store, cx| {
-        store.worktrees().next().unwrap().read(cx).id()
-    });
-    let inventory = project.read_with(cx, |project, cx| {
-        project
-            .task_store()
-            .read(cx)
-            .task_inventory()
-            .unwrap()
-            .clone()
-    });
-    let contexts = TaskContexts {
-        active_worktree_context: Some((worktree_id, TaskContext::default())),
-        ..Default::default()
-    };
-    let hooks = HashSet::from_iter([task::TaskHook::CreateWorktree]);
-
-    assert!(inventory.read_with(cx, |inventory, _| {
-        inventory
-            .templates_with_hooks(&hooks, worktree_id)
-            .is_empty()
-    }));
-    let (_, scenarios) = inventory
-        .update(cx, |inventory, cx| {
-            inventory.list_debug_scenarios(&contexts, Vec::new(), Vec::new(), false, cx)
-        })
-        .await;
-    assert!(scenarios.is_empty());
-
-    fs.save(
-        path!("/dir/.zed/tasks.json").as_ref(),
-        &r#"[{ "label": "updated", "command": "echo updated", "hooks": ["create_worktree"] }]"#
-            .into(),
-        Default::default(),
-    )
-    .await
-    .unwrap();
-    cx.run_until_parked();
-    assert!(inventory.read_with(cx, |inventory, _| {
-        inventory
-            .templates_with_hooks(&hooks, worktree_id)
-            .is_empty()
-    }));
-
-    let trusted_worktrees = cx.update(|cx| TrustedWorktrees::try_get_global(cx).unwrap());
-    trusted_worktrees.update(cx, |store, cx| {
-        store.trust(
-            &worktree_store,
-            HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
-            cx,
-        );
-    });
-    cx.run_until_parked();
-
-    let templates = inventory.read_with(cx, |inventory, _| {
-        inventory.templates_with_hooks(&hooks, worktree_id)
-    });
-    assert_eq!(templates.len(), 1);
-    assert_eq!(templates[0].1.label, "updated");
-    assert_eq!(templates[0].1.command, "echo updated");
-    let (_, scenarios) = inventory
-        .update(cx, |inventory, cx| {
-            inventory.list_debug_scenarios(&contexts, Vec::new(), Vec::new(), false, cx)
-        })
-        .await;
-    assert_eq!(scenarios.len(), 1);
-    assert_eq!(scenarios[0].1.label, "debug");
-}
-
-#[gpui::test]
 async fn test_invalid_local_tasks_shows_toast_with_doc_link(cx: &mut gpui::TestAppContext) {
     init_test(cx);
     TaskStore::init(None);
@@ -4415,119 +4321,6 @@ async fn test_updating_lsp_settings_sends_one_did_change_configuration(
         1,
         "expected exactly one workspace/didChangeConfiguration after a settings change"
     );
-}
-
-#[gpui::test]
-async fn test_removing_worktree_notifies_settings_only_for_local_settings(
-    cx: &mut gpui::TestAppContext,
-) {
-    init_test(cx);
-
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(path!("/dir"), json!({ "a.rs": "" })).await;
-    fs.insert_tree(path!("/outside"), json!({ "b.rs": "" }))
-        .await;
-    fs.insert_tree(
-        path!("/with_settings"),
-        json!({ ".zed": { "settings.json": r#"{ "tab_size": 8 }"# } }),
-    )
-    .await;
-
-    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
-
-    let did_change_count = Arc::new(atomic::AtomicUsize::new(0));
-    let mut fake_rust_servers = language_registry.register_fake_lsp(
-        "Rust",
-        FakeLspAdapter {
-            name: "rust-lsp",
-            initializer: Some(Box::new({
-                let did_change_count = did_change_count.clone();
-                move |fake_server| {
-                    fake_server.set_request_handler::<lsp::request::GotoDefinition, _, _>(
-                        |_, _| async move {
-                            Ok(Some(lsp::GotoDefinitionResponse::Scalar(
-                                lsp::Location::new(
-                                    lsp::Uri::from_file_path(path!("/outside/b.rs")).unwrap(),
-                                    lsp::Range::default(),
-                                ),
-                            )))
-                        },
-                    );
-                    fake_server
-                        .handle_notification::<lsp::notification::DidChangeConfiguration, _>({
-                            let did_change_count = did_change_count.clone();
-                            move |_, _| {
-                                did_change_count.fetch_add(1, atomic::Ordering::Release);
-                            }
-                        });
-                }
-            })),
-            ..Default::default()
-        },
-    );
-    language_registry.add(rust_lang());
-
-    let (rs_buffer, _handle) = project
-        .update(cx, |project, cx| {
-            project.open_local_buffer_with_lsp(path!("/dir/a.rs"), cx)
-        })
-        .await
-        .unwrap();
-    let _fake_rust_server = fake_rust_servers.next().await.unwrap();
-    cx.executor().run_until_parked();
-    did_change_count.store(0, atomic::Ordering::Release);
-
-    let definitions = project
-        .update(cx, |project, cx| project.definitions(&rs_buffer, 0, cx))
-        .await
-        .unwrap()
-        .unwrap();
-    cx.executor().run_until_parked();
-    let invisible_worktree_id = cx.update(|cx| {
-        assert_eq!(definitions.len(), 1);
-        let target_worktree_id = definitions[0]
-            .target
-            .buffer
-            .read(cx)
-            .file()
-            .unwrap()
-            .worktree_id(cx);
-        assert!(
-            project
-                .read(cx)
-                .worktree_for_id(target_worktree_id, cx)
-                .is_some_and(|worktree| !worktree.read(cx).is_visible())
-        );
-        target_worktree_id
-    });
-
-    cx.update(|_| drop(definitions));
-    cx.executor().run_until_parked();
-
-    assert!(project.read_with(cx, |project, cx| {
-        project.worktree_for_id(invisible_worktree_id, cx).is_none()
-    }));
-    assert_eq!(did_change_count.load(atomic::Ordering::Acquire), 0);
-
-    let (worktree_with_settings, _) = project
-        .update(cx, |project, cx| {
-            project.find_or_create_worktree(path!("/with_settings"), true, cx)
-        })
-        .await
-        .unwrap();
-    let worktree_with_settings_id =
-        worktree_with_settings.read_with(cx, |worktree, _| worktree.id());
-    drop(worktree_with_settings);
-    cx.executor().run_until_parked();
-    did_change_count.store(0, atomic::Ordering::Release);
-
-    project.update(cx, |project, cx| {
-        project.remove_worktree(worktree_with_settings_id, cx)
-    });
-    cx.executor().run_until_parked();
-
-    assert_eq!(did_change_count.load(atomic::Ordering::Acquire), 1);
 }
 
 #[gpui::test(iterations = 3)]
@@ -7600,265 +7393,6 @@ async fn test_definition(cx: &mut gpui::TestAppContext) {
 }
 
 #[gpui::test]
-async fn test_completion_context_uses_target_server_triggers(cx: &mut gpui::TestAppContext) {
-    init_test(cx);
-
-    for dynamic in [false, true] {
-        let fs = FakeFs::new(cx.executor());
-        fs.insert_tree(path!("/dir"), json!({ "a.ts": "a" })).await;
-        let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-        let language_registry = project.read_with(cx, |project, _| project.languages().clone());
-        language_registry.add(typescript_lang());
-        let mut servers = Vec::new();
-        for (name, triggers) in [
-            (
-                "typescript",
-                if dynamic {
-                    None
-                } else {
-                    Some(vec![".".into()])
-                },
-            ),
-            ("emmet", Some(vec!["a".into()])),
-            ("no-triggers", None),
-        ] {
-            servers.push(language_registry.register_fake_lsp(
-                "TypeScript",
-                FakeLspAdapter {
-                    name,
-                    capabilities: lsp::ServerCapabilities {
-                        completion_provider: if dynamic && name == "typescript" {
-                            None
-                        } else {
-                            Some(lsp::CompletionOptions {
-                                trigger_characters: triggers,
-                                ..Default::default()
-                            })
-                        },
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            ));
-        }
-
-        let (buffer, _handle) = project
-            .update(cx, |project, cx| {
-                project.open_local_buffer_with_lsp(path!("/dir/a.ts"), cx)
-            })
-            .await
-            .unwrap();
-        let mut fake_servers = Vec::new();
-        for server in &mut servers {
-            fake_servers.push(server.next().await.unwrap());
-        }
-        cx.run_until_parked();
-
-        if dynamic {
-            fake_servers[0]
-                .request::<lsp::request::RegisterCapability>(
-                    lsp::RegistrationParams {
-                        registrations: vec![lsp::Registration {
-                            id: "completion".into(),
-                            method: "textDocument/completion".into(),
-                            register_options: Some(json!({
-                                "documentSelector": [{ "language": "typescript", "scheme": "file" }],
-                                "triggerCharacters": ["."]
-                            })),
-                        }],
-                    },
-                    DEFAULT_LSP_REQUEST_TIMEOUT,
-                )
-                .await
-                .into_response()
-                .unwrap();
-            cx.run_until_parked();
-        }
-
-        assert_eq!(
-            buffer.read_with(cx, |buffer, _| buffer.completion_triggers().clone()),
-            BTreeSet::from([".".into(), "a".into()])
-        );
-        let contexts = Arc::new(Mutex::new(HashMap::default()));
-        let _handlers = fake_servers
-            .iter()
-            .enumerate()
-            .map(|(index, server)| {
-                let contexts = contexts.clone();
-                server.set_request_handler::<lsp::request::Completion, _, _>(move |params, _| {
-                    contexts.lock().insert(index, params.context.unwrap());
-                    async move {
-                        Ok(Some(lsp::CompletionResponse::Array(vec![
-                            lsp::CompletionItem {
-                                label: "available".into(),
-                                ..Default::default()
-                            },
-                        ])))
-                    }
-                })
-            })
-            .collect::<Vec<_>>();
-
-        for (kind, trigger) in [
-            (lsp::CompletionTriggerKind::TRIGGER_CHARACTER, Some("a")),
-            (lsp::CompletionTriggerKind::TRIGGER_CHARACTER, Some(".")),
-            (lsp::CompletionTriggerKind::TRIGGER_CHARACTER, Some("!")),
-            (lsp::CompletionTriggerKind::INVOKED, None),
-            (
-                lsp::CompletionTriggerKind::TRIGGER_FOR_INCOMPLETE_COMPLETIONS,
-                None,
-            ),
-        ] {
-            contexts.lock().clear();
-            let context = lsp::CompletionContext {
-                trigger_kind: kind,
-                trigger_character: trigger.map(str::to_string),
-            };
-            let responses = project
-                .update(cx, |project, cx| {
-                    project.completions(&buffer, 1, context.clone(), cx)
-                })
-                .await
-                .unwrap();
-            assert_eq!(responses.len(), 3);
-            assert!(
-                responses
-                    .iter()
-                    .all(|response| response.completions.len() == 1)
-            );
-
-            let contexts = contexts.lock();
-            assert_eq!(contexts.len(), 3);
-            for (index, own_trigger) in [Some("."), Some("a"), None].into_iter().enumerate() {
-                let expected = if kind == lsp::CompletionTriggerKind::TRIGGER_CHARACTER
-                    && trigger != own_trigger
-                {
-                    DEFAULT_COMPLETION_CONTEXT
-                } else {
-                    context.clone()
-                };
-                assert_eq!(contexts[&index], expected);
-            }
-        }
-    }
-}
-
-#[gpui::test]
-async fn test_completion_context_survives_stale_trigger_replay(cx: &mut gpui::TestAppContext) {
-    init_test(cx);
-
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(path!("/dir"), json!({ "a.ts": "a." })).await;
-    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
-    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
-    language_registry.add(typescript_lang());
-    let [mut primary_servers, mut secondary_servers] =
-        [("typescript", ":"), ("emmet", ".")].map(|(name, trigger)| {
-            language_registry.register_fake_lsp(
-                "TypeScript",
-                FakeLspAdapter {
-                    name,
-                    capabilities: lsp::ServerCapabilities {
-                        completion_provider: Some(lsp::CompletionOptions {
-                            trigger_characters: Some(vec![trigger.to_string()]),
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                },
-            )
-        });
-    let (buffer, _handle) = project
-        .update(cx, |project, cx| {
-            project.open_local_buffer_with_lsp(path!("/dir/a.ts"), cx)
-        })
-        .await
-        .expect("open buffer with both language servers");
-    let primary_server = primary_servers.next().await.expect("start primary server");
-    let secondary_server = secondary_servers
-        .next()
-        .await
-        .expect("start secondary server");
-    cx.run_until_parked();
-
-    let old_version = buffer.read_with(cx, |buffer, _| buffer.version());
-    let stale_operations = buffer
-        .read_with(cx, |buffer, cx| buffer.serialize_ops(Some(old_version), cx))
-        .await
-        .into_iter()
-        .map(language::proto::deserialize_operation)
-        .collect::<Result<Vec<_>>>()
-        .expect("deserialize the collaborator's old buffer state");
-
-    primary_server
-        .request::<lsp::request::RegisterCapability>(
-            lsp::RegistrationParams {
-                registrations: vec![lsp::Registration {
-                    id: "additional-completion-trigger".into(),
-                    method: "textDocument/completion".into(),
-                    register_options: Some(json!({
-                        "documentSelector": [{ "language": "typescript", "scheme": "file" }],
-                        "triggerCharacters": ["."]
-                    })),
-                }],
-            },
-            DEFAULT_LSP_REQUEST_TIMEOUT,
-        )
-        .await
-        .into_response()
-        .expect("register an additional trigger on the primary server");
-    cx.run_until_parked();
-
-    let contexts = Arc::new(Mutex::new(HashMap::default()));
-    let primary_server_id = primary_server.server.server_id();
-    let secondary_server_id = secondary_server.server.server_id();
-    let _handlers = [primary_server, secondary_server].map(|server| {
-        let contexts = contexts.clone();
-        let server_id = server.server.server_id();
-        server.set_request_handler::<lsp::request::Completion, _, _>(move |params, _| {
-            contexts.lock().insert(server_id, params.context);
-            async move { Ok(Some(lsp::CompletionResponse::Array(Vec::new()))) }
-        })
-    });
-    let context = lsp::CompletionContext {
-        trigger_kind: lsp::CompletionTriggerKind::TRIGGER_CHARACTER,
-        trigger_character: Some(".".to_string()),
-    };
-
-    for replay_stale_state in [false, true] {
-        if replay_stale_state {
-            buffer.update(cx, |buffer, cx| {
-                buffer.apply_ops(stale_operations.clone(), cx);
-            });
-        }
-        assert_eq!(
-            buffer.read_with(cx, |buffer, _| buffer.completion_triggers().clone()),
-            BTreeSet::from([":".to_string(), ".".to_string()]),
-        );
-
-        contexts.lock().clear();
-        project
-            .update(cx, |project, cx| {
-                project.completions(&buffer, 2, context.clone(), cx)
-            })
-            .await
-            .expect("request completions from both servers");
-        let contexts = contexts.lock();
-        assert_eq!(contexts.len(), 2);
-        assert_eq!(
-            contexts.get(&secondary_server_id),
-            Some(&Some(context.clone()))
-        );
-        assert_eq!(
-            contexts.get(&primary_server_id),
-            Some(&Some(context.clone())),
-            "the primary server registered '.', even after stale trigger replay: {replay_stale_state}",
-        );
-    }
-}
-
-#[gpui::test]
 async fn test_completions_with_text_edit(cx: &mut gpui::TestAppContext) {
     init_test(cx);
 
@@ -8013,11 +7547,11 @@ async fn test_dynamic_completion_registration_honors_document_selector(
 
     assert!(buffer.read_with(cx, |buffer, _| buffer.completion_triggers().is_empty()));
 
-    let completion_contexts = Arc::new(Mutex::new(Vec::new()));
+    let completion_request_count = Arc::new(atomic::AtomicUsize::new(0));
     let _completion_requests = fake_server.set_request_handler::<lsp::request::Completion, _, _>({
-        let completion_contexts = completion_contexts.clone();
-        move |params, _| {
-            completion_contexts.lock().push(params.context.unwrap());
+        let completion_request_count = completion_request_count.clone();
+        move |_, _| {
+            completion_request_count.fetch_add(1, atomic::Ordering::SeqCst);
             async move {
                 Ok(Some(lsp::CompletionResponse::Array(vec![
                     lsp::CompletionItem {
@@ -8036,7 +7570,7 @@ async fn test_dynamic_completion_registration_honors_document_selector(
         .await
         .unwrap();
     assert!(completions.is_empty());
-    assert!(completion_contexts.lock().is_empty());
+    assert_eq!(completion_request_count.load(atomic::Ordering::SeqCst), 0);
 
     fake_server
         .request::<lsp::request::RegisterCapability>(
@@ -8072,37 +7606,19 @@ async fn test_dynamic_completion_registration_honors_document_selector(
         BTreeSet::from([":".to_string()])
     );
 
-    let colon_context = lsp::CompletionContext {
-        trigger_kind: lsp::CompletionTriggerKind::TRIGGER_CHARACTER,
-        trigger_character: Some(":".to_string()),
-    };
-    for (trigger_character, expected_context) in [
-        (":", colon_context.clone()),
-        (".", DEFAULT_COMPLETION_CONTEXT),
-    ] {
-        let completions = project
-            .update(cx, |project, cx| {
-                project.completions(
-                    &buffer,
-                    15,
-                    lsp::CompletionContext {
-                        trigger_kind: lsp::CompletionTriggerKind::TRIGGER_CHARACTER,
-                        trigger_character: Some(trigger_character.to_string()),
-                    },
-                    cx,
-                )
-            })
-            .await
-            .unwrap()
-            .into_iter()
-            .flat_map(|response| response.completions)
-            .collect::<Vec<_>>();
+    let completions = project
+        .update(cx, |project, cx| {
+            project.completions(&buffer, 15, DEFAULT_COMPLETION_CONTEXT, cx)
+        })
+        .await
+        .unwrap()
+        .into_iter()
+        .flat_map(|response| response.completions)
+        .collect::<Vec<_>>();
 
-        assert_eq!(completions.len(), 1);
-        assert_eq!(completions[0].new_text, "matched");
-        assert_eq!(completion_contexts.lock().last(), Some(&expected_context));
-    }
-    assert_eq!(completion_contexts.lock().len(), 2);
+    assert_eq!(completions.len(), 1);
+    assert_eq!(completions[0].new_text, "matched");
+    assert_eq!(completion_request_count.load(atomic::Ordering::SeqCst), 1);
 
     fake_server
         .request::<lsp::request::RegisterCapability>(
@@ -8159,22 +7675,12 @@ async fn test_dynamic_completion_registration_honors_document_selector(
     );
     let completions = project
         .update(cx, |project, cx| {
-            project.completions(&buffer, 15, colon_context, cx)
+            project.completions(&buffer, 15, DEFAULT_COMPLETION_CONTEXT, cx)
         })
         .await
         .unwrap();
     assert_eq!(completions.len(), 1);
-    assert_eq!(
-        completion_contexts.lock().as_slice(),
-        &[
-            lsp::CompletionContext {
-                trigger_kind: lsp::CompletionTriggerKind::TRIGGER_CHARACTER,
-                trigger_character: Some(":".to_string()),
-            },
-            DEFAULT_COMPLETION_CONTEXT,
-            DEFAULT_COMPLETION_CONTEXT,
-        ]
-    );
+    assert_eq!(completion_request_count.load(atomic::Ordering::SeqCst), 2);
 
     fake_server
         .request::<lsp::request::UnregisterCapability>(
@@ -8199,7 +7705,7 @@ async fn test_dynamic_completion_registration_honors_document_selector(
         .await
         .unwrap();
     assert!(completions.is_empty());
-    assert_eq!(completion_contexts.lock().len(), 3);
+    assert_eq!(completion_request_count.load(atomic::Ordering::SeqCst), 2);
 }
 
 #[gpui::test]
@@ -13585,15 +13091,15 @@ async fn test_visibility_for_paths_in_gitignored_dirs(cx: &mut gpui::TestAppCont
         let file_in_ignored_dir = PathBuf::from(path!("/dir/.checkouts/worktrees/foo/README.md"));
 
         assert_eq!(
-            project.visibility_for_paths(std::slice::from_ref(&root.as_path()), true, cx),
+            project.visibility_for_paths(std::slice::from_ref(&root), true, cx),
             Some(true)
         );
         assert_eq!(
-            project.visibility_for_paths(std::slice::from_ref(&file.as_path()), true, cx),
+            project.visibility_for_paths(std::slice::from_ref(&file), true, cx),
             Some(true)
         );
         assert_eq!(
-            project.visibility_for_subpaths(std::slice::from_ref(&file.as_path()), cx),
+            project.visibility_for_subpaths(std::slice::from_ref(&file), cx),
             Some(true)
         );
 
@@ -13602,17 +13108,17 @@ async fn test_visibility_for_paths_in_gitignored_dirs(cx: &mut gpui::TestAppCont
         // opening an unrelated path.
         for path in [&ignored_dir, &file_in_ignored_dir] {
             assert_eq!(
-                project.visibility_for_paths(std::slice::from_ref(&path.as_path()), true, cx),
+                project.visibility_for_paths(std::slice::from_ref(path), true, cx),
                 None,
                 "{path:?} should not be considered contained"
             );
             assert_eq!(
-                project.visibility_for_paths(std::slice::from_ref(&path.as_path()), false, cx),
+                project.visibility_for_paths(std::slice::from_ref(path), false, cx),
                 None,
                 "{path:?} should not be considered contained"
             );
             assert_eq!(
-                project.visibility_for_subpaths(std::slice::from_ref(&path.as_path()), cx),
+                project.visibility_for_subpaths(std::slice::from_ref(path), cx),
                 None,
                 "{path:?} should not be considered a contained subpath"
             );
@@ -19050,6 +18556,66 @@ async fn test_project_group_keys_remain_distinct_for_sibling_repo_subdirectories
             .collect::<Vec<_>>(),
         vec![Path::new(path!("/root/my-repo/packages/b"))]
     );
+}
+
+#[test]
+fn test_project_group_key_equality_ignores_runtime_connection_fields() {
+    let paths = util::path_list::PathList::new(&[PathBuf::from("/remote/repo")]);
+    let options = remote::SshConnectionOptions {
+        host: "example.com".into(),
+        username: Some("dev".to_string()),
+        port: Some(2222),
+        ..Default::default()
+    };
+
+    let mut drifted = options.clone();
+    drifted.nickname = Some("example-host".to_string());
+    drifted.upload_binary_over_ssh = true;
+    drifted.args = Some(vec!["-o".to_string(), "IdentitiesOnly=yes".to_string()]);
+    drifted.password = Some("exported-password".to_string());
+
+    let key = ProjectGroupKey::new(Some(options.clone().into()), paths.clone());
+    let drifted_key = ProjectGroupKey::new(Some(drifted.into()), paths.clone());
+
+    assert_eq!(
+        key, drifted_key,
+        "runtime-only connection fields must not split a project group"
+    );
+    assert!(key.matches(&drifted_key));
+    assert_eq!(
+        hash_project_group_key(&key),
+        hash_project_group_key(&drifted_key),
+        "equal project group keys must hash equally"
+    );
+
+    let main_worktree_twice = util::path_list::PathList::new(&[
+        PathBuf::from("/remote/repo"),
+        PathBuf::from("/remote/repo"),
+    ]);
+    assert_eq!(
+        key,
+        ProjectGroupKey::new(Some(options.clone().into()), main_worktree_twice),
+        "a repository plus its linked worktree still describes one project"
+    );
+
+    let other_host = ProjectGroupKey::new(
+        Some(
+            remote::SshConnectionOptions {
+                host: "other.example.com".into(),
+                ..options
+            }
+            .into(),
+        ),
+        paths,
+    );
+    assert_ne!(key, other_host, "different hosts are different projects");
+    assert!(!key.matches(&other_host));
+}
+
+fn hash_project_group_key(key: &ProjectGroupKey) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(key, &mut hasher);
+    std::hash::Hasher::finish(&hasher)
 }
 
 fn project_group_key_paths(project: &Entity<Project>, cx: &TestAppContext) -> Vec<PathBuf> {

@@ -103,7 +103,7 @@ impl DebugPanel {
             {
                 sessions_with_children.next();
                 SessionListEntry {
-                    leaf: single_child,
+                    leaf: single_child.clone(),
                     ancestors: vec![root.clone()],
                 }
             } else {
@@ -197,7 +197,7 @@ impl DebugPanel {
                         },
                         {
                             let weak = weak.clone();
-                            let leaf = session_entry.leaf;
+                            let leaf = session_entry.leaf.clone();
                             move |window, cx| {
                                 weak.update(cx, |panel, cx| {
                                     panel.activate_session(leaf.clone(), window, cx);
@@ -212,7 +212,7 @@ impl DebugPanel {
         )
         .attach(Anchor::BottomLeft)
         .handle(self.session_picker_menu_handle.clone())
-        .trigger_tooltip(Tooltip::text("Select a Debug Session"));
+        .trigger_tooltip(Tooltip::text(i18n::t!("3c5e2d1543a57bd4")));
 
         Some(menu)
     }

@@ -7,11 +7,11 @@ edition = "2024"
 publish = false
 
 [[bin]]
-name = "hello-web"
+name = "hello_web"
 path = "main.rs"
 
 [[bin]]
-name = "hello-world"
+name = "hello_world"
 path = "../../../gpui/examples/hello_world.rs"
 
 [[bin]]
@@ -19,11 +19,11 @@ name = "text"
 path = "../../../gpui/examples/text.rs"
 
 [[bin]]
-name = "text-layout"
+name = "text_layout"
 path = "../../../gpui/examples/text_layout.rs"
 
 [[bin]]
-name = "text-wrapper"
+name = "text_wrapper"
 path = "../../../gpui/examples/text_wrapper.rs"
 
 [[bin]]
@@ -31,19 +31,19 @@ name = "input"
 path = "../../../gpui/examples/input.rs"
 
 [[bin]]
-name = "font-fallback-test"
+name = "font_fallback_test"
 path = "font_fallback_test.rs"
 
 [[bin]]
-name = "queue-test"
+name = "queue_test"
 path = "queue_test.rs"
 
 [[bin]]
-name = "dynamic-fonts"
+name = "dynamic_fonts"
 path = "dynamic_fonts.rs"
 
 [[bin]]
-name = "http-client-test"
+name = "http_client_test"
 path = "http_client_test.rs"
 
 [dependencies]

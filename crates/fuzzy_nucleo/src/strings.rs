@@ -10,8 +10,7 @@ use gpui::{BackgroundExecutor, SharedString};
 use nucleo::Utf32Str;
 
 use crate::{
-    Cancelled, Case, LengthPenalty, MaxResults, Query, case_penalty, count_case_mismatches,
-    is_cancelled,
+    Cancelled, Case, LengthPenalty, Query, case_penalty, count_case_mismatches,
     matcher::{self, LENGTH_PENALTY},
     positions_from_sorted,
 };
@@ -22,6 +21,7 @@ pub struct StringMatchCandidate {
     pub id: usize,
     pub string: SharedString,
     char_bag: CharBag,
+    pinyin_initials: Option<fuzzy::PinyinInitials>,
 }
 
 impl StringMatchCandidate {
@@ -35,7 +35,14 @@ impl StringMatchCandidate {
             id,
             string,
             char_bag,
+            pinyin_initials: None,
         }
+    }
+
+    pub fn new_with_pinyin(id: usize, string: impl Into<SharedString>) -> Self {
+        let mut candidate = Self::from_shared(id, string.into());
+        candidate.pinyin_initials = fuzzy::PinyinInitials::from_text(candidate.string.as_ref());
+        candidate
     }
 }
 
@@ -98,60 +105,32 @@ impl Ord for StringMatch {
     }
 }
 
-/// Options for [`match_strings`] and [`match_strings_async`].
-#[derive(Copy, Clone, Debug)]
-pub struct StringMatchOptions<'a> {
-    /// Defaults to all matches.
-    pub max_results: MaxResults,
-    /// Return nothing if this gets set while matching. Empty queries ignore it.
-    pub cancel_flag: Option<&'a AtomicBool>,
-    /// Defaults to [`Case::Smart`].
-    pub case: Case,
-    /// Defaults to [`LengthPenalty::On`].
-    pub length_penalty: LengthPenalty,
-}
-
-impl Default for StringMatchOptions<'_> {
-    fn default() -> Self {
-        Self {
-            max_results: MaxResults::All,
-            cancel_flag: None,
-            case: Case::Smart,
-            length_penalty: LengthPenalty::On,
-        }
-    }
-}
-
 pub async fn match_strings_async<T>(
     candidates: &[T],
     query: &str,
-    options: StringMatchOptions<'_>,
+    case: Case,
+    length_penalty: LengthPenalty,
+    max_results: usize,
+    cancel_flag: &AtomicBool,
     executor: BackgroundExecutor,
 ) -> Vec<StringMatch>
 where
     T: Borrow<StringMatchCandidate> + Sync,
 {
-    let StringMatchOptions {
-        max_results,
-        cancel_flag,
-        case,
-        length_penalty,
-    } = options;
-    if candidates.is_empty() {
+    if candidates.is_empty() || max_results == 0 {
         return Vec::new();
     }
-    let max_results = max_results.resolve(candidates.len());
 
-    let Some(query) = Query::build(query, case) else {
+    let raw_query = query;
+    let Some(query) = Query::build(raw_query, case) else {
         return empty_query_results(candidates, max_results);
     };
 
     let num_cpus = executor.num_cpus().min(candidates.len());
     let base_size = candidates.len() / num_cpus;
     let remainder = candidates.len() % num_cpus;
-    let segment_capacity = max_results.min(candidates.len().div_ceil(num_cpus));
     let mut segment_results = (0..num_cpus)
-        .map(|_| Vec::with_capacity(segment_capacity))
+        .map(|_| Vec::with_capacity(max_results.min(candidates.len())))
         .collect::<Vec<_>>();
 
     let config = nucleo::Config::DEFAULT;
@@ -186,11 +165,12 @@ where
 
     matcher::return_matchers(matchers);
 
-    if is_cancelled(cancel_flag, atomic::Ordering::Acquire) {
+    if cancel_flag.load(atomic::Ordering::Acquire) {
         return Vec::new();
     }
 
-    let mut results = segment_results.into_iter().flatten().collect::<Vec<_>>();
+    let mut results = segment_results.concat();
+    append_pinyin_matches(candidates, raw_query, case, length_penalty, &mut results);
     gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
     results
 }
@@ -198,45 +178,102 @@ where
 pub fn match_strings<T>(
     candidates: &[T],
     query: &str,
-    options: StringMatchOptions<'_>,
+    case: Case,
+    length_penalty: LengthPenalty,
+    max_results: usize,
 ) -> Vec<StringMatch>
 where
     T: Borrow<StringMatchCandidate>,
 {
-    let StringMatchOptions {
-        max_results,
-        cancel_flag,
-        case,
-        length_penalty,
-    } = options;
-    if candidates.is_empty() {
+    if candidates.is_empty() || max_results == 0 {
         return Vec::new();
     }
-    let max_results = max_results.resolve(candidates.len());
 
-    let Some(query) = Query::build(query, case) else {
+    let raw_query = query;
+    let Some(query) = Query::build(raw_query, case) else {
         return empty_query_results(candidates, max_results);
     };
 
     let config = nucleo::Config::DEFAULT;
     let mut matcher = matcher::get_matcher(config);
-    let mut results = Vec::with_capacity(max_results);
+    let mut results = Vec::with_capacity(max_results.min(candidates.len()));
 
-    let outcome = match_string_helper(
+    match_string_helper(
         candidates,
         &query,
         &mut matcher,
         length_penalty,
         &mut results,
-        cancel_flag,
-    );
+        &AtomicBool::new(false),
+    )
+    .ok();
 
     matcher::return_matcher(matcher);
-    if outcome.is_err() || is_cancelled(cancel_flag, atomic::Ordering::Acquire) {
-        return Vec::new();
-    }
+    append_pinyin_matches(candidates, raw_query, case, length_penalty, &mut results);
     gpui_util::truncate_to_bottom_n_sorted_by(&mut results, max_results, &|a, b| b.cmp(a));
     results
+}
+
+fn append_pinyin_matches<T: Borrow<StringMatchCandidate>>(
+    candidates: &[T],
+    query: &str,
+    case: Case,
+    length_penalty: LengthPenalty,
+    results: &mut Vec<StringMatch>,
+) {
+    if !query.is_ascii() {
+        return;
+    }
+
+    let matched_ids = results
+        .iter()
+        .map(|string_match| string_match.candidate_id)
+        .collect::<std::collections::HashSet<_>>();
+    let mut variant_candidates = Vec::new();
+    let mut variant_metadata = Vec::new();
+    for candidate in candidates {
+        let candidate = candidate.borrow();
+        if matched_ids.contains(&candidate.id) {
+            continue;
+        }
+        let Some(initials) = candidate.pinyin_initials.as_ref() else {
+            continue;
+        };
+        for (variant, byte_offsets) in initials.variants() {
+            let variant_id = variant_candidates.len();
+            variant_candidates.push(StringMatchCandidate::new(variant_id, variant));
+            variant_metadata.push((candidate, byte_offsets));
+        }
+    }
+
+    if variant_candidates.is_empty() {
+        return;
+    }
+    let variant_matches = match_strings(
+        &variant_candidates,
+        query,
+        case,
+        length_penalty,
+        variant_candidates.len(),
+    );
+    let mut added_ids = std::collections::HashSet::new();
+    for variant_match in variant_matches {
+        let Some((candidate, byte_offsets)) = variant_metadata.get(variant_match.candidate_id)
+        else {
+            continue;
+        };
+        if added_ids.insert(candidate.id) {
+            results.push(StringMatch {
+                candidate_id: candidate.id,
+                score: variant_match.score,
+                positions: fuzzy::PinyinInitials::original_positions(
+                    byte_offsets,
+                    &variant_match.positions,
+                ),
+                string: candidate.string.clone(),
+            });
+        }
+    }
 }
 
 fn empty_query_results<T: Borrow<StringMatchCandidate>>(
@@ -264,7 +301,7 @@ fn match_string_helper<T>(
     matcher: &mut nucleo::Matcher,
     length_penalty: LengthPenalty,
     results: &mut Vec<StringMatch>,
-    cancel_flag: Option<&AtomicBool>,
+    cancel_flag: &AtomicBool,
 ) -> Result<(), Cancelled>
 where
     T: Borrow<StringMatchCandidate>,
@@ -276,7 +313,7 @@ where
     for candidate in candidates {
         buf.clear();
         matched_chars.clear();
-        if is_cancelled(cancel_flag, atomic::Ordering::Relaxed) {
+        if cancel_flag.load(atomic::Ordering::Relaxed) {
             return Err(Cancelled);
         }
 
@@ -331,15 +368,6 @@ mod tests {
     use super::*;
     use gpui::BackgroundExecutor;
 
-    fn options() -> StringMatchOptions<'static> {
-        StringMatchOptions {
-            max_results: MaxResults::All,
-            cancel_flag: None,
-            case: Case::Ignore,
-            length_penalty: LengthPenalty::Off,
-        }
-    }
-
     fn candidates(strings: &[&str]) -> Vec<StringMatchCandidate> {
         strings
             .iter()
@@ -348,10 +376,45 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn test_pinyin_initial_match_maps_to_original_positions() {
+        let candidates = [StringMatchCandidate::new_with_pinyin(0, "编辑器: 退格")];
+        let matches = match_strings(&candidates, "bjqtg", Case::Ignore, LengthPenalty::On, 10);
+
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].string, "编辑器: 退格");
+        assert_eq!(matches[0].positions, vec![0, 3, 6, 11, 14]);
+    }
+
+    #[test]
+    fn test_plain_candidate_does_not_enable_pinyin() {
+        let candidates = [StringMatchCandidate::new(0, "编辑器: 退格")];
+        assert!(
+            match_strings(&candidates, "bjqtg", Case::Ignore, LengthPenalty::On, 10,).is_empty()
+        );
+    }
+
+    #[test]
+    fn test_original_chinese_match_is_not_duplicated() {
+        let candidates = [StringMatchCandidate::new_with_pinyin(0, "编辑器: 退格")];
+        let matches = match_strings(&candidates, "退格", Case::Ignore, LengthPenalty::On, 10);
+        assert_eq!(matches.len(), 1);
+    }
+
     #[gpui::test]
     async fn test_basic_match(executor: BackgroundExecutor) {
         let cs = candidates(&["hello", "world", "help"]);
-        let results = match_strings_async(&cs, "hel", options(), executor).await;
+        let cancel = AtomicBool::new(false);
+        let results = match_strings_async(
+            &cs,
+            "hel",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor,
+        )
+        .await;
         let matched: Vec<&str> = results.iter().map(|m| m.string.as_ref()).collect();
         assert!(matched.contains(&"hello"));
         assert!(matched.contains(&"help"));
@@ -365,7 +428,17 @@ mod tests {
             "src/bin/main.rs",
             "tests/parser_test.rs",
         ]);
-        let results = match_strings_async(&cs, "src parser", options(), executor).await;
+        let cancel = AtomicBool::new(false);
+        let results = match_strings_async(
+            &cs,
+            "src parser",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor,
+        )
+        .await;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].string, "src/lib/parser.rs");
     }
@@ -373,7 +446,17 @@ mod tests {
     #[gpui::test]
     async fn test_empty_query_returns_all(executor: BackgroundExecutor) {
         let cs = candidates(&["alpha", "beta", "gamma"]);
-        let results = match_strings_async(&cs, "", options(), executor).await;
+        let cancel = AtomicBool::new(false);
+        let results = match_strings_async(
+            &cs,
+            "",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor,
+        )
+        .await;
         assert_eq!(results.len(), 3);
         assert!(results.iter().all(|m| m.score == 0.0));
     }
@@ -381,14 +464,34 @@ mod tests {
     #[gpui::test]
     async fn test_whitespace_only_query_returns_all(executor: BackgroundExecutor) {
         let cs = candidates(&["alpha", "beta", "gamma"]);
-        let results = match_strings_async(&cs, "   \t\n", options(), executor).await;
+        let cancel = AtomicBool::new(false);
+        let results = match_strings_async(
+            &cs,
+            "   \t\n",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor,
+        )
+        .await;
         assert_eq!(results.len(), 3);
     }
 
     #[gpui::test]
     async fn test_empty_candidates(executor: BackgroundExecutor) {
         let cs: Vec<StringMatchCandidate> = vec![];
-        let results = match_strings_async(&cs, "query", options(), executor).await;
+        let cancel = AtomicBool::new(false);
+        let results = match_strings_async(
+            &cs,
+            "query",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor,
+        )
+        .await;
         assert!(results.is_empty());
     }
 
@@ -399,10 +502,10 @@ mod tests {
         let results = match_strings_async(
             &cs,
             "hel",
-            StringMatchOptions {
-                cancel_flag: Some(&cancel),
-                ..options()
-            },
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
             executor,
         )
         .await;
@@ -412,13 +515,14 @@ mod tests {
     #[gpui::test]
     async fn test_max_results_limit(executor: BackgroundExecutor) {
         let cs = candidates(&["ab", "abc", "abcd", "abcde"]);
+        let cancel = AtomicBool::new(false);
         let results = match_strings_async(
             &cs,
             "ab",
-            StringMatchOptions {
-                max_results: MaxResults::limit::<2>(),
-                ..options()
-            },
+            Case::Ignore,
+            LengthPenalty::Off,
+            2,
+            &cancel,
             executor,
         )
         .await;
@@ -432,7 +536,17 @@ mod tests {
             "fuzzy",
             "a_fuzzy_thing",
         ]);
-        let results = match_strings_async(&cs, "fuzzy", options(), executor.clone()).await;
+        let cancel = AtomicBool::new(false);
+        let results = match_strings_async(
+            &cs,
+            "fuzzy",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor.clone(),
+        )
+        .await;
 
         let ordered = matches!(
             (
@@ -451,10 +565,10 @@ mod tests {
         let results_penalty = match_strings_async(
             &cs,
             "fuzzy",
-            StringMatchOptions {
-                length_penalty: LengthPenalty::On,
-                ..options()
-            },
+            Case::Ignore,
+            LengthPenalty::On,
+            10,
+            &cancel,
             executor,
         )
         .await;
@@ -465,7 +579,17 @@ mod tests {
     #[gpui::test]
     async fn test_utf8_positions(executor: BackgroundExecutor) {
         let cs = candidates(&["café"]);
-        let results = match_strings_async(&cs, "caf", options(), executor).await;
+        let cancel = AtomicBool::new(false);
+        let results = match_strings_async(
+            &cs,
+            "caf",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor,
+        )
+        .await;
         assert_eq!(results.len(), 1);
         let m = &results[0];
         assert_eq!(m.positions, vec![0, 1, 2]);
@@ -477,18 +601,27 @@ mod tests {
     #[gpui::test]
     async fn test_smart_case(executor: BackgroundExecutor) {
         let cs = candidates(&["FooBar", "foobar", "FOOBAR"]);
+        let cancel = AtomicBool::new(false);
 
-        let case_insensitive =
-            match_strings_async(&cs, "foobar", options(), executor.clone()).await;
+        let case_insensitive = match_strings_async(
+            &cs,
+            "foobar",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor.clone(),
+        )
+        .await;
         assert_eq!(case_insensitive.len(), 3);
 
         let smart = match_strings_async(
             &cs,
             "FooBar",
-            StringMatchOptions {
-                case: Case::Smart,
-                ..options()
-            },
+            Case::Smart,
+            LengthPenalty::Off,
+            10,
+            &cancel,
             executor,
         )
         .await;
@@ -511,14 +644,14 @@ mod tests {
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaa_FooBar",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaa_foobar",
         ]);
+        let cancel = AtomicBool::new(false);
         let results = match_strings_async(
             &cs,
             "FooBar",
-            StringMatchOptions {
-                case: Case::Smart,
-                length_penalty: LengthPenalty::On,
-                ..options()
-            },
+            Case::Smart,
+            LengthPenalty::On,
+            10,
+            &cancel,
             executor,
         )
         .await;
@@ -541,7 +674,17 @@ mod tests {
     #[gpui::test]
     async fn test_char_bag_prefilter(executor: BackgroundExecutor) {
         let cs = candidates(&["abcdef", "abc", "def", "aabbcc"]);
-        let results = match_strings_async(&cs, "abc", options(), executor).await;
+        let cancel = AtomicBool::new(false);
+        let results = match_strings_async(
+            &cs,
+            "abc",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor,
+        )
+        .await;
         let matched: Vec<&str> = results.iter().map(|m| m.string.as_ref()).collect();
         assert!(matched.contains(&"abcdef"));
         assert!(matched.contains(&"abc"));
@@ -552,7 +695,7 @@ mod tests {
     #[test]
     fn test_sync_basic_match() {
         let cs = candidates(&["hello", "world", "help"]);
-        let results = match_strings(&cs, "hel", options());
+        let results = match_strings(&cs, "hel", Case::Ignore, LengthPenalty::Off, 10);
         let matched: Vec<&str> = results.iter().map(|m| m.string.as_ref()).collect();
         assert!(matched.contains(&"hello"));
         assert!(matched.contains(&"help"));
@@ -562,86 +705,35 @@ mod tests {
     #[test]
     fn test_sync_empty_query_returns_all() {
         let cs = candidates(&["alpha", "beta", "gamma"]);
-        let results = match_strings(&cs, "", options());
+        let results = match_strings(&cs, "", Case::Ignore, LengthPenalty::Off, 10);
         assert_eq!(results.len(), 3);
     }
 
     #[test]
     fn test_sync_whitespace_only_query_returns_all() {
         let cs = candidates(&["alpha", "beta", "gamma"]);
-        let results = match_strings(&cs, "  ", options());
+        let results = match_strings(&cs, "  ", Case::Ignore, LengthPenalty::Off, 10);
         assert_eq!(results.len(), 3);
     }
 
     #[test]
     fn test_sync_max_results() {
         let cs = candidates(&["ab", "abc", "abcd", "abcde"]);
-        let results = match_strings(
-            &cs,
-            "ab",
-            StringMatchOptions {
-                max_results: MaxResults::limit::<2>(),
-                ..options()
-            },
-        );
+        let results = match_strings(&cs, "ab", Case::Ignore, LengthPenalty::Off, 2);
         assert_eq!(results.len(), 2);
-    }
-
-    #[test]
-    fn test_sync_cancellation() {
-        let cs = candidates(&["hello", "world"]);
-        let cancel = AtomicBool::new(true);
-        let results = match_strings(
-            &cs,
-            "hel",
-            StringMatchOptions {
-                cancel_flag: Some(&cancel),
-                ..options()
-            },
-        );
-        assert!(results.is_empty());
-    }
-
-    #[test]
-    fn test_sync_cancellation_during_last_candidate() {
-        struct CancellingCandidate<'a> {
-            candidate: StringMatchCandidate,
-            cancel: &'a AtomicBool,
-        }
-
-        impl Borrow<StringMatchCandidate> for CancellingCandidate<'_> {
-            fn borrow(&self) -> &StringMatchCandidate {
-                self.cancel.store(true, atomic::Ordering::Release);
-                &self.candidate
-            }
-        }
-
-        let cancel = AtomicBool::new(false);
-        let cs = [CancellingCandidate {
-            candidate: StringMatchCandidate::new(0, "hello"),
-            cancel: &cancel,
-        }];
-        let results = match_strings(
-            &cs,
-            "hel",
-            StringMatchOptions {
-                cancel_flag: Some(&cancel),
-                ..options()
-            },
-        );
-        assert!(results.is_empty());
     }
 
     #[gpui::test]
     async fn test_empty_query_respects_max_results(executor: BackgroundExecutor) {
         let cs = candidates(&["alpha", "beta", "gamma", "delta"]);
+        let cancel = AtomicBool::new(false);
         let results = match_strings_async(
             &cs,
             "",
-            StringMatchOptions {
-                max_results: MaxResults::limit::<2>(),
-                ..options()
-            },
+            Case::Ignore,
+            LengthPenalty::Off,
+            2,
+            &cancel,
             executor,
         )
         .await;
@@ -651,7 +743,17 @@ mod tests {
     #[gpui::test]
     async fn test_multi_word_with_nonmatching_word(executor: BackgroundExecutor) {
         let cs = candidates(&["src/parser.rs", "src/main.rs"]);
-        let results = match_strings_async(&cs, "src xyzzy", options(), executor).await;
+        let cancel = AtomicBool::new(false);
+        let results = match_strings_async(
+            &cs,
+            "src xyzzy",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor,
+        )
+        .await;
         assert!(
             results.is_empty(),
             "no candidate contains 'xyzzy', so nothing should match"
@@ -662,7 +764,17 @@ mod tests {
     async fn test_segment_size_not_divisible_by_cpus(executor: BackgroundExecutor) {
         executor.set_num_cpus(4);
         let cs = candidates(&["alpha", "beta", "gamma", "delta", "epsilon"]);
-        let results = match_strings_async(&cs, "a", options(), executor).await;
+        let cancel = AtomicBool::new(false);
+        let results = match_strings_async(
+            &cs,
+            "a",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor,
+        )
+        .await;
         let matched: Vec<&str> = results.iter().map(|m| m.string.as_ref()).collect();
         assert!(matched.contains(&"alpha"));
         assert!(matched.contains(&"gamma"));
@@ -673,7 +785,17 @@ mod tests {
     async fn test_segment_size_with_many_cpus_few_candidates(executor: BackgroundExecutor) {
         executor.set_num_cpus(16);
         let cs = candidates(&["one", "two", "three"]);
-        let results = match_strings_async(&cs, "o", options(), executor).await;
+        let cancel = AtomicBool::new(false);
+        let results = match_strings_async(
+            &cs,
+            "o",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor,
+        )
+        .await;
         let matched: Vec<&str> = results.iter().map(|m| m.string.as_ref()).collect();
         assert!(matched.contains(&"one"));
         assert!(matched.contains(&"two"));
@@ -683,7 +805,17 @@ mod tests {
     async fn test_segment_size_single_candidate(executor: BackgroundExecutor) {
         executor.set_num_cpus(8);
         let cs = candidates(&["lonely"]);
-        let results = match_strings_async(&cs, "lone", options(), executor).await;
+        let cancel = AtomicBool::new(false);
+        let results = match_strings_async(
+            &cs,
+            "lone",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor,
+        )
+        .await;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].string.as_ref(), "lonely");
     }
@@ -692,7 +824,17 @@ mod tests {
     async fn test_segment_size_candidates_equal_cpus(executor: BackgroundExecutor) {
         executor.set_num_cpus(4);
         let cs = candidates(&["aaa", "bbb", "ccc", "ddd"]);
-        let results = match_strings_async(&cs, "a", options(), executor).await;
+        let cancel = AtomicBool::new(false);
+        let results = match_strings_async(
+            &cs,
+            "a",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor,
+        )
+        .await;
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].string.as_ref(), "aaa");
     }
@@ -701,7 +843,17 @@ mod tests {
     async fn test_segment_size_candidates_one_more_than_cpus(executor: BackgroundExecutor) {
         executor.set_num_cpus(3);
         let cs = candidates(&["ant", "ape", "dog", "axe"]);
-        let results = match_strings_async(&cs, "a", options(), executor).await;
+        let cancel = AtomicBool::new(false);
+        let results = match_strings_async(
+            &cs,
+            "a",
+            Case::Ignore,
+            LengthPenalty::Off,
+            10,
+            &cancel,
+            executor,
+        )
+        .await;
         let matched: Vec<&str> = results.iter().map(|m| m.string.as_ref()).collect();
         assert!(matched.contains(&"ant"));
         assert!(matched.contains(&"ape"));

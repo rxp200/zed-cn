@@ -49,8 +49,8 @@ pub fn init(cx: &mut App) {
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace
             .register_action(|_, _: &CopySystemSpecsIntoClipboard, window, cx| {
-                let os_name = telemetry::os_name(cx);
-                let specs = SystemSpecs::new(window, cx, os_name, telemetry::os_version());
+                let specs =
+                    SystemSpecs::new(window, cx, telemetry::os_name(), telemetry::os_version());
 
                 cx.spawn_in(window, async move |_, cx| {
                     let specs = specs.await.to_string();
@@ -62,9 +62,9 @@ pub fn init(cx: &mut App) {
 
                     cx.prompt(
                         PromptLevel::Info,
-                        "Copied into clipboard",
+                        i18n::t!("cce28dd1fcdf0c1e"),
                         Some(&specs),
-                        &["OK"],
+                        &[i18n::t!("fac2a67ad87807c4")],
                     )
                     .await
                 })
@@ -75,9 +75,9 @@ pub fn init(cx: &mut App) {
                 cx.write_to_clipboard(ClipboardItem::new_string(clipboard_text.clone()));
                 drop(window.prompt(
                     PromptLevel::Info,
-                    "Copied into clipboard",
+                    i18n::t!("cce28dd1fcdf0c1e"),
                     Some(&clipboard_text),
-                    &["OK"],
+                    &[i18n::t!("fac2a67ad87807c4")],
                     cx,
                 ));
             })
@@ -85,8 +85,8 @@ pub fn init(cx: &mut App) {
                 cx.open_url(REQUEST_FEATURE_URL);
             })
             .register_action(move |_, _: &FileBugReport, window, cx| {
-                let os_name = telemetry::os_name(cx);
-                let specs = SystemSpecs::new(window, cx, os_name, telemetry::os_version());
+                let specs =
+                    SystemSpecs::new(window, cx, telemetry::os_name(), telemetry::os_version());
                 cx.spawn_in(window, async move |_, cx| {
                     let specs = specs.await;
                     cx.update(|_, cx| {
@@ -97,8 +97,8 @@ pub fn init(cx: &mut App) {
                 .detach();
             })
             .register_action(move |_, _: &EmailZed, window, cx| {
-                let os_name = telemetry::os_name(cx);
-                let specs = SystemSpecs::new(window, cx, os_name, telemetry::os_version());
+                let specs =
+                    SystemSpecs::new(window, cx, telemetry::os_name(), telemetry::os_version());
                 cx.spawn_in(window, async move |_, cx| {
                     let specs = specs.await;
                     cx.update(|_, cx| {

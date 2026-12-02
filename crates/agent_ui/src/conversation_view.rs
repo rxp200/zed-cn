@@ -1,14 +1,15 @@
 use acp_thread::{
     AcpThread, AcpThreadEvent, AgentThreadEntry, AssistantMessage, AssistantMessageChunk,
-    AuthRequired, ElicitationEntryId, ElicitationStatus, ElicitationStore, ForegroundActivity,
-    LoadError, MaxOutputTokensError, MentionUri, PermissionOptionChoice, PermissionOptions,
-    PermissionPattern, PermissionRequest, PermissionRequestId, ProtocolErrorInfo, RetryStatus,
-    SelectedPermissionOutcome, ThreadStatus, ToolCall, ToolCallContent, ToolCallStatus,
+    AuthRequired, ClientUserMessageId, ElicitationEntryId, ElicitationStatus, ElicitationStore,
+    ForegroundActivity, LoadError, MaxOutputTokensError, MentionUri, PermissionOptionChoice,
+    PermissionOptions, PermissionPattern, PermissionRequest, PermissionRequestId,
+    ProtocolErrorInfo, RetryStatus, SelectedPermissionOutcome, ThreadStatus, ToolCall,
+    ToolCallContent, ToolCallStatus,
 };
-use acp_thread::{AgentConnection, Plan, PlanContent};
+use acp_thread::{AgentConnection, Plan};
 use action_log::{ActionLog, ActionLogTelemetry, DiffStats};
 use agent::{NativeAgentServer, NoModelConfiguredError, ThreadStore};
-use agent_client_protocol::v2::schema as acp_v2;
+use agent_client_protocol::schema::v2 as acp_v2;
 #[cfg(test)]
 use agent_servers::AgentServerDelegate;
 use agent_servers::{AgentServer, GEMINI_TERMINAL_AUTH_METHOD_ID};
@@ -91,7 +92,6 @@ use crate::message_editor::{InputAttempt, MessageEditor, MessageEditorEvent};
 use crate::profile_selector::{ProfileProvider, ProfileSelector};
 
 use crate::thread_metadata_store::{ThreadId, ThreadMetadataStore};
-use crate::ui::{AgentNotification, AgentNotificationEvent};
 use crate::{
     Agent, AgentDiffPane, AgentInitialContent, AgentPanel, AgentPanelEvent, AllowAlways, AllowOnce,
     AuthorizeToolCall, ClearMessageQueue, CycleFavoriteModels, CycleModeSelector,
@@ -102,6 +102,9 @@ use crate::{
     ScrollOutputToTop, SendImmediately, SendNextQueuedMessage, ToggleFastMode,
     ToggleProfileSelector, ToggleSteerFirstQueuedMessage, ToggleThinkingEffortMenu,
     ToggleThinkingMode, UndoLastReject,
+};
+use notifications::{
+    PopupNotification as AgentNotification, PopupNotificationEvent as AgentNotificationEvent,
 };
 
 const STOPWATCH_THRESHOLD: Duration = Duration::from_secs(30);
@@ -353,7 +356,6 @@ impl Conversation {
                     | AcpThreadEvent::EntriesRemoved(_)
                     | AcpThreadEvent::Retry(_)
                     | AcpThreadEvent::SubagentSpawned(_)
-                    | AcpThreadEvent::SubagentAssociationUpdated
                     | AcpThreadEvent::Stopped { .. }
                     | AcpThreadEvent::Error
                     | AcpThreadEvent::ConnectionLost
@@ -400,26 +402,26 @@ impl Conversation {
         pattern_index: usize,
         cx: &mut Context<Self>,
     ) {
-        let Some(PermissionOptions::DropdownWithPatterns { patterns, .. }) = self
-            .permission_request(session_id, request_id, cx)
-            .and_then(PermissionRequest::legacy_options)
-        else {
+        let Some(request) = self.permission_request(session_id, request_id, cx) else {
             return;
         };
-        if pattern_index >= patterns.len() {
+        let Some(options) = request.legacy_options() else {
             return;
-        }
+        };
+        let pattern_count = match options {
+            PermissionOptions::DropdownWithPatterns { patterns, .. } => patterns.len(),
+            _ => 0,
+        };
         match self.permission_selections.get_mut(&request_id) {
             Some(selection @ thread_view::PermissionSelection::SelectedPatterns(_)) => {
                 selection.toggle_pattern(pattern_index);
-                if !selection.has_any_checked_patterns() {
-                    self.permission_selections.remove(&request_id);
-                }
             }
             _ => {
                 self.permission_selections.insert(
                     request_id,
-                    thread_view::PermissionSelection::SelectedPatterns(vec![pattern_index]),
+                    thread_view::PermissionSelection::SelectedPatterns(
+                        (0..pattern_count).collect(),
+                    ),
                 );
             }
         }
@@ -499,10 +501,6 @@ impl Conversation {
             request.legacy_tool_call_id()?.clone(),
             request.legacy_options()?,
         ))
-    }
-
-    pub(crate) fn thread(&self, session_id: &acp_v2::SessionId) -> Option<&Entity<AcpThread>> {
-        self.threads.get(session_id)
     }
 
     pub fn subagents_awaiting_permission(&self, cx: &App) -> Vec<(acp_v2::SessionId, usize)> {
@@ -793,7 +791,6 @@ fn affects_thread_metadata(event: &AcpThreadEvent) -> bool {
         | AcpThreadEvent::ModeUpdated(_)
         | AcpThreadEvent::ConfigOptionsUpdated(_)
         | AcpThreadEvent::SubagentSpawned(_)
-        | AcpThreadEvent::SubagentAssociationUpdated
         | AcpThreadEvent::NoticesUpdated
         | AcpThreadEvent::PromptUpdated => false,
     }
@@ -874,17 +871,17 @@ impl ConversationView {
             .pending_tool_call(&session_id, cx)
     }
 
-    pub fn root_thread_is_waiting_for_input(&self, cx: &App) -> bool {
+    pub fn root_thread_has_pending_tool_call(&self, cx: &App) -> bool {
         let Some(root_thread) = self.root_thread_view() else {
             return false;
         };
         let root_session_id = root_thread.read(cx).thread.read(cx).session_id().clone();
         self.as_connected().is_some_and(|connected| {
-            let conversation = connected.conversation.read(cx);
-            conversation
+            connected
+                .conversation
+                .read(cx)
                 .pending_tool_call(&root_session_id, cx)
                 .is_some()
-                || !conversation.elicitation_requests.is_empty()
         })
     }
 
@@ -1627,11 +1624,7 @@ impl ConversationView {
             list_state.scroll_to_end();
         }
 
-        // A subagent's edits are also recorded in its parent's action log, so reviewing the
-        // root thread covers the whole conversation.
-        if thread.read(cx).parent_session_id().is_none() {
-            AgentDiff::set_active_thread(&self.workspace, thread.clone(), window, cx);
-        }
+        AgentDiff::set_active_thread(&self.workspace, thread.clone(), window, cx);
 
         let connection = thread.read(cx).connection().clone();
         let session_id = thread.read(cx).session_id().clone();
@@ -1980,7 +1973,6 @@ impl ConversationView {
                         if is_latest {
                             active.current_submission = Some(*submission_id);
                         }
-                        active.sync_submission_reveal(*submission_id, cx);
                         cx.notify();
                     });
                 }
@@ -2044,15 +2036,12 @@ impl ConversationView {
                     self.add_subagent_thread_view(subagent, window, cx);
                 }
             }
-            // The parent's card and permission rows read the association; the notify below
-            // redraws them.
-            AcpThreadEvent::SubagentAssociationUpdated => {}
             AcpThreadEvent::ToolAuthorizationRequested(_) => {
-                self.notify_with_sound("Waiting for tool confirmation", IconName::Info, window, cx);
+                self.notify_with_sound(i18n::t!("29b33f77613120ce"), IconName::Info, window, cx);
             }
             AcpThreadEvent::ToolAuthorizationReceived(_) => {}
             AcpThreadEvent::ElicitationRequested(_) => {
-                self.notify_with_sound("Waiting for input", IconName::Info, window, cx);
+                self.notify_with_sound(i18n::t!("6569c6e69886e855"), IconName::Info, window, cx);
             }
             AcpThreadEvent::ElicitationResponded(_) => {}
             AcpThreadEvent::Retry(retry) => {
@@ -2228,7 +2217,7 @@ impl ConversationView {
                 }
                 if !is_subagent {
                     self.notify_with_sound(
-                        "Agent stopped due to an error",
+                        i18n::t!("6b68562077a92c45"),
                         IconName::Warning,
                         window,
                         cx,
@@ -2302,6 +2291,8 @@ impl ConversationView {
                             native_available_skills(&native_connection, &session_id, cx)
                         })
                         .unwrap_or_default();
+                    let has_slash_completions =
+                        !available_commands.is_empty() || !available_skills.is_empty();
 
                     let agent_display_name = self
                         .agent_server_store
@@ -2309,15 +2300,13 @@ impl ConversationView {
                         .agent_display_name(&self.agent.agent_id())
                         .unwrap_or_else(|| self.agent.agent_id().0.to_string().into());
 
+                    let new_placeholder =
+                        placeholder_text(agent_display_name.as_ref(), has_slash_completions);
+
                     thread_view.update(cx, |thread_view, cx| {
-                        let has_slash_completions = {
-                            let mut session_capabilities = thread_view.session_capabilities.write();
-                            session_capabilities.set_available_commands(available_commands.clone());
-                            session_capabilities.set_available_skills(available_skills);
-                            session_capabilities.has_slash_completions()
-                        };
-                        let new_placeholder =
-                            placeholder_text(agent_display_name.as_ref(), has_slash_completions);
+                        let mut session_capabilities = thread_view.session_capabilities.write();
+                        session_capabilities.set_available_commands(available_commands.clone());
+                        session_capabilities.set_available_skills(available_skills);
                         thread_view.message_editor.update(cx, |editor, cx| {
                             editor.set_placeholder_text(&new_placeholder, window, cx);
                         });
@@ -2595,8 +2584,6 @@ impl ConversationView {
     /// Restores a child session that a tool call references but its parent does not
     /// own, such as a native subagent from a thread loaded from the database. Children
     /// the parent already owns are never loaded: ACP forbids loading subagent sessions.
-    /// Neither is any session where the subagents RFD applies, since a child referenced
-    /// there may still be announced, and loading it first would reject the announcement.
     fn load_subagent_session(
         &mut self,
         subagent_id: acp_v2::SessionId,
@@ -2608,7 +2595,6 @@ impl ConversationView {
         };
         if connected.threads.contains_key(&subagent_id)
             || !connected.connection.supports_load_session()
-            || connected.connection.announces_subagents()
         {
             return;
         }
@@ -2771,7 +2757,7 @@ impl ConversationView {
                         return Err(anyhow!("exited before logging in"));
                     }
                 }
-                terminal.update(cx, |terminal, _| terminal.kill_active_task())?;
+                terminal.update(cx, |terminal, cx| terminal.kill_active_task(cx))?;
                 Ok(())
             }
         })
@@ -2848,7 +2834,7 @@ impl ConversationView {
         if pending_auth_method.is_some() {
             return Callout::new()
                 .icon(IconName::Info)
-                .title(format!("Authenticating to {}…", agent_display_name))
+                .title(i18n::t_args!("45a9ecfc66ab709d", agent_display_name))
                 .actions_slot(
                     Icon::new(IconName::ArrowCircle)
                         .size(IconSize::Small)
@@ -2861,7 +2847,7 @@ impl ConversationView {
 
         Callout::new()
             .icon(IconName::Info)
-            .title(format!("Authenticate to {}", agent_display_name))
+            .title(i18n::t_args!("13708ca5e12c364f", agent_display_name))
             .when(auth_methods.len() == 1, |this| {
                 this.actions_slot(auth_buttons())
             })
@@ -2871,7 +2857,7 @@ impl ConversationView {
                     .map(|this| {
                         if show_fallback_description {
                             this.child(
-                                Label::new("Choose one of the following authentication options:")
+                                Label::new(i18n::t!("2c7182794491f261"))
                                     .size(LabelSize::Small)
                                     .color(Color::Muted),
                             )
@@ -3295,23 +3281,23 @@ impl ConversationView {
             } => {
                 return self.render_unsupported(path, current_version, minimum_version, window, cx);
             }
-            LoadError::FailedToInstall(msg) => ("Failed to Install", msg.to_string()),
+            LoadError::FailedToInstall(msg) => (i18n::t!("a8581cc00ff3c62e"), msg.to_string()),
             LoadError::Exited { status, stderr } => {
-                let mut message = format!("Server exited with status {status}");
+                let mut message = i18n::t!("5fa27e827c846df0", status = status);
                 if let Some(stderr) = stderr {
                     message.push_str("\n");
                     message.push_str(stderr);
                 };
-                ("Failed to Launch", message)
+                (i18n::t!("0cf642cf998c86ac"), message)
             }
-            LoadError::Other(msg) => ("Failed to Launch", msg.to_string()),
+            LoadError::Other(msg) => (i18n::t!("0cf642cf998c86ac"), msg.to_string()),
         };
 
         let action_slot = h_flex()
             .gap_1()
             .child(
-                Button::new("retry-agent-launch", "Retry")
-                    .tooltip(Tooltip::text("Try to restart the agent"))
+                Button::new("retry-agent-launch", i18n::t!("b8784c8dd5636ff2"))
+                    .tooltip(Tooltip::text(i18n::t!("37b29e44753344ff")))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.retry_connection(window, cx);
                     })),
@@ -3805,7 +3791,7 @@ impl ConversationView {
     fn create_copy_button(&self, message: impl Into<String>) -> impl IntoElement {
         let message = message.into();
 
-        CopyButton::new("copy-error-message", message).tooltip_label("Copy Error Message")
+        CopyButton::new("copy-error-message", message).tooltip_label(i18n::t!("143d86829e02b32a"))
     }
 
     pub(crate) fn reauthenticate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -4265,15 +4251,15 @@ impl AgentCodeSpanResolver {
 fn plan_summary_label(stats: &acp_thread::PlanStats<'_>, entry_count: usize) -> String {
     if stats.pending == 0 {
         if stats.cancelled == 0 {
-            "All Done"
+            i18n::t!("15d4dca37bc2c68d")
         } else if stats.completed == 0 {
-            "Cancelled"
+            i18n::t!("a37778f17c5f3ee5")
         } else {
-            "Finished"
+            i18n::t!("7804f7a79a9eee32")
         }
         .to_owned()
     } else if stats.completed == 0 {
-        format!("{entry_count} Tasks")
+        i18n::t_args!("434d7ae6ca23339c", entry_count)
     } else {
         format!("{}/{entry_count}", stats.completed)
     }
@@ -4305,10 +4291,10 @@ fn plan_label_markdown_style(
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use acp_thread::{ClientUserMessageId, StubAgentConnection};
+    use acp_thread::StubAgentConnection;
     use action_log::ActionLog;
     use agent::{AgentTool, EditFileTool, FetchTool, TerminalTool, ToolPermissionContext};
-    use agent_client_protocol::v1::schema as acp_v1;
+    use agent_client_protocol::schema::v1 as acp_v1;
     use agent_servers::FakeAcpAgentServer;
     use editor::MultiBufferOffset;
     use editor::actions::Paste;
@@ -4660,8 +4646,8 @@ pub(crate) mod tests {
             response: response.clone(),
         };
         let (conversation_view, cx) = setup_conversation_view(server, cx).await;
-        let first_request_id = acp_v2::RequestId::Number(1);
-        let second_request_id = acp_v2::RequestId::Number(2);
+        let first_request_id = acp_v1::RequestId::Number(1);
+        let second_request_id = acp_v1::RequestId::Number(2);
         let first_elicitation_id = store.read_with(cx, |store, _cx| {
             assert_eq!(
                 store.elicitations().len(),
@@ -5083,107 +5069,6 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_auto_sending_queued_messages_preserves_focus(cx: &mut TestAppContext) {
-        init_test(cx);
-
-        let connection = StubAgentConnection::new();
-        let (background_conversation, cx) =
-            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
-        add_to_workspace(background_conversation.clone(), cx);
-        let background_thread = active_thread(&background_conversation, cx);
-        message_editor(&background_conversation, cx).update_in(cx, |editor, window, cx| {
-            editor.set_text("first", window, cx);
-        });
-        background_thread.update_in(cx, |view, window, cx| view.send(window, cx));
-        cx.run_until_parked();
-
-        let session_id = background_thread.update_in(cx, |view, window, cx| {
-            view.add_to_queue(vec!["second".into()], vec![], window, cx);
-            view.add_to_queue(vec!["third".into()], vec![], window, cx);
-            view.thread.read(cx).session_id().clone()
-        });
-
-        let foreground_conversation = background_conversation.update_in(cx, |view, window, cx| {
-            cx.new(|cx| {
-                ConversationView::new(
-                    view.agent.clone(),
-                    view.connection_store.clone(),
-                    view.connection_key.clone(),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    view.workspace.clone(),
-                    view.project.clone(),
-                    view.thread_store.clone(),
-                    AgentThreadSource::AgentPanel,
-                    window,
-                    cx,
-                )
-            })
-        });
-        cx.run_until_parked();
-        add_to_workspace(foreground_conversation.clone(), cx);
-        let foreground_editor = message_editor(&foreground_conversation, cx);
-        foreground_editor.update_in(cx, |editor, window, cx| {
-            editor.focus_handle(cx).focus(window, cx);
-        });
-        cx.simulate_input("before");
-
-        for (remaining, expected_text) in [(1, "before typing"), (0, "before typing typing")] {
-            connection.end_turn(session_id.clone(), acp_v1::StopReason::EndTurn);
-            cx.run_until_parked();
-
-            background_thread.read_with(cx, |view, cx| {
-                assert_eq!(view.message_queue.len(), remaining);
-                assert_eq!(view.thread.read(cx).status(), ThreadStatus::Generating);
-            });
-            foreground_editor.update_in(cx, |editor, window, cx| {
-                assert!(editor.focus_handle(cx).is_focused(window));
-            });
-            cx.simulate_input(" typing");
-            assert_eq!(
-                foreground_editor.read_with(cx, |editor, cx| editor.text(cx)),
-                expected_text
-            );
-            assert!(
-                message_editor(&background_conversation, cx)
-                    .read_with(cx, |editor, cx| { editor.is_empty(cx) })
-            );
-        }
-    }
-
-    #[gpui::test]
-    async fn test_manual_queued_message_sends_focus_composer(cx: &mut TestAppContext) {
-        init_test(cx);
-
-        for send_now in [false, true] {
-            let (conversation, cx) =
-                setup_conversation_view(StubAgentServer::default_response(), cx).await;
-            add_to_workspace(conversation.clone(), cx);
-            let thread_view = active_thread(&conversation, cx);
-            thread_view.update_in(cx, |view, window, cx| {
-                view.add_to_queue(vec!["queued".into()], vec![], window, cx);
-                let entry = view.message_queue.first().expect("queued message");
-                let id = entry.id;
-                entry.editor.focus_handle(cx).focus(window, cx);
-                if send_now {
-                    view.send_queued_message_now(id, window, cx);
-                } else {
-                    view.send(window, cx);
-                }
-                assert!(view.message_queue.is_empty());
-                assert!(view.message_editor.focus_handle(cx).is_focused(window));
-            });
-            cx.run_until_parked();
-            message_editor(&conversation, cx).update_in(cx, |editor, window, cx| {
-                assert!(editor.focus_handle(cx).is_focused(window));
-            });
-        }
-    }
-
-    #[gpui::test]
     async fn test_queued_message_steer_defaults_off_and_toggles(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -5273,13 +5158,6 @@ pub(crate) mod tests {
         });
         let copy_selector: &'static str =
             Box::leak(format!("copy-submission-{}", submission_id.as_u64()).into_boxed_str());
-        assert!(
-            cx.debug_bounds(copy_selector).is_none(),
-            "a fresh submission should not flash its status row"
-        );
-        cx.executor()
-            .advance_clock(thread_view::UNSETTLED_SUBMISSION_REVEAL_DELAY);
-        cx.run_until_parked();
         assert!(cx.debug_bounds(copy_selector).is_some());
         thread.update(cx, |thread, cx| {
             thread
@@ -6010,9 +5888,6 @@ pub(crate) mod tests {
         accept
             .send(Ok(acp_v2::PromptResponse::new("second-echo")))
             .expect("receipt receiver");
-        cx.run_until_parked();
-        cx.executor()
-            .advance_clock(thread_view::UNSETTLED_SUBMISSION_REVEAL_DELAY);
         cx.run_until_parked();
         thread.read_with(cx, |thread, _| {
             assert_eq!(
@@ -6916,51 +6791,6 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_subagent_views_keep_the_root_thread_under_review(cx: &mut TestAppContext) {
-        init_test(cx);
-        let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
-            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
-        let root =
-            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
-        let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
-        let workspace = conversation_view.read_with(cx, |view, _| view.workspace.clone());
-        let reviewed_thread = |cx: &mut VisualTestContext| {
-            cx.update(|_, cx| AgentDiff::reviewed_thread(&workspace, cx))
-        };
-        assert_eq!(reviewed_thread(cx).as_ref(), Some(&root));
-
-        let child = conversation_view.update(cx, |view, cx| {
-            create_test_acp_thread(
-                Some(root_session_id),
-                "child",
-                Rc::new(connection.clone()),
-                view.project.clone(),
-                cx,
-            )
-        });
-        root.update(cx, |root, cx| root.register_subagent(child.clone(), cx));
-        cx.run_until_parked();
-        assert!(
-            conversation_view.read_with(cx, |view, _| view
-                .thread_view(&acp_v2::SessionId::new("child"))
-                .is_some()),
-            "the subagent got its view"
-        );
-        assert_eq!(reviewed_thread(cx).as_ref(), Some(&root));
-
-        conversation_view.update_in(cx, |view, window, cx| {
-            view.navigate_to_thread(acp_v2::SessionId::new("child"), window, cx)
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            reviewed_thread(cx).as_ref(),
-            Some(&root),
-            "opening a subagent keeps the conversation's edits under review"
-        );
-    }
-
-    #[gpui::test]
     async fn test_subagent_card_state_follows_the_spawn_tool_call(cx: &mut TestAppContext) {
         use super::subagent_card::{SubagentCardState, SubagentEntries, SubagentStatus};
 
@@ -7059,137 +6889,6 @@ pub(crate) mod tests {
                     end: Some(5),
                 }),
                 "{id}"
-            );
-        }
-    }
-
-    #[gpui::test]
-    async fn test_finished_subagent_tool_call_shows_its_runs_reported_outcome(
-        cx: &mut TestAppContext,
-    ) {
-        use super::subagent_card::{SubagentCardState, SubagentStatus};
-
-        init_test(cx);
-        let project = Project::test(FakeFs::new(cx.executor()), [], cx).await;
-        let connection: Rc<dyn AgentConnection> = Rc::new(StubAgentConnection::new());
-        let parent = cx.update(|cx| {
-            create_test_acp_thread(None, "parent", connection.clone(), project.clone(), cx)
-        });
-        let parent_session_id = parent.read_with(cx, |thread, _| thread.session_id().clone());
-        let reporting = cx.update(|cx| {
-            create_test_acp_subagent(
-                parent_session_id.clone(),
-                "reporting",
-                connection.clone(),
-                project.clone(),
-                cx,
-            )
-        });
-        let silent = cx.update(|cx| {
-            create_test_acp_subagent(
-                parent_session_id.clone(),
-                "silent",
-                connection.clone(),
-                project.clone(),
-                cx,
-            )
-        });
-        let without_association = cx.update(|cx| {
-            create_test_acp_thread(
-                Some(parent_session_id),
-                "unassociated",
-                connection,
-                project,
-                cx,
-            )
-        });
-        for subagent in [&reporting, &silent, &without_association] {
-            subagent
-                .update(cx, |subagent, cx| {
-                    subagent.upsert_assistant_message(
-                        acp_v2::AgentMessage::new("work").content(vec!["Working".into()]),
-                        cx,
-                    )
-                })
-                .expect("subagent work");
-        }
-        reporting
-            .update(cx, |subagent, cx| {
-                subagent.update_session_state(
-                    acp_v2::StateUpdate::Idle(
-                        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::Cancelled),
-                    ),
-                    cx,
-                )
-            })
-            .expect("reported outcome");
-
-        let spawn = |id: &str, status, end, cx: &mut TestAppContext| {
-            let session_info = acp_v2::Meta::from_iter([(
-                acp_thread::SUBAGENT_SESSION_INFO_META_KEY.into(),
-                serde_json::to_value(acp_thread::SubagentSessionInfo {
-                    session_id: acp_v2::SessionId::new("child"),
-                    message_start_index: 0,
-                    message_end_index: end,
-                })
-                .expect("subagent session info should serialize"),
-            )]);
-            parent
-                .update(cx, |thread, cx| {
-                    thread.upsert_wire_tool_call(
-                        acp_v2::ToolCallUpdate::new(id)
-                            .title("Explore")
-                            .status(status)
-                            .content(vec!["Found it".into()])
-                            .meta(session_info),
-                        cx,
-                    )
-                })
-                .expect("spawn tool call should apply");
-        };
-        spawn("finished", acp_v2::ToolCallStatus::Completed, Some(0), cx);
-        spawn("running", acp_v2::ToolCallStatus::InProgress, None, cx);
-
-        for (id, subagent, expected) in [
-            ("finished", &reporting, SubagentStatus::Canceled),
-            ("finished", &silent, SubagentStatus::Completed),
-            ("finished", &without_association, SubagentStatus::Completed),
-            ("running", &reporting, SubagentStatus::Running),
-        ] {
-            let state = cx.update(|cx| {
-                let parent = parent.read(cx);
-                let (_, tool_call) = parent
-                    .tool_call(&acp_v2::ToolCallId::new(id))
-                    .expect("spawn tool call should exist");
-                SubagentCardState::for_subagent_tool_call(tool_call, Some(subagent.read(cx)), cx)
-            });
-            let subagent_id = subagent.read_with(cx, |subagent, _| subagent.session_id().clone());
-            assert_eq!(state.status, expected, "{id} with {subagent_id}");
-        }
-    }
-
-    #[gpui::test]
-    async fn test_referenced_subagents_load_only_without_the_subagents_rfd(
-        cx: &mut TestAppContext,
-    ) {
-        init_test(cx);
-        for announces_subagents in [false, true] {
-            let connection = StubAgentConnection::new()
-                .with_supports_load_session(true)
-                .with_announced_subagents(announces_subagents);
-            let (conversation_view, cx) =
-                setup_conversation_view(StubAgentServer::new(connection), cx).await;
-            let root_session_id = active_thread(&conversation_view, cx)
-                .read_with(cx, |view, _| view.session_id.clone());
-            let referenced = acp_v2::SessionId::new("referenced");
-            conversation_view.update(cx, |view, cx| {
-                view.load_subagent_session(referenced.clone(), root_session_id, cx);
-            });
-            cx.run_until_parked();
-            assert_eq!(
-                conversation_view.read_with(cx, |view, _| view.thread_view(&referenced).is_some()),
-                !announces_subagents,
-                "a session a tool call references is loaded only where the RFD does not apply"
             );
         }
     }
@@ -7693,8 +7392,8 @@ pub(crate) mod tests {
                 .available_commands()
                 .to_vec();
             assert_eq!(available_commands.len(), 1);
-            assert_eq!(available_commands[0].name(), "help");
-            assert_eq!(available_commands[0].description(), "Get help");
+            assert_eq!(available_commands[0].name.as_str(), "help");
+            assert_eq!(available_commands[0].description.as_str(), "Get help");
         });
 
         assert_eq!(
@@ -7715,7 +7414,6 @@ pub(crate) mod tests {
         let thread_view = active_thread(&conversation_view, cx);
         let thread = thread_view.read_with(cx, |view, _cx| view.thread.clone());
         let command_payload = json!({
-            "type": "command",
             "name": "deploy",
             "description": "Updated command",
             "input": {
@@ -9650,94 +9348,6 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_selection_query_after_streaming_hides_clicked_syntax(cx: &mut TestAppContext) {
-        use gpui::Focusable as _;
-
-        init_test(cx);
-
-        let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
-            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
-        add_to_workspace_with_size(conversation_view.clone(), true, cx);
-        let workspace = conversation_view.read_with(cx, |view, _| view.workspace.clone());
-        let editor_pane = workspace
-            .update_in(cx, |workspace, window, cx| {
-                let thread_pane = workspace.active_pane().clone();
-                workspace.split_pane(thread_pane, workspace::SplitDirection::Right, window, cx)
-            })
-            .unwrap();
-
-        message_editor(&conversation_view, cx).update_in(cx, |editor, window, cx| {
-            editor.set_text("Hello", window, cx);
-        });
-        active_thread(&conversation_view, cx).update_in(cx, |view, window, cx| {
-            view.send(window, cx);
-        });
-        cx.run_until_parked();
-        let thread =
-            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
-        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
-
-        let stream_text = |text: &str, cx: &mut VisualTestContext| {
-            cx.update(|_, cx| {
-                connection.send_update(
-                    session_id.clone(),
-                    acp_v1::SessionUpdate::AgentMessageChunk(acp_v1::ContentChunk::new(
-                        text.into(),
-                    )),
-                    cx,
-                );
-            });
-            cx.run_until_parked();
-            cx.executor().advance_clock(Duration::from_secs(1));
-            cx.run_until_parked();
-        };
-
-        stream_text("См. [док](https://exa", cx);
-        let markdown = thread.read_with(cx, |thread, _| {
-            let AgentThreadEntry::AssistantMessage(message) = &thread.entries()[1] else {
-                panic!("expected an assistant message");
-            };
-            let AssistantMessageChunk::Message { block, .. } = &message.chunks[0] else {
-                panic!("expected a message chunk");
-            };
-            block
-                .blocks()
-                .next()
-                .and_then(|block| block.markdown().cloned())
-                .expect("message markdown")
-        });
-
-        // Clicking to the right of the text places the selection at the end of what has streamed.
-        let bounds = cx
-            .debug_bounds("message-content-1-0-0")
-            .expect("streamed message");
-        cx.simulate_click(
-            point(bounds.right() - px(2.), bounds.center().y),
-            gpui::Modifiers::default(),
-        );
-        cx.run_until_parked();
-        assert!(cx.update(|window, cx| markdown.read(cx).focus_handle(cx).is_focused(window)));
-
-        stream_text("mple.com) далее и ещё", cx);
-        assert_eq!(
-            markdown.read_with(cx, |markdown, _| markdown.source().to_string()),
-            "См. [док](https://example.com) далее и ещё"
-        );
-
-        // Activating an item in another pane makes `Workspace` refresh the IME position.
-        workspace
-            .update_in(cx, |workspace, window, cx| {
-                let item = cx.new(workspace::item::test::TestItem::new);
-                workspace.add_item(editor_pane, Box::new(item), None, false, false, window, cx);
-            })
-            .unwrap();
-        cx.update(|window, cx| {
-            assert!(window.simulate_next_frame(cx) > 0);
-        });
-    }
-
-    #[gpui::test]
     async fn test_plan_completion_does_not_add_transcript_entries(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -9777,7 +9387,7 @@ pub(crate) mod tests {
                 .read(cx)
                 .plan()
                 .expect("active plan")
-                .entries()
+                .entries
                 .first()
                 .expect("active plan entry")
                 .content
@@ -9813,7 +9423,7 @@ pub(crate) mod tests {
                 thread
                     .plan()
                     .expect("completed plan")
-                    .entries()
+                    .entries
                     .first()
                     .expect("completed plan entry")
                     .content,
@@ -9839,7 +9449,7 @@ pub(crate) mod tests {
             let entry = thread
                 .plan()
                 .expect("reopened plan")
-                .entries()
+                .entries
                 .first()
                 .expect("reopened plan entry");
             assert_eq!(entry.content, plan_content);
@@ -9888,12 +9498,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
             assert_thread_list_item_count_matches_entries(view, cx);
-            assert!(
-                view.thread
-                    .read(cx)
-                    .plan()
-                    .is_none_or(|plan| plan.is_empty(cx))
-            );
+            assert!(view.thread.read(cx).plan().is_none_or(Plan::is_empty));
         });
         connection.end_turn(session_id, acp_v1::StopReason::EndTurn);
         cx.run_until_parked();
@@ -9901,7 +9506,7 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn test_plan_panel_dismissal_and_status_updates(cx: &mut TestAppContext) {
-        use agent_client_protocol::v2::schema as acp_v2;
+        use agent_client_protocol::schema::v2 as acp_v2;
 
         init_test(cx);
         let (conversation_view, cx) =
@@ -9924,7 +9529,7 @@ pub(crate) mod tests {
         });
         cx.run_until_parked();
         let markdown = thread.read_with(cx, |thread, _| {
-            thread.plan().expect("visible plan").entries()[0]
+            thread.plan().expect("visible plan").entries[0]
                 .content
                 .clone()
         });
@@ -9999,7 +9604,7 @@ pub(crate) mod tests {
             assert!(cx.debug_bounds(row).is_some(), "{row}");
             thread.read_with(cx, |thread, cx| {
                 assert_eq!(
-                    thread.plan().expect("visible plan").entries()[0].content,
+                    thread.plan().expect("visible plan").entries[0].content,
                     markdown
                 );
                 assert_eq!(markdown.read(cx).source(), "Unchanged task");
@@ -10029,14 +9634,7 @@ pub(crate) mod tests {
         assert!(cx.debug_bounds("plan-status-All Done").is_none());
         thread.update(cx, |thread, cx| {
             thread.upsert_plan_items(acp_v2::PlanItems::new("status-plan", vec![]), None, cx);
-            assert!(thread.plan().is_none());
-            assert!(
-                thread
-                    .plan_by_id(&"status-plan".into())
-                    .expect("emptied plan")
-                    .entries()
-                    .is_empty()
-            );
+            assert!(thread.plan().expect("empty selected plan").is_empty());
             assert!(thread.entries().is_empty());
         });
         cx.run_until_parked();
@@ -10471,7 +10069,7 @@ pub(crate) mod tests {
                     .request_elicitation(
                         acp_v2::CreateElicitationRequest::new(
                             acp_v2::ElicitationFormMode::new(
-                                acp_v2::ElicitationRequestScope::new(acp_v2::RequestId::Number(1)),
+                                acp_v2::ElicitationRequestScope::new(acp_v1::RequestId::Number(1)),
                                 acp_v2::ElicitationSchema::new().string("name", true),
                             ),
                             "Provide a name",
@@ -10487,7 +10085,7 @@ pub(crate) mod tests {
                             acp_v2::CreateElicitationRequest::new(
                                 acp_v2::ElicitationFormMode::new(
                                     acp_v2::ElicitationRequestScope::new(
-                                        acp_v2::RequestId::Number(2),
+                                        acp_v1::RequestId::Number(2),
                                     ),
                                     acp_v2::ElicitationSchema::new().string("account", true),
                                 ),
@@ -10603,7 +10201,7 @@ pub(crate) mod tests {
                     .request_elicitation(
                         acp_v2::CreateElicitationRequest::new(
                             acp_v2::ElicitationFormMode::new(
-                                acp_v2::ElicitationRequestScope::new(acp_v2::RequestId::Number(1)),
+                                acp_v2::ElicitationRequestScope::new(acp_v1::RequestId::Number(1)),
                                 acp_v2::ElicitationSchema::new().string("name", true),
                             ),
                             "Provide a name",
@@ -10757,25 +10355,22 @@ pub(crate) mod tests {
                 authenticated: Arc::new(Mutex::new(false)),
                 error_source: AuthErrorSource::Marker,
                 auth_methods: vec![
-                    acp_v2::AuthMethod::Other(acp_v2::OtherAuthMethod::new(
-                        "_future_login",
-                        Self::OTHER_AUTH_METHOD_ID,
-                        "Future Login",
-                        std::collections::BTreeMap::from([
-                            ("args".into(), json!(["must-not-run"])),
-                            ("details".into(), json!({"nested": [1, {"preserve": true}]})),
-                            ("description".into(), json!("Not supported by this client")),
-                            (
-                                "_meta".into(),
-                                json!({
-                                    "terminal-auth": {
-                                        "command": "must-not-run",
-                                        "args": ["login"],
-                                    },
-                                }),
-                            ),
-                        ]),
-                    )),
+                    acp_v2::AuthMethod::Other(
+                        acp_v2::OtherAuthMethod::new(
+                            "_future_login",
+                            Self::OTHER_AUTH_METHOD_ID,
+                            "Future Login",
+                            std::collections::BTreeMap::from([
+                                ("args".into(), json!(["must-not-run"])),
+                                ("details".into(), json!({"nested": [1, {"preserve": true}]})),
+                            ]),
+                        )
+                        .description("Not supported by this client")
+                        .meta(serde_json::Map::from_iter([(
+                            "terminal-auth".into(),
+                            json!({"command": "must-not-run", "args": ["login"]}),
+                        )])),
+                    ),
                     acp_v2::AuthMethod::Agent(
                         acp_v2::AuthMethodAgent::new(Self::AUTH_METHOD_ID, "Test Login")
                             .description("Sign in with the test provider")
@@ -12146,7 +11741,7 @@ pub(crate) mod tests {
     async fn test_keyed_updates_preserve_unchanged_thought_scroll_position(
         cx: &mut TestAppContext,
     ) {
-        use agent_client_protocol::v2::schema as acp_v2;
+        use agent_client_protocol::schema::v2 as acp_v2;
 
         init_test(cx);
         let (conversation_view, cx) =
@@ -12255,7 +11850,7 @@ pub(crate) mod tests {
     async fn test_keyed_thought_snapshot_keeps_expansion_on_original_chunk(
         cx: &mut TestAppContext,
     ) {
-        use agent_client_protocol::v2::schema as acp_v2;
+        use agent_client_protocol::schema::v2 as acp_v2;
 
         init_test(cx);
         let (conversation_view, cx) =
@@ -12892,7 +12487,7 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn test_new_patch_hunk_auto_expands_only_on_creation(cx: &mut TestAppContext) {
-        use agent_client_protocol::v2::schema as acp_v2;
+        use agent_client_protocol::schema::v2 as acp_v2;
 
         init_test(cx);
         cx.update(|cx| {
@@ -12982,7 +12577,7 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn test_awaiting_authorization_searches_visible_patch_content(cx: &mut TestAppContext) {
-        use agent_client_protocol::v2::schema as acp_v2;
+        use agent_client_protocol::schema::v2 as acp_v2;
 
         init_test(cx);
         cx.update(|cx| {
@@ -13098,7 +12693,7 @@ pub(crate) mod tests {
     async fn test_thread_search_tracks_shared_tool_patch_content_and_raw_fallback(
         cx: &mut TestAppContext,
     ) {
-        use agent_client_protocol::v2::schema as acp_v2;
+        use agent_client_protocol::schema::v2 as acp_v2;
 
         init_test(cx);
         let (conversation_view, cx) =
@@ -13529,7 +13124,7 @@ pub(crate) mod tests {
         thread
             .update(cx, |thread, cx| {
                 thread.append_tool_call_content_chunk(
-                    acp_v2::ToolCallContentChunk::new("historical-chunks", " New mango chunk"),
+                    acp_v2::ToolCallContentChunk::new("historical-chunks", "New mango chunk"),
                     cx,
                 )
             })
@@ -13540,23 +13135,21 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_eq!(
             search_bar.read_with(cx, |bar, _| bar.match_source_ranges()),
-            vec![9..14, 26..31],
+            vec![9..14, 4..9],
             "the active query must refresh without an explicit update_matches",
         );
         thread.read_with(cx, |thread, cx| {
             assert_eq!(thread.entries().len(), entry_count);
             let (index, call) = thread.tool_call(&tool_call_id).expect("historical tool");
             assert_eq!(index, original_index);
-            let [original] = call.content() else {
-                panic!("expected the chunk to continue the original output");
+            let [original, appended] = call.content() else {
+                panic!("expected original output and one appended chunk");
             };
             assert_eq!(original.markdown(), Some(&original_markdown));
-            let original_markdown = original_markdown.read(cx);
-            assert_eq!(
-                original_markdown.source(),
-                "Original mango output New mango chunk"
-            );
-            assert_eq!(original_markdown.search_highlights(), &[9..14, 26..31]);
+            assert_eq!(original_markdown.read(cx).source(), "Original mango output");
+            let appended = appended.markdown().expect("appended Markdown").read(cx);
+            assert_eq!(appended.source(), "New mango chunk");
+            assert_eq!(appended.search_highlights(), &[4..9]);
             let (index, later_call) = thread.tool_call(&later_tool_call_id).expect("later tool");
             assert_eq!(index, later_index);
             let [later_content] = later_call.content() else {
@@ -14222,7 +13815,7 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn test_thread_search_refreshes_older_keyed_assistant_snapshot(cx: &mut TestAppContext) {
-        use agent_client_protocol::v2::schema as acp_v2;
+        use agent_client_protocol::schema::v2 as acp_v2;
 
         init_test(cx);
         let (conversation_view, cx) =
@@ -14804,79 +14397,6 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_user_message_is_editable_when_thread_can_rewind(cx: &mut TestAppContext) {
-        assert!(user_message_is_editable(StubAgentConnection::new(), false, cx).await);
-    }
-
-    #[gpui::test]
-    async fn test_user_message_is_read_only_without_truncate(cx: &mut TestAppContext) {
-        let connection = StubAgentConnection::new().with_supports_truncate(false);
-        assert!(!user_message_is_editable(connection, false, cx).await);
-    }
-
-    #[gpui::test]
-    async fn test_subagent_user_message_is_read_only(cx: &mut TestAppContext) {
-        assert!(!user_message_is_editable(StubAgentConnection::new(), true, cx).await);
-    }
-
-    async fn user_message_is_editable(
-        connection: StubAgentConnection,
-        subagent: bool,
-        cx: &mut TestAppContext,
-    ) -> bool {
-        init_test(cx);
-        let (conversation_view, cx) =
-            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
-        let root =
-            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
-        let thread = if subagent {
-            let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
-            let child = conversation_view.update(cx, |view, cx| {
-                create_test_acp_thread(
-                    Some(root_session_id),
-                    "child",
-                    Rc::new(connection.clone()),
-                    view.project.clone(),
-                    cx,
-                )
-            });
-            root.update(cx, |root, cx| root.register_subagent(child.clone(), cx));
-            child
-        } else {
-            root
-        };
-        thread
-            .update(cx, |thread, cx| {
-                thread.upsert_local_user_message(
-                    ClientUserMessageId::new(),
-                    vec!["Hello".into()],
-                    cx,
-                )
-            })
-            .expect("user message");
-        cx.run_until_parked();
-
-        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
-        conversation_view.read_with(cx, |view, cx| {
-            let thread_view = view.thread_view(&session_id).expect("thread view");
-            let thread_view = thread_view.read(cx);
-            let read_only = thread_view
-                .entry_view_state
-                .read(cx)
-                .entry(0)
-                .and_then(|entry| entry.message_editor())
-                .expect("user message editor")
-                .read(cx)
-                .editor()
-                .read(cx)
-                .read_only(cx);
-            let can_edit = thread_view.can_edit_user_message(0, cx);
-            assert_eq!(can_edit, !read_only);
-            can_edit
-        })
-    }
-
-    #[gpui::test]
     async fn test_message_doesnt_send_if_empty(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -14918,7 +14438,7 @@ pub(crate) mod tests {
     async fn test_focused_read_only_keyed_user_message_refreshes_supported_snapshot(
         cx: &mut TestAppContext,
     ) {
-        use agent_client_protocol::v2::schema as acp_v2;
+        use agent_client_protocol::schema::v2 as acp_v2;
 
         init_test(cx);
         let (conversation_view, cx) =
@@ -15006,7 +14526,7 @@ pub(crate) mod tests {
     async fn test_keyed_user_metadata_and_identical_snapshots_preserve_selection(
         cx: &mut TestAppContext,
     ) {
-        use agent_client_protocol::v2::schema as acp_v2;
+        use agent_client_protocol::schema::v2 as acp_v2;
         use multi_buffer::MultiBufferOffset;
 
         init_test(cx);
@@ -15069,10 +14589,10 @@ pub(crate) mod tests {
     }
 
     async fn assert_unsupported_source_message_cannot_regenerate(
-        unsupported: agent_client_protocol::v2::schema::ContentBlock,
+        unsupported: agent_client_protocol::schema::v2::ContentBlock,
         cx: &mut TestAppContext,
     ) {
-        use agent_client_protocol::v2::schema as acp_v2;
+        use agent_client_protocol::schema::v2 as acp_v2;
 
         init_test(cx);
         let (conversation_view, cx) =
@@ -15165,7 +14685,7 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn test_unsupported_source_message_cannot_regenerate(cx: &mut TestAppContext) {
-        use agent_client_protocol::v2::schema as acp_v2;
+        use agent_client_protocol::schema::v2 as acp_v2;
 
         assert_unsupported_source_message_cannot_regenerate(
             acp_v2::ContentBlock::Other(acp_v2::OtherContentBlock::new(
@@ -15179,7 +14699,7 @@ pub(crate) mod tests {
 
     #[gpui::test]
     async fn test_unknown_annotation_source_message_cannot_regenerate(cx: &mut TestAppContext) {
-        use agent_client_protocol::v2::schema as acp_v2;
+        use agent_client_protocol::schema::v2 as acp_v2;
 
         assert_unsupported_source_message_cannot_regenerate(
             acp_v2::ContentBlock::Text(acp_v2::TextContent::new("annotated text").annotations(
@@ -15194,7 +14714,7 @@ pub(crate) mod tests {
     async fn test_regenerate_does_not_resend_fallback_after_delayed_rewind(
         cx: &mut TestAppContext,
     ) {
-        use agent_client_protocol::v2::schema as acp_v2;
+        use agent_client_protocol::schema::v2 as acp_v2;
 
         init_test(cx);
         for (cancel_before_update, cancel_after_update) in
@@ -16038,7 +15558,6 @@ pub(crate) mod tests {
                 .upsert_display_terminal(
                     "display".into(),
                     acp_thread::DisplayTerminalPatch {
-                        capabilities: Default::default(),
                         command: agent_client_protocol::schema::MaybeUndefined::Value(
                             "actual command".into(),
                         ),
@@ -16070,7 +15589,6 @@ pub(crate) mod tests {
                 .upsert_display_terminal(
                     "display".into(),
                     acp_thread::DisplayTerminalPatch {
-                        capabilities: Default::default(),
                         output: agent_client_protocol::schema::MaybeUndefined::Value(
                             acp_thread::DisplayTerminalOutput {
                                 data: b"new output".to_vec(),
@@ -16107,7 +15625,6 @@ pub(crate) mod tests {
                 .upsert_display_terminal(
                     "display".into(),
                     acp_thread::DisplayTerminalPatch {
-                        capabilities: Default::default(),
                         output: agent_client_protocol::schema::MaybeUndefined::Null,
                         exit_status: agent_client_protocol::schema::MaybeUndefined::Null,
                         ..Default::default()
@@ -17048,53 +16565,6 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_toggle_command_pattern_toggles_only_clicked_pattern(cx: &mut TestAppContext) {
-        init_test(cx);
-        let (conversation_view, cx) =
-            setup_conversation_view(StubAgentServer::default_response(), cx).await;
-        let (thread, conversation) = active_thread(&conversation_view, cx)
-            .read_with(cx, |view, _| {
-                (view.thread.clone(), view.conversation.clone())
-            });
-        let session_id = thread.read_with(cx, |thread, _| thread.session_id().clone());
-        // A chained command gets one pattern row per sub-command (`ls`, `git status`, `git log`).
-        let options = ToolPermissionContext::new(
-            TerminalTool::NAME,
-            vec!["ls && git status && git log".into()],
-        )
-        .build_permission_options();
-        let (request_id, _response) =
-            request_test_tool_authorization_with_options(&thread, "pipeline", options, cx);
-
-        let toggle = |pattern_index, cx: &mut VisualTestContext| {
-            conversation.update(cx, |conversation, cx| {
-                conversation.toggle_permission_pattern(&session_id, request_id, pattern_index, cx);
-                match conversation.permission_selections.get(&request_id) {
-                    Some(thread_view::PermissionSelection::SelectedPatterns(checked)) => {
-                        let mut checked = checked.clone();
-                        checked.sort();
-                        Some(checked)
-                    }
-                    Some(thread_view::PermissionSelection::Choice(_)) => {
-                        panic!("toggling a pattern must not select a dropdown choice")
-                    }
-                    None => None,
-                }
-            })
-        };
-        // An index with no matching row must not enter pattern mode.
-        assert_eq!(toggle(99, cx), None);
-        // The first click on a row other than the first checks only that row.
-        assert_eq!(toggle(1, cx), Some(vec![1]));
-        // Later clicks add only their own row...
-        assert_eq!(toggle(0, cx), Some(vec![0, 1]));
-        // ...and remove only their own row.
-        assert_eq!(toggle(1, cx), Some(vec![0]));
-        // Unchecking the last row goes back to the default selection.
-        assert_eq!(toggle(0, cx), None);
-    }
-
-    #[gpui::test]
     async fn test_allow_button_uses_selected_granularity(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -17804,12 +17274,6 @@ pub(crate) mod tests {
         cx.run_until_parked();
 
         if with_patterns {
-            let pattern = cx
-                .debug_bounds("MENU_ITEM-Always for `cargo test` commands")
-                .expect("the rendered persistent dropdown should offer the cargo pattern");
-            cx.simulate_click(pattern.center(), gpui::Modifiers::default());
-            cx.run_until_parked();
-            // Toggling `sort` on and off must leave only `cargo test` checked.
             for _ in 0..2 {
                 let pattern = cx
                     .debug_bounds("MENU_ITEM-Always for `sort` commands")
@@ -19022,7 +18486,7 @@ pub(crate) mod tests {
         click_generic_permission(first_id, None, cx);
         assert_eq!(
             first_response.await,
-            acp_v2::RequestPermissionOutcome::Cancelled(Default::default())
+            acp_v2::RequestPermissionOutcome::Cancelled
         );
         thread.read_with(cx, |thread, _| {
             let (_, tool) = thread.tool_call(&"permission-tool".into()).expect("tool");
@@ -19031,9 +18495,7 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    async fn test_generic_tool_permission_attaches_to_the_tool_its_subject_creates(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_generic_tool_permission_moves_when_its_tool_arrives(cx: &mut TestAppContext) {
         init_test(cx);
         let (conversation_view, cx) =
             setup_conversation_view(StubAgentServer::default_response(), cx).await;
@@ -19049,7 +18511,10 @@ pub(crate) mod tests {
         );
         let (request_id, response) = request_test_generic_permission(&thread, request, cx);
         cx.run_until_parked();
-        thread.read_with(cx, |thread, _| assert_eq!(thread.entries().len(), 1));
+        assert!(cx.debug_bounds("standalone-generic-permissions").is_some());
+        thread.read_with(cx, |thread, _| assert!(thread.entries().is_empty()));
+        upsert_permission_test_tool(&thread, "late-permission-tool", cx);
+        cx.run_until_parked();
         assert!(cx.debug_bounds("standalone-generic-permissions").is_none());
         assert!(
             cx.debug_bounds("tool-call-late-permission-tool-standalone")
@@ -19196,6 +18661,12 @@ pub(crate) mod tests {
                 })),
                 Some("generic-permission-unknown-_future_subject"),
             ),
+            (
+                Some(serde_json::json!({
+                    "type": "tool_call", "toolCall": {"toolCallId": "unseen-tool"}
+                })),
+                None,
+            ),
         ] {
             let request = generic_permission_prompt(&thread, subject, cx);
             let (request_id, response) =
@@ -19245,10 +18716,7 @@ pub(crate) mod tests {
                 );
             });
             click_generic_permission(request_id, None, cx);
-            assert_eq!(
-                response.await,
-                acp_v2::RequestPermissionOutcome::Cancelled(Default::default())
-            );
+            assert_eq!(response.await, acp_v2::RequestPermissionOutcome::Cancelled);
             assert!(
                 cx.debug_bounds("generic-permission-title-**Permission title**")
                     .is_none()
@@ -19413,7 +18881,7 @@ pub(crate) mod tests {
         click_generic_permission(third_id, None, cx);
         assert_eq!(
             third_response.await,
-            acp_v2::RequestPermissionOutcome::Cancelled(Default::default())
+            acp_v2::RequestPermissionOutcome::Cancelled
         );
         drop(original_root);
     }
@@ -19478,7 +18946,7 @@ pub(crate) mod tests {
         click_generic_permission(generic_id, None, cx);
         assert_eq!(
             generic_response.await,
-            acp_v2::RequestPermissionOutcome::Cancelled(Default::default())
+            acp_v2::RequestPermissionOutcome::Cancelled
         );
         cx.focus(&thread_view);
         cx.dispatch_action(crate::AllowOnce);
@@ -19600,7 +19068,7 @@ pub(crate) mod tests {
         click_generic_permission(child_id, None, cx);
         assert_eq!(
             child_response.await,
-            acp_v2::RequestPermissionOutcome::Cancelled(Default::default())
+            acp_v2::RequestPermissionOutcome::Cancelled
         );
         assert!(root.read_with(cx, |thread, _| thread.permission_request(root_id).is_some()));
         conversation_view.update_in(cx, |view, window, cx| {
@@ -19610,7 +19078,7 @@ pub(crate) mod tests {
         click_generic_permission(root_id, None, cx);
         assert_eq!(
             root_response.await,
-            acp_v2::RequestPermissionOutcome::Cancelled(Default::default())
+            acp_v2::RequestPermissionOutcome::Cancelled
         );
     }
 
@@ -19704,7 +19172,7 @@ pub(crate) mod tests {
             click_generic_permission(later_id, None, cx);
             assert_eq!(
                 later_response.await,
-                acp_v2::RequestPermissionOutcome::Cancelled(Default::default())
+                acp_v2::RequestPermissionOutcome::Cancelled
             );
         }
         root.read_with(cx, |thread, _| assert!(thread.entries().is_empty()));
@@ -20694,574 +20162,6 @@ pub(crate) mod tests {
                 .expect("ACP subagent")
         });
         assert_eq!(label(&acp_child, cx), "Parent title");
-    }
-
-    #[gpui::test]
-    async fn test_session_message_participant_opens_its_session(cx: &mut TestAppContext) {
-        init_test(cx);
-        let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
-            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
-        add_to_workspace_with_size(conversation_view.clone(), true, cx);
-        let root =
-            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
-        let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
-        let child = conversation_view.update(cx, |view, cx| {
-            create_test_acp_subagent(
-                root_session_id.clone(),
-                "child",
-                Rc::new(connection.clone()),
-                view.project.clone(),
-                cx,
-            )
-        });
-        child.update(cx, |child, cx| {
-            child
-                .update_subagent_association(
-                    &acp_v2::SubagentUpdate::new("child").title("Investigator"),
-                    cx,
-                )
-                .expect("ACP subagent")
-        });
-        // Each ACP notification is applied in its own update, as here.
-        root.update(cx, |root, cx| root.register_subagent(child.clone(), cx));
-        // The subagent's own view of its reply sits between entries that overflow the view.
-        let long_text = vec!["Working on it"; 40].join("\n\n");
-        for message_id in ["work-1", "work-2", "work-3", "reply", "work-4", "work-5"] {
-            child
-                .update(cx, |child, cx| {
-                    if message_id == "reply" {
-                        child.upsert_session_message(
-                            acp_v2::SessionMessage::new("reply")
-                                .sender_session_id(acp_v2::SessionId::new("child"))
-                                .recipient_session_id(root_session_id.clone())
-                                .content(vec!["Found it".into()]),
-                            cx,
-                        )
-                    } else {
-                        child.upsert_user_message(
-                            acp_v2::UserMessage::new(message_id)
-                                .content(vec![long_text.as_str().into()]),
-                            cx,
-                        )
-                    }
-                })
-                .expect("subagent entry");
-        }
-        // An outgoing message to a subagent is its card, so this test uses its reply.
-        root.update(cx, |root, cx| {
-            root.upsert_session_message(
-                acp_v2::SessionMessage::new("from-child")
-                    .sender_session_id(acp_v2::SessionId::new("child"))
-                    .recipient_session_id(root_session_id.clone())
-                    .sender_message_id(acp_v2::MessageId::new("reply"))
-                    .content(vec!["Found it".into()]),
-                cx,
-            )
-        })
-        .expect("incoming message");
-        root.update(cx, |root, cx| {
-            root.upsert_session_message(
-                acp_v2::SessionMessage::new("from-unknown")
-                    .sender_session_id(acp_v2::SessionId::new("unknown"))
-                    .recipient_session_id(root_session_id.clone())
-                    .content(vec!["Hello".into()]),
-                cx,
-            )
-        })
-        .expect("incoming message");
-        cx.run_until_parked();
-
-        active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
-            for (session_id, expected) in [
-                ("child", Some("Investigator")),
-                (root_session_id.0.as_ref(), Some("Main Agent")),
-                ("unknown", None),
-            ] {
-                assert_eq!(
-                    view.session_participant_label(&acp_v2::SessionId::new(session_id), cx),
-                    expected.map(SharedString::from),
-                    "{session_id}"
-                );
-            }
-        });
-        assert!(
-            cx.debug_bounds("session-message-participant-1").is_none(),
-            "an unknown participant is not a link"
-        );
-        let link = cx
-            .debug_bounds("session-message-participant-0")
-            .expect("the sender links to its session");
-        cx.simulate_click(link.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        let (active_session_id, scroll_top) =
-            active_thread(&conversation_view, cx).read_with(cx, |view, cx| {
-                (
-                    view.thread.read(cx).session_id().clone(),
-                    view.list_state.logical_scroll_top().item_ix,
-                )
-            });
-        assert_eq!(active_session_id, acp_v2::SessionId::new("child"));
-        assert_eq!(
-            scroll_top, 3,
-            "the link opens the subagent at its view of the message"
-        );
-    }
-
-    #[gpui::test]
-    async fn test_tool_call_session_reference_opens_its_session(cx: &mut TestAppContext) {
-        init_test(cx);
-        let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
-            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
-        add_to_workspace_with_size(conversation_view.clone(), true, cx);
-        let root =
-            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
-        let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
-        let child = conversation_view.update(cx, |view, cx| {
-            create_test_acp_subagent(
-                root_session_id.clone(),
-                "child",
-                Rc::new(connection.clone()),
-                view.project.clone(),
-                cx,
-            )
-        });
-        child.update(cx, |child, cx| {
-            child
-                .update_subagent_association(
-                    &acp_v2::SubagentUpdate::new("child").title("Investigator"),
-                    cx,
-                )
-                .expect("ACP subagent")
-        });
-        root.update(cx, |root, cx| root.register_subagent(child.clone(), cx));
-        root.update(cx, |root, cx| {
-            root.upsert_wire_tool_call(
-                acp_v2::ToolCallUpdate::new("delegate")
-                    .title("Delegate")
-                    .status(acp_v2::ToolCallStatus::Completed)
-                    .content(vec![
-                        acp_v2::SessionReference::new("child").into(),
-                        acp_v2::SessionReference::new("unknown").into(),
-                    ]),
-                cx,
-            )
-        })
-        .expect("tool call");
-        conversation_view.update(cx, |view, cx| view.expand_tool_call("delegate".into(), cx));
-        cx.run_until_parked();
-
-        assert!(
-            cx.debug_bounds("tool-call-session-reference-0-1").is_none(),
-            "an unknown session is not a link"
-        );
-        let link = cx
-            .debug_bounds("tool-call-session-reference-0-0")
-            .expect("the reference links to its session");
-        cx.simulate_click(link.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        let active_session_id = active_thread(&conversation_view, cx)
-            .read_with(cx, |view, cx| view.thread.read(cx).session_id().clone());
-        assert_eq!(active_session_id, acp_v2::SessionId::new("child"));
-    }
-
-    #[gpui::test]
-    async fn test_first_message_to_an_acp_subagent_shows_its_card(cx: &mut TestAppContext) {
-        init_test(cx);
-        let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
-            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
-        add_to_workspace_with_size(conversation_view.clone(), true, cx);
-        let root =
-            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
-        let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
-        let child = conversation_view.update(cx, |view, cx| {
-            create_test_acp_subagent(
-                root_session_id.clone(),
-                "child",
-                Rc::new(connection.clone()),
-                view.project.clone(),
-                cx,
-            )
-        });
-        child.update(cx, |child, cx| {
-            child
-                .update_subagent_association(
-                    &acp_v2::SubagentUpdate::new("child").title("Investigator"),
-                    cx,
-                )
-                .expect("ACP subagent")
-        });
-        child.update(cx, |child, cx| {
-            child
-                .update_session_state(
-                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
-                    cx,
-                )
-                .expect("reported state")
-        });
-        // Each ACP notification is applied in its own update, as here.
-        root.update(cx, |root, cx| root.register_subagent(child.clone(), cx));
-        for (message_id, text) in [
-            ("launch", "Check the failure"),
-            ("follow-up", "Also check Windows"),
-        ] {
-            root.update(cx, |root, cx| {
-                root.upsert_session_message(
-                    acp_v2::SessionMessage::new(message_id)
-                        .sender_session_id(root_session_id.clone())
-                        .recipient_session_id(acp_v2::SessionId::new("child"))
-                        .content(vec![text.into()]),
-                    cx,
-                )
-            })
-            .expect("outgoing message");
-        }
-        cx.run_until_parked();
-
-        assert!(
-            cx.debug_bounds("subagent-card-0").is_some(),
-            "the first message to the subagent is its card"
-        );
-        assert!(
-            cx.debug_bounds("subagent-card-1").is_none()
-                && cx.debug_bounds("session-message-participant-1").is_some(),
-            "a later message to the same subagent stays a row"
-        );
-        assert!(
-            cx.debug_bounds("stop-subagent-0").is_none(),
-            "a subagent that does not advertise cancel cannot be stopped"
-        );
-
-        let thread_view = active_thread(&conversation_view, cx);
-        thread_view.update_in(cx, |view, window, cx| {
-            view.toggle_search(&crate::ToggleSearch, window, cx);
-        });
-        cx.run_until_parked();
-        let bar = thread_view
-            .read_with(cx, |view, _| view.thread_search_bar.clone())
-            .expect("search bar");
-        bar.update_in(cx, |bar, window, cx| {
-            bar.query_editor.update(cx, |editor, cx| {
-                editor.set_text("check", window, cx);
-            });
-            bar.update_matches(window, cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            bar.read_with(cx, |bar, _| bar.match_count()),
-            1,
-            "the card does not show its message, so only the row's text matches"
-        );
-
-        child.update(cx, |child, cx| {
-            child
-                .update_subagent_association(
-                    &acp_v2::SubagentUpdate::new("child").capabilities(
-                        acp_v2::SubagentSessionCapabilities::new()
-                            .cancel(acp_v2::SessionCancelCapabilities::new()),
-                    ),
-                    cx,
-                )
-                .expect("ACP subagent")
-        });
-        cx.run_until_parked();
-        let stop = cx
-            .debug_bounds("stop-subagent-0")
-            .expect("a running subagent that advertises cancel can be stopped");
-        cx.simulate_click(stop.center(), gpui::Modifiers::default());
-        cx.run_until_parked();
-        assert_eq!(
-            connection.take_cancel_calls(),
-            vec![acp_v2::SessionId::new("child")],
-            "stopping cancels only the subagent"
-        );
-
-        child.update(cx, |child, cx| {
-            child
-                .update_session_state(
-                    acp_v2::StateUpdate::Idle(
-                        acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::Cancelled),
-                    ),
-                    cx,
-                )
-                .expect("reported state")
-        });
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("stop-subagent-0").is_none(),
-            "an idle subagent cannot be stopped"
-        );
-        child.read_with(cx, |child, _| {
-            let card = subagent_card::SubagentCardState::from_acp_subagent(child, None);
-            assert_eq!(card.status, subagent_card::SubagentStatus::Canceled);
-            assert_eq!(
-                card.title(Some("Own title".into())).as_ref(),
-                "Investigator"
-            );
-        });
-
-        // The expanded card renders the subagent's own view of the message, a row that
-        // names the parent.
-        child
-            .update(cx, |child, cx| {
-                child.upsert_session_message(
-                    acp_v2::SessionMessage::new("task")
-                        .sender_session_id(root_session_id.clone())
-                        .recipient_session_id(acp_v2::SessionId::new("child"))
-                        .content(vec!["Check the failure".into()]),
-                    cx,
-                )
-            })
-            .expect("incoming message");
-        thread_view.update(cx, |view, cx| {
-            view.entry_view_state.update(cx, |state, _| {
-                state.toggle_session_message_card_expansion(&acp_v2::MessageId::new("launch"))
-            });
-            cx.notify();
-        });
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("subagent-card-0").is_some());
-    }
-
-    #[gpui::test]
-    async fn test_each_linked_message_to_an_acp_subagent_is_its_own_card(cx: &mut TestAppContext) {
-        use subagent_card::{SubagentCardState, SubagentEntries, SubagentStatus};
-
-        init_test(cx);
-        let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
-            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
-        add_to_workspace_with_size(conversation_view.clone(), true, cx);
-        let root =
-            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
-        let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
-        let child_session_id = acp_v2::SessionId::new("child");
-        let child = conversation_view.update(cx, |view, cx| {
-            create_test_acp_subagent(
-                root_session_id.clone(),
-                "child",
-                Rc::new(connection.clone()),
-                view.project.clone(),
-                cx,
-            )
-        });
-        // Each ACP notification is applied in its own update, as here.
-        root.update(cx, |root, cx| root.register_subagent(child.clone(), cx));
-        let to_child = |message_id: &str| {
-            acp_v2::SessionMessage::new(message_id)
-                .sender_session_id(root_session_id.clone())
-                .recipient_session_id(child_session_id.clone())
-                .content(vec![message_id.into()])
-        };
-        let delegate = |sent: &str, received: &str, cx: &mut VisualTestContext| {
-            root.update(cx, |root, cx| {
-                root.upsert_session_message(
-                    to_child(sent).recipient_message_id(acp_v2::MessageId::new(received)),
-                    cx,
-                )
-            })
-            .expect("outgoing view");
-            child
-                .update(cx, |child, cx| {
-                    child.upsert_session_message(
-                        to_child(received).sender_message_id(acp_v2::MessageId::new(sent)),
-                        cx,
-                    )
-                })
-                .expect("incoming view");
-        };
-        let report = |state: acp_v2::StateUpdate, cx: &mut VisualTestContext| {
-            child
-                .update(cx, |child, cx| child.update_session_state(state, cx))
-                .expect("reported state");
-        };
-        let running = || acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new());
-        // Long enough that the subagent's view overflows, so its scroll position shows.
-        let long_text = vec!["Working"; 40].join("\n\n");
-        let work = |message_id: &str, cx: &mut VisualTestContext| {
-            child
-                .update(cx, |child, cx| {
-                    child.upsert_assistant_message(
-                        acp_v2::AgentMessage::new(message_id)
-                            .content(vec![long_text.as_str().into()]),
-                        cx,
-                    )
-                })
-                .expect("subagent work");
-        };
-        let cards = |cx: &mut VisualTestContext| {
-            root.read_with(cx, |root, cx| {
-                root.entries()
-                    .iter()
-                    .enumerate()
-                    .map(|(entry_ix, entry)| {
-                        let AgentThreadEntry::SessionMessage(message) = entry else {
-                            panic!("expected session messages, got {entry:?}");
-                        };
-                        subagent_card::acp_subagent_card(root, entry_ix, message, cx).map(|card| {
-                            let state = SubagentCardState::from_acp_subagent(
-                                card.subagent.read(cx),
-                                card.entries,
-                            );
-                            (card.entries, state.status)
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            })
-        };
-        let entries = |start, end| Some(SubagentEntries { start, end });
-
-        delegate("launch", "task-1", cx);
-        report(running(), cx);
-        work("work-1", cx);
-        // The second message arrives while the subagent still works on the first.
-        delegate("follow-up", "task-2", cx);
-        work("work-2", cx);
-        assert_eq!(
-            cards(cx),
-            vec![
-                Some((entries(0, Some(1)), SubagentStatus::Running)),
-                Some((entries(2, None), SubagentStatus::Running)),
-            ],
-            "each message covers its part of the subagent, and an earlier one without an \
-             outcome yet shows the current state"
-        );
-
-        report(
-            acp_v2::StateUpdate::Idle(
-                acp_v2::IdleStateUpdate::new().stop_reason(acp_v2::StopReason::Refusal),
-            ),
-            cx,
-        );
-        delegate("retry", "task-3", cx);
-        report(running(), cx);
-        // A later message the subagent's view does not link to stays a row.
-        root.update(cx, |root, cx| {
-            root.upsert_session_message(to_child("unlinked"), cx)
-        })
-        .expect("outgoing view");
-        assert_eq!(
-            cards(cx),
-            vec![
-                Some((entries(0, Some(1)), SubagentStatus::Failed)),
-                Some((entries(2, Some(3)), SubagentStatus::Failed)),
-                Some((entries(4, None), SubagentStatus::Running)),
-                None,
-            ],
-            "an earlier message shows the first outcome after it"
-        );
-
-        cx.run_until_parked();
-        for selector in ["subagent-card-0", "subagent-card-1", "subagent-card-2"] {
-            assert!(cx.debug_bounds(selector).is_some(), "{selector}");
-        }
-        assert!(
-            cx.debug_bounds("subagent-card-3").is_none()
-                && cx.debug_bounds("session-message-participant-3").is_some(),
-            "the unlinked message is drawn as a row"
-        );
-
-        let parent_view = active_thread(&conversation_view, cx);
-        let child_view = conversation_view
-            .read_with(cx, |view, _| view.thread_view(&child_session_id))
-            .expect("subagent view");
-        let child_scroll_top = |cx: &mut VisualTestContext| {
-            child_view.read_with(cx, |view, _| view.list_state.logical_scroll_top())
-        };
-        let open_fullscreen = |message_id: &str,
-                               selector: &'static str,
-                               cx: &mut VisualTestContext| {
-            conversation_view.update_in(cx, |view, window, cx| {
-                view.navigate_to_thread(root_session_id.clone(), window, cx)
-            });
-            parent_view.update(cx, |view, cx| {
-                view.entry_view_state.update(cx, |state, _| {
-                    if !state.is_session_message_card_expanded(&acp_v2::MessageId::new(message_id))
-                    {
-                        state.toggle_session_message_card_expansion(&acp_v2::MessageId::new(
-                            message_id,
-                        ));
-                    }
-                });
-                cx.notify();
-            });
-            cx.run_until_parked();
-            let toggle = cx.debug_bounds(selector).expect("full screen button");
-            cx.simulate_click(toggle.center(), gpui::Modifiers::default());
-            cx.run_until_parked();
-            assert_eq!(active_thread(&conversation_view, cx), child_view);
-        };
-
-        child_view.update(cx, |view, cx| view.scroll_to_entry(4, cx));
-        open_fullscreen("follow-up", "subagent-fullscreen-1", cx);
-        assert_eq!(
-            child_scroll_top(cx).item_ix,
-            2,
-            "a stopped card opens at the start of its part"
-        );
-
-        child_view.update(cx, |view, cx| view.scroll_to_entry(3, cx));
-        open_fullscreen("retry", "subagent-fullscreen-2", cx);
-        assert_eq!(
-            child_scroll_top(cx).item_ix,
-            3,
-            "a running card leaves the subagent where it was"
-        );
-    }
-
-    #[gpui::test]
-    async fn test_acp_subagent_titlebar_stops_only_with_cancel(cx: &mut TestAppContext) {
-        init_test(cx);
-        let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
-            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
-        add_to_workspace_with_size(conversation_view.clone(), true, cx);
-        let root =
-            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
-        let root_session_id = root.read_with(cx, |thread, _| thread.session_id().clone());
-        let child = conversation_view.update(cx, |view, cx| {
-            create_test_acp_subagent(
-                root_session_id,
-                "child",
-                Rc::new(connection.clone()),
-                view.project.clone(),
-                cx,
-            )
-        });
-        child.update(cx, |child, cx| {
-            child
-                .update_session_state(
-                    acp_v2::StateUpdate::Running(acp_v2::RunningStateUpdate::new()),
-                    cx,
-                )
-                .expect("reported state")
-        });
-        root.update(cx, |root, cx| root.register_subagent(child.clone(), cx));
-        cx.run_until_parked();
-        conversation_view.update_in(cx, |view, window, cx| {
-            view.navigate_to_thread(acp_v2::SessionId::new("child"), window, cx)
-        });
-        cx.run_until_parked();
-        assert!(
-            cx.debug_bounds("subagent-titlebar-stop").is_none(),
-            "a running subagent that does not advertise cancel cannot be stopped"
-        );
-
-        child.update(cx, |child, cx| {
-            child
-                .update_subagent_association(
-                    &acp_v2::SubagentUpdate::new("child").capabilities(
-                        acp_v2::SubagentSessionCapabilities::new()
-                            .cancel(acp_v2::SessionCancelCapabilities::new()),
-                    ),
-                    cx,
-                )
-                .expect("ACP subagent")
-        });
-        cx.run_until_parked();
-        assert!(cx.debug_bounds("subagent-titlebar-stop").is_some());
     }
 
     #[gpui::test]

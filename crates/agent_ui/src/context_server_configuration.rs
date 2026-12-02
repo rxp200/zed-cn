@@ -126,9 +126,7 @@ mod tests {
             settings.context_servers.insert(
                 "slack".into(),
                 ContextServerSettings::Stdio {
-                    // The modal only reads these settings; an enabled server would be
-                    // spawned as a real process by the worktree-less test projects.
-                    enabled: false,
+                    enabled: true,
                     remote: false,
                     command: ContextServerCommand {
                         path: "slack-mcp-server".into(),

@@ -166,6 +166,7 @@ pub enum HighlightKey {
     // to allow language server highlights to work over brackets.
     ColorizeBracket(usize),
     SemanticToken(u32),
+    UnmatchedBracket,
     // below is sorted lexicographically, as there is no relevant ordering for these aside from coming after the above
     BufferSearchHighlights,
     ConsoleAnsiHighlight(usize),
@@ -437,12 +438,16 @@ impl DisplayMap {
             }]);
             self.block_map.deferred_edits.set(edits);
             self.block_map.retain_blocks_raw(&mut |block| {
-                !companion
+                if companion
                     .read(cx)
                     .lhs_custom_block_to_balancing_block
                     .borrow()
                     .values()
                     .any(|id| *id == block.id)
+                {
+                    return false;
+                }
+                true
             });
             return;
         };
@@ -4172,6 +4177,7 @@ pub mod tests {
                 ("  ".to_string(), Some(Hsla::red())),
                 ("\n".to_string(), None),
                 ("fn ".to_string(), Some(Hsla::red())),
+                ("i".to_string(), Some(Hsla::blue())),
                 ("\n".to_string(), None)
             ]
         );
@@ -4909,7 +4915,7 @@ pub mod tests {
         let buffer = cx.new(|cx| Buffer::local("initial", cx));
         let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
 
-        // Edit the buffer. This adds it to the multibuffer's changed buffers.
+        // Edit the buffer. This sets buffer_changed_since_sync = true.
         // Importantly, do NOT call multibuffer.snapshot() yet.
         buffer.update(cx, |buffer, cx| {
             buffer.edit([(0..0, "prefix ")], None, cx);

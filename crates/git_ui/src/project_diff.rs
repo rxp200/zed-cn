@@ -873,7 +873,7 @@ impl Render for ProjectDiffToolbar {
                 h_group_sm()
                     .when(button_states.selection, |this| {
                         this.child(
-                            Button::new("stage", "Toggle Staged")
+                            Button::new("stage", i18n::t!("2a4fc0c3770a3b8f"))
                                 .tooltip(Tooltip::for_action_title_in(
                                     "Toggle Staged",
                                     &ToggleStaged,
@@ -887,7 +887,7 @@ impl Render for ProjectDiffToolbar {
                     })
                     .when(!button_states.selection, |this| {
                         this.child(
-                            Button::new("stage", "Stage")
+                            Button::new("stage", i18n::t!("e57b6dbedea3273f"))
                                 .disabled(!button_states.stage)
                                 .tooltip(Tooltip::for_action_title_in(
                                     "Stage and Go to Next Hunk",
@@ -899,7 +899,7 @@ impl Render for ProjectDiffToolbar {
                                 })),
                         )
                         .child(
-                            Button::new("unstage", "Unstage")
+                            Button::new("unstage", i18n::t!("1140195090eddcff"))
                                 .disabled(!button_states.unstage)
                                 .tooltip(Tooltip::for_action_title_in(
                                     "Unstage and Go to Next Hunk",
@@ -917,7 +917,7 @@ impl Render for ProjectDiffToolbar {
                 button_states.unstage_all && !button_states.stage_all,
                 |this| {
                     this.child(
-                        Button::new("unstage-all", "Unstage All")
+                        Button::new("unstage-all", i18n::t!("4365aaf150f10ef8"))
                             .width(stage_all_button_width)
                             .tooltip(Tooltip::for_action_title_in(
                                 "Unstage All Changes",
@@ -934,7 +934,7 @@ impl Render for ProjectDiffToolbar {
                 !button_states.unstage_all || button_states.stage_all,
                 |this| {
                     this.child(
-                        Button::new("stage-all", "Stage All")
+                        Button::new("stage-all", i18n::t!("75d12700d952ad04"))
                             .width(stage_all_button_width)
                             .disabled(!button_states.stage_all)
                             .tooltip(Tooltip::for_action_title_in(
@@ -950,9 +950,9 @@ impl Render for ProjectDiffToolbar {
             )
             .child(Divider::vertical())
             .child(
-                Button::new("commit", "Commit")
+                Button::new("commit", i18n::t!("08a85f4ab4bab9ca"))
                     .tooltip(Tooltip::for_action_title_in(
-                        "Commit",
+                        i18n::t!("08a85f4ab4bab9ca"),
                         &Commit,
                         &focus_handle,
                     ))
@@ -1387,6 +1387,20 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
+        cx.update(|cx| {
+            project::trusted_worktrees::init(
+                collections::HashMap::from_iter([(
+                    None,
+                    collections::HashSet::from_iter([Path::new(path!("/project")).to_path_buf()]),
+                )]),
+                cx,
+            );
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.code_explanations.get_or_insert_default().enabled = Some(true);
+                });
+            });
+        });
 
         let committed_contents = r#"
             fn main() {
@@ -1553,6 +1567,23 @@ mod tests {
             }),
             vec![DiffHunkSecondaryStatus::NoSecondaryHunk]
         );
+        for editor in [
+            diff_editor,
+            unstaged_editor,
+            uncommitted_editor,
+            staged_editor,
+        ] {
+            editor.update_in(cx, |editor, window, cx| {
+                let snapshot = editor.snapshot(window, cx);
+                assert!(
+                    snapshot
+                        .blocks_in_range(editor::display_map::DisplayRow(0)
+                            ..editor::display_map::DisplayRow(snapshot.max_point().row().0 + 1))
+                        .all(|(_, block)| !matches!(block, editor::display_map::Block::Custom(_))),
+                    "Git diffs must not insert AI explanation blocks when code explanations are enabled"
+                );
+            });
+        }
     }
 
     #[gpui::test(iterations = 10)]

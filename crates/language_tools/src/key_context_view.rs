@@ -1,11 +1,10 @@
 use gpui::{
     Action, App, AppContext as _, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyBindingContextPredicate, KeyContext, Keystroke, MouseButton, Render, ScrollHandle,
-    Subscription, Task,
+    KeyBindingContextPredicate, KeyContext, Keystroke, MouseButton, Render, Subscription, Task,
 };
 use itertools::Itertools;
 use serde_json::json;
-use ui::{Button, ButtonStyle, ScrollAxes, Scrollbars, WithScrollbar};
+use ui::{Button, ButtonStyle};
 use ui::{
     ButtonCommon, Clickable, Context, FluentBuilder, InteractiveElement, Label, LabelCommon,
     LabelSize, ParentElement, SharedString, StatefulInteractiveElement, Styled, Window, div,
@@ -35,7 +34,6 @@ struct KeyContextView {
     last_possibilities: Vec<(SharedString, SharedString, Option<bool>)>,
     context_stack: Vec<KeyContext>,
     focus_handle: FocusHandle,
-    scroll_handle: ScrollHandle,
     _subscriptions: [Subscription; 2],
 }
 
@@ -103,7 +101,6 @@ impl KeyContextView {
         });
 
         Self {
-            scroll_handle: ScrollHandle::new(),
             context_stack: Vec::new(),
             pending_keystrokes: None,
             last_keystrokes: None,
@@ -146,7 +143,7 @@ impl Item for KeyContextView {
     fn to_item_events(_: &Self::Event, _: &mut dyn FnMut(workspace::item::ItemEvent)) {}
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
-        "Keyboard Context".into()
+        i18n::t!("fa1d3f18f741c034").into()
     }
 
     fn telemetry_event_text(&self) -> Option<&'static str> {
@@ -171,10 +168,10 @@ impl Item for KeyContextView {
 }
 
 impl Render for KeyContextView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl ui::IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl ui::IntoElement {
         use itertools::Itertools;
 
-        let key_equivalents = cx.keyboard_mapper().get_key_equivalents().cloned();
+        let key_equivalents = cx.keyboard_mapper().get_key_equivalents();
         v_flex()
             .id("key-context-view")
             .overflow_scroll()
@@ -200,39 +197,46 @@ impl Render for KeyContextView {
                     });
                 }),
             )
-            .child(Label::new("Keyboard Context").size(LabelSize::Large))
-            .child(Label::new("This view lets you determine the current context stack for creating custom key bindings in Zed. When a keyboard shortcut is triggered, it also shows all the possible contexts it could have triggered in, and which one matched."))
+            .child(Label::new(i18n::t!("fa1d3f18f741c034")).size(LabelSize::Large))
+            .child(Label::new(i18n::t!("88eef2fbfca52141")))
             .child(
                 h_flex()
                     .mt_4()
                     .gap_4()
                     .child(
-                        Button::new("open_documentation", "Open Documentation")
+                        Button::new("open_documentation", i18n::t!("d1961d380a4d68c2"))
                             .style(ButtonStyle::Filled)
                             .on_click(|_, _, cx| cx.open_url("https://zed.dev/docs/key-bindings")),
                     )
                     .child(
-                        Button::new("view_default_keymap", "View Default Keymap")
+                        Button::new("view_default_keymap", i18n::t!("176a83879bc17f01"))
                             .style(ButtonStyle::Filled)
                             .key_binding(ui::KeyBinding::for_action(
                                 &zed_actions::OpenDefaultKeymap,
-                                cx
+                                cx,
                             ))
                             .on_click(|_, window, cx| {
-                                window.dispatch_action(zed_actions::OpenDefaultKeymap.boxed_clone(), cx);
+                                window.dispatch_action(
+                                    zed_actions::OpenDefaultKeymap.boxed_clone(),
+                                    cx,
+                                );
                             }),
                     )
                     .child(
-                        Button::new("edit_your_keymap", "Edit Keymap File")
+                        Button::new("edit_your_keymap", i18n::t!("647fb20c5ebe0115"))
                             .style(ButtonStyle::Filled)
-                            .key_binding(ui::KeyBinding::for_action(&zed_actions::OpenKeymapFile, cx))
+                            .key_binding(ui::KeyBinding::for_action(
+                                &zed_actions::OpenKeymapFile,
+                                cx,
+                            ))
                             .on_click(|_, window, cx| {
-                                window.dispatch_action(zed_actions::OpenKeymapFile.boxed_clone(), cx);
+                                window
+                                    .dispatch_action(zed_actions::OpenKeymapFile.boxed_clone(), cx);
                             }),
                     ),
             )
             .child(
-                Label::new("Current Context Stack")
+                Label::new(i18n::t!("76d83ef6ae9922b4"))
                     .size(LabelSize::Large)
                     .mt_8(),
             )
@@ -252,7 +256,11 @@ impl Render for KeyContextView {
                     Label::new(format!("{} {}", primary, secondary)).ml(px(12. * (i + 1) as f32))
                 })
             })
-            .child(Label::new("Last Keystroke").mt_4().size(LabelSize::Large))
+            .child(
+                Label::new(i18n::t!("27c9cef09cd50920"))
+                    .mt_4()
+                    .size(LabelSize::Large),
+            )
             .when_some(self.pending_keystrokes.as_ref(), |el, keystrokes| {
                 el.child(
                     Label::new(format!(
@@ -263,55 +271,35 @@ impl Render for KeyContextView {
                 )
             })
             .when_some(self.last_keystrokes.as_ref(), |el, keystrokes| {
-                el.child(Label::new(format!("Typed: {}", keystrokes)).ml_4())
-                    .child(
-                        div()
-                            .w_full()
-                            .pr_4()
-                            .child(
-                                v_flex()
-                                    .id("key-context-possibilities")
-                                    .track_scroll(&self.scroll_handle)
-                                    .pb_4()
-                                    .pl_8()
-                                    .overflow_x_scroll()
-                                    .items_start()
-                                    .children(
-                                                self.last_possibilities
-                                                    .iter()
-                                                    .map(|(name, predicate, state)| {
-                                                        let (text, color) = match state {
-                                                            Some(true) => ("(match)", ui::Color::Success),
-                                                            Some(false) => ("(low precedence)", ui::Color::Hint),
-                                                            None => ("(no match)", ui::Color::Error),
-                                                        };
-                                                        h_flex()
-                                                            .gap_2()
-                                                            .child(div().min_w(px(200.)).flex_shrink_0().child(Label::new(name.clone()).single_line()))
-                                                            .child(Label::new(predicate.clone()).single_line().flex_shrink_0())
-                                                            .child(Label::new(text).color(color).single_line().flex_shrink_0())
-                                    }),
-                                )
-                            )
-                            .custom_scrollbars(
-                                Scrollbars::new(ScrollAxes::Horizontal)
-                                    .tracked_scroll_handle(&self.scroll_handle),
-                                window,
-                                cx,
-                            )
+                el.child(Label::new(i18n::t_args!("693867c730176a54", keystrokes)).ml_4())
+                    .children(
+                        self.last_possibilities
+                            .iter()
+                            .map(|(name, predicate, state)| {
+                                let (text, color) = match state {
+                                    Some(true) => ("(match)", ui::Color::Success),
+                                    Some(false) => ("(low precedence)", ui::Color::Hint),
+                                    None => ("(no match)", ui::Color::Error),
+                                };
+                                h_flex()
+                                    .gap_2()
+                                    .ml_8()
+                                    .child(div().min_w(px(200.)).child(Label::new(name.clone())))
+                                    .child(Label::new(predicate.clone()))
+                                    .child(Label::new(text).color(color))
+                            }),
                     )
             })
             .when_some(key_equivalents, |el, key_equivalents| {
-                el.child(Label::new("Key Equivalents").mt_4().size(LabelSize::Large))
-                    .child(Label::new("Shortcuts defined using some characters have been remapped so that shortcuts can be typed without holding option."))
-                    .children(
-                        key_equivalents
-                            .iter()
-                            .sorted()
-                            .map(|(key, equivalent)| {
-                                Label::new(format!("cmd-{} => cmd-{}", key, equivalent)).ml_8()
-                            }),
-                    )
+                el.child(
+                    Label::new(i18n::t!("41432a37b34ee790"))
+                        .mt_4()
+                        .size(LabelSize::Large),
+                )
+                .child(Label::new(i18n::t!("01e880c0e9b72d86")))
+                .children(key_equivalents.iter().sorted().map(|(key, equivalent)| {
+                    Label::new(format!("cmd-{} => cmd-{}", key, equivalent)).ml_8()
+                }))
             })
     }
 }

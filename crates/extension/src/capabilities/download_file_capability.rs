@@ -38,7 +38,11 @@ impl DownloadFileCapability {
             }
         }
 
-        self.path.len() >= desired_path.len()
+        if self.path.len() < desired_path.len() {
+            return false;
+        }
+
+        true
     }
 }
 

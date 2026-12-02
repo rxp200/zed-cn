@@ -11,12 +11,12 @@ use anyhow::Result;
 use client::{Client, proto};
 use futures::channel::mpsc;
 use gpui::{
-    Action, AnyElement, AnyEntity, AnyView, App, AppContext, Context, Entity, EntityId,
-    EventEmitter, FocusHandle, Focusable, Font, Pixels, Point, Render, SharedString, Task, TaskExt,
-    WeakEntity, Window,
+    Action, AnyElement, AnyEntity, AnyView, AnyWindowHandle, App, AppContext, Context, Entity,
+    EntityId, EventEmitter, FocusHandle, Focusable, Font, Pixels, Point, Render, SharedString,
+    Task, TaskExt, WeakEntity, Window,
 };
+use language::Capability;
 pub use language::HighlightedText;
-use language::{Buffer, Capability};
 use project::{Project, ProjectEntryId, ProjectPath};
 pub use settings::{
     ActivateOnClose, ClosePosition, RegisterSetting, Settings, SettingsLocation, ShowCloseButton,
@@ -264,6 +264,29 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
     fn can_split(&self) -> bool {
         false
     }
+    fn can_detach_to_new_window(&self) -> bool {
+        false
+    }
+    fn detach_to_new_window(
+        &mut self,
+        _source_pane: Entity<Pane>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        false
+    }
+    fn detach_to_window(
+        &mut self,
+        _target_window: AnyWindowHandle,
+        _source_pane: Entity<Pane>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> bool {
+        false
+    }
+    fn clone_to_new_window(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
+        false
+    }
     fn clone_on_split(
         &self,
         workspace_id: Option<WorkspaceId>,
@@ -283,9 +306,7 @@ pub trait Item: Focusable + EventEmitter<Self::Event> + Render + Sized {
         Capability::ReadWrite
     }
 
-    fn read_only_toggle_buffer(&self, _: &App) -> Option<Entity<Buffer>> {
-        None
-    }
+    fn toggle_read_only(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
 
     fn has_deleted_file(&self, _: &App) -> bool {
         false
@@ -508,6 +529,21 @@ pub trait ItemHandle: 'static + Send {
     fn buffer_kind(&self, cx: &App) -> ItemBufferKind;
     fn boxed_clone(&self) -> Box<dyn ItemHandle>;
     fn can_split(&self, cx: &App) -> bool;
+    fn can_detach_to_new_window(&self, cx: &App) -> bool;
+    fn detach_to_new_window(
+        &self,
+        source_pane: Entity<Pane>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool;
+    fn detach_to_window(
+        &self,
+        target_window: AnyWindowHandle,
+        source_pane: Entity<Pane>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool;
+    fn clone_to_new_window(&self, window: &mut Window, cx: &mut App) -> bool;
     fn clone_on_split(
         &self,
         workspace_id: Option<WorkspaceId>,
@@ -529,7 +565,6 @@ pub trait ItemHandle: 'static + Send {
     fn to_any_view(&self) -> AnyView;
     fn is_dirty(&self, cx: &App) -> bool;
     fn capability(&self, cx: &App) -> Capability;
-    fn read_only_toggle_buffer(&self, cx: &App) -> Option<Entity<Buffer>>;
     fn toggle_read_only(&self, window: &mut Window, cx: &mut App);
     fn has_deleted_file(&self, cx: &App) -> bool;
     fn has_conflict(&self, cx: &App) -> bool;
@@ -732,6 +767,37 @@ impl<T: Item> ItemHandle for Entity<T> {
 
     fn can_split(&self, cx: &App) -> bool {
         self.read(cx).can_split()
+    }
+
+    fn can_detach_to_new_window(&self, cx: &App) -> bool {
+        self.read(cx).can_detach_to_new_window()
+    }
+
+    fn detach_to_new_window(
+        &self,
+        source_pane: Entity<Pane>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.update(cx, |item, cx| {
+            item.detach_to_new_window(source_pane, window, cx)
+        })
+    }
+
+    fn detach_to_window(
+        &self,
+        target_window: AnyWindowHandle,
+        source_pane: Entity<Pane>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.update(cx, |item, cx| {
+            item.detach_to_window(target_window, source_pane, window, cx)
+        })
+    }
+
+    fn clone_to_new_window(&self, window: &mut Window, cx: &mut App) -> bool {
+        self.update(cx, |item, cx| item.clone_to_new_window(window, cx))
     }
 
     fn clone_on_split(
@@ -1046,25 +1112,10 @@ impl<T: Item> ItemHandle for Entity<T> {
         self.read(cx).capability(cx)
     }
 
-    fn read_only_toggle_buffer(&self, cx: &App) -> Option<Entity<Buffer>> {
-        self.read(cx).read_only_toggle_buffer(cx)
-    }
-
     fn toggle_read_only(&self, window: &mut Window, cx: &mut App) {
-        let Some(buffer) = self.read_only_toggle_buffer(cx) else {
-            return;
-        };
-        buffer.update(cx, |buffer, cx| {
-            buffer.set_capability(
-                match buffer.capability() {
-                    Capability::ReadWrite => Capability::Read,
-                    Capability::Read => Capability::ReadWrite,
-                    Capability::ReadOnly => Capability::ReadOnly,
-                },
-                cx,
-            );
-        });
-        window.refresh();
+        self.update(cx, |this, cx| {
+            this.toggle_read_only(window, cx);
+        })
     }
 
     fn has_deleted_file(&self, cx: &App) -> bool {

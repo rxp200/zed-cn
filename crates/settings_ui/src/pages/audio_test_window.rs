@@ -219,13 +219,13 @@ impl Render for AudioTestWindow {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(Label::new("Output Device"))
+                    .child(Label::new(i18n::t!("6538fe3f7e8275d0")))
                     .child(output_dropdown),
             )
             .child(
                 v_flex()
                     .gap_1()
-                    .child(Label::new("Input Device"))
+                    .child(Label::new(i18n::t!("10ca179a0200d384")))
                     .child(input_dropdown),
             )
             .child(
@@ -282,7 +282,6 @@ pub fn open_audio_test_window(_window: &mut Window, cx: &mut App) {
         width: px(400.0),
         height: px(240.0),
     };
-    let display_id = cx.active_display().map(|display| display.id());
 
     cx.open_window(
         WindowOptions {
@@ -298,8 +297,7 @@ pub fn open_audio_test_window(_window: &mut Window, cx: &mut App) {
             window_background: cx.theme().window_background_appearance(),
             app_id: Some(app_id.to_owned()),
             window_decorations: Some(gpui::WindowDecorations::Client),
-            window_bounds: Some(WindowBounds::centered(display_id, window_size, cx)),
-            display_id,
+            window_bounds: Some(WindowBounds::centered(window_size, cx)),
             window_min_size: Some(window_min_size),
             ..Default::default()
         },

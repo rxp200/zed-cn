@@ -13,10 +13,9 @@ use gpui::{
 
 use project::{
     WorktreeId,
-    trusted_worktrees::{PathTrust, TrustedWorktrees},
+    trusted_worktrees::{PathTrust, RemoteHostLocation, TrustedWorktrees},
     worktree_store::WorktreeStore,
 };
-use remote::RemoteConnectionIdentity;
 use smallvec::SmallVec;
 use theme::ActiveTheme;
 use ui::{
@@ -27,7 +26,7 @@ use ui_input::InputField;
 
 use util::{ResultExt, paths::PathStyle};
 
-use crate::{DismissDecision, ModalView, ToggleWorktreeSecurity, WorkspaceDb};
+use crate::{DismissDecision, ModalView, ToggleWorktreeSecurity};
 
 pub struct SecurityModal {
     restricted_paths: HashMap<WorktreeId, RestrictedPath>,
@@ -35,11 +34,10 @@ pub struct SecurityModal {
     _home_dir_task: Task<()>,
     trust_parents: bool,
     worktree_store: WeakEntity<WorktreeStore>,
-    remote_host: Option<RemoteConnectionIdentity<'static>>,
+    remote_host: Option<RemoteHostLocation>,
     focus_handle: FocusHandle,
     project_list_scroll_handle: ScrollHandle,
     trusted: Option<bool>,
-    restriction_inherited: bool,
     /// Editable trust scope shown inline with the checkbox when a single
     /// project is being prompted for; read-only until the checkbox is ticked.
     trust_path_input: Entity<InputField>,
@@ -49,7 +47,7 @@ pub struct SecurityModal {
 struct RestrictedPath {
     abs_path: Arc<Path>,
     is_file: bool,
-    host: Option<RemoteConnectionIdentity<'static>>,
+    host: Option<RemoteHostLocation>,
 }
 
 impl Focusable for SecurityModal {
@@ -65,20 +63,10 @@ impl ModalView for SecurityModal {
         true
     }
 
-    fn on_before_dismiss(&mut self, _: &mut Window, cx: &mut Context<Self>) -> DismissDecision {
-        if self.restriction_inherited {
-            return DismissDecision::Dismiss(true);
-        }
+    fn on_before_dismiss(&mut self, _: &mut Window, _: &mut Context<Self>) -> DismissDecision {
         match self.trusted {
             Some(false) => {
                 telemetry::event!("Open in Restricted", source = "Worktree Trust Modal");
-                let abs_paths = self
-                    .restricted_paths
-                    .values()
-                    .map(|restricted_path| restricted_path.abs_path.clone())
-                    .collect::<Vec<_>>();
-                WorkspaceDb::global(cx)
-                    .keep_worktrees_restricted(abs_paths, self.remote_host.clone());
                 DismissDecision::Dismiss(true)
             }
             Some(true) => {
@@ -100,9 +88,9 @@ impl Render for SecurityModal {
 
         let restricted_count = self.restricted_paths.len();
         let header_label: SharedString = if restricted_count == 1 {
-            "Unrecognized Project".into()
+            i18n::t!("2f1c900db1ab5e53").into()
         } else {
-            format!("Unrecognized Projects ({})", restricted_count).into()
+            i18n::t_args!("a33f234db9b6efa1", restricted_count).into()
         };
 
         let path_style = self.path_style(cx);
@@ -122,9 +110,12 @@ impl Render for SecurityModal {
             .on_action(cx.listener(|this, _: &menu::Confirm, _window, cx| {
                 this.trust_and_dismiss(cx);
             }))
-            .on_action(cx.listener(|security_modal, _: &ToggleWorktreeSecurity, _window, cx| {
-                security_modal.stay_restricted_and_dismiss(cx);
-            }))
+            .on_action(
+                cx.listener(|security_modal, _: &ToggleWorktreeSecurity, _window, cx| {
+                    security_modal.trusted = Some(false);
+                    security_modal.dismiss(cx);
+                }),
+            )
             .header(
                 v_flex()
                     .p_3()
@@ -149,35 +140,41 @@ impl Render for SecurityModal {
                                     .max_h_24()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.project_list_scroll_handle)
-                                    .children(
-                                        self.restricted_paths.values().filter_map(
-                                            |restricted_path| {
-                                                let abs_path = if restricted_path.is_file {
-                                                    path_style.parent(&restricted_path.abs_path)
-                                                } else {
-                                                    Some(restricted_path.abs_path.as_ref())
-                                                }?;
-                                                let path = self.shorten_path(abs_path, path_style);
-                                                let label = match &restricted_path.host {
-                                                    Some(remote_host) => format!(
-                                                        "{} ({})",
-                                                        path.display(),
-                                                        remote_host_label(remote_host),
+                                    .children(self.restricted_paths.values().filter_map(
+                                        |restricted_path| {
+                                            let abs_path = if restricted_path.is_file {
+                                                path_style.parent(&restricted_path.abs_path)
+                                            } else {
+                                                Some(restricted_path.abs_path.as_ref())
+                                            }?;
+                                            let label = match &restricted_path.host {
+                                                Some(remote_host) => match &remote_host.user_name {
+                                                    Some(user_name) => format!(
+                                                        "{} ({}@{})",
+                                                        self.shorten_path(abs_path, path_style)
+                                                            .display(),
+                                                        user_name,
+                                                        remote_host.host_identifier
                                                     ),
-                                                    None => path.display().to_string(),
-                                                };
-                                                Some(
-                                                    h_flex()
-                                                        .pl(
-                                                            IconSize::default().rems() + rems(0.5),
-                                                        )
-                                                        .child(
-                                                            Label::new(label).color(Color::Muted),
-                                                        ),
-                                                )
-                                            },
-                                        ),
-                                    ),
+                                                    None => format!(
+                                                        "{} ({})",
+                                                        self.shorten_path(abs_path, path_style)
+                                                            .display(),
+                                                        remote_host.host_identifier
+                                                    ),
+                                                },
+                                                None => self
+                                                    .shorten_path(abs_path, path_style)
+                                                    .display()
+                                                    .to_string(),
+                                            };
+                                            Some(
+                                                h_flex()
+                                                    .pl(IconSize::default().rems() + rems(0.5))
+                                                    .child(Label::new(label).color(Color::Muted)),
+                                            )
+                                        },
+                                    )),
                             ),
                     ),
             )
@@ -186,25 +183,15 @@ impl Render for SecurityModal {
                     .gap_2()
                     .child(
                         v_flex()
-                            .child(
-                                Label::new(
-                                    "Untrusted projects are opened in Restricted Mode to protect your system.",
-                                )
-                                .color(Color::Muted),
-                            )
-                            .child(
-                                Label::new(
-                                    "Review .zed/settings.json for any extensions or commands configured by this project.",
-                                )
-                                .color(Color::Muted),
-                            ),
+                            .child(Label::new(i18n::t!("d3a85f4f112699ee")).color(Color::Muted))
+                            .child(Label::new(i18n::t!("38ff88dd79bbeb88")).color(Color::Muted)),
                     )
                     .child(
                         v_flex()
-                            .child(Label::new("Restricted Mode prevents:").color(Color::Muted))
-                            .child(ListBulletItem::new("Project settings from being applied"))
-                            .child(ListBulletItem::new("Language servers from running"))
-                            .child(ListBulletItem::new("MCP Server integrations from installing")),
+                            .child(Label::new(i18n::t!("8a9bf1e30f256317")).color(Color::Muted))
+                            .child(ListBulletItem::new(i18n::t!("1026d9417051b164")))
+                            .child(ListBulletItem::new(i18n::t!("f8baa675efb1604a")))
+                            .child(ListBulletItem::new(i18n::t!("a959e923b85abbe8"))),
                     )
                     .map(|this| {
                         let Some(trust_label) = trust_label else {
@@ -213,42 +200,49 @@ impl Render for SecurityModal {
                         match trust_input {
                             // Single project: the editable scope field replaces
                             // the static folder name, inline with the checkbox.
-                            Some(input) => this.child(
-                                // Top-aligned so the field's validation error
-                                // grows downward without shifting the checkbox;
-                                // the checkbox sits in a fixed-height box matching
-                                // the input row.
-                                h_flex()
-                                    .items_start()
-                                    .gap_1p5()
-                                    .child(
-                                        h_flex().h_8().child(
-                                        Checkbox::new(
-                                            "trust-parents",
-                                            ToggleState::from(self.trust_parents),
+                            Some(input) => {
+                                this.child(
+                                    // Top-aligned so the field's validation error
+                                    // grows downward without shifting the checkbox;
+                                    // the checkbox sits in a fixed-height box matching
+                                    // the input row.
+                                    h_flex()
+                                        .items_start()
+                                        .gap_1p5()
+                                        .child(
+                                            h_flex().h_8().child(
+                                                Checkbox::new(
+                                                    "trust-parents",
+                                                    ToggleState::from(self.trust_parents),
+                                                )
+                                                .label(i18n::t!("8dcf44b69b506aa2"))
+                                                .on_click(cx.listener(
+                                                    |security_modal, state: &ToggleState, _, cx| {
+                                                        let trust_parents = state.selected();
+                                                        security_modal.trust_parents =
+                                                            trust_parents;
+                                                        let input =
+                                                            security_modal.trust_path_input.clone();
+                                                        let editor =
+                                                            input.read(cx).editor().clone();
+                                                        editor.set_read_only(!trust_parents, cx);
+                                                        if !trust_parents {
+                                                            input.update(cx, |input, cx| {
+                                                                input.set_error(
+                                                                    None::<SharedString>,
+                                                                    cx,
+                                                                )
+                                                            });
+                                                        }
+                                                        cx.notify();
+                                                        cx.stop_propagation();
+                                                    },
+                                                )),
+                                            ),
                                         )
-                                        .label("Trust all projects in")
-                                        .on_click(cx.listener(
-                                            |security_modal, state: &ToggleState, _, cx| {
-                                                let trust_parents = state.selected();
-                                                security_modal.trust_parents = trust_parents;
-                                                let input =
-                                                    security_modal.trust_path_input.clone();
-                                                let editor = input.read(cx).editor().clone();
-                                                editor.set_read_only(!trust_parents, cx);
-                                                if !trust_parents {
-                                                    input.update(cx, |input, cx| {
-                                                        input.set_error(None::<SharedString>, cx)
-                                                    });
-                                                }
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            },
-                                        )),
-                                        ),
-                                    )
-                                    .child(input),
-                            ),
+                                        .child(input),
+                                )
+                            }
                             // Zero or several projects: keep the static label.
                             None => this.child(
                                 Checkbox::new(
@@ -274,21 +268,19 @@ impl Render for SecurityModal {
                     .gap_1()
                     .justify_end()
                     .child(
-                        Button::new("rm", "Stay in Restricted Mode")
+                        Button::new("rm", i18n::t!("26cdeb4b4b278314"))
                             .key_binding(
-                                KeyBinding::for_action(
-                                    &ToggleWorktreeSecurity,
-                                    cx,
-                                )
-                                .map(|kb| kb.size(rems_from_px(12_f32))),
+                                KeyBinding::for_action(&ToggleWorktreeSecurity, cx)
+                                    .map(|kb| kb.size(rems_from_px(12_f32))),
                             )
                             .on_click(cx.listener(move |security_modal, _, _, cx| {
-                                security_modal.stay_restricted_and_dismiss(cx);
+                                security_modal.trusted = Some(false);
+                                security_modal.dismiss(cx);
                                 cx.stop_propagation();
                             })),
                     )
                     .child(
-                        Button::new("tc", "Trust and Continue")
+                        Button::new("tc", i18n::t!("1ac3a881cb626809"))
                             .style(ButtonStyle::Filled)
                             .layer(ui::ElevationIndex::ModalSurface)
                             .key_binding(
@@ -308,12 +300,13 @@ impl Render for SecurityModal {
 impl SecurityModal {
     pub fn new(
         worktree_store: WeakEntity<WorktreeStore>,
-        remote_host: Option<RemoteConnectionIdentity<'static>>,
+        remote_host: Option<impl Into<RemoteHostLocation>>,
         home_dir_task: Task<Option<PathBuf>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let trust_path_input = cx.new(|cx| InputField::new(window, cx, "Folder to trust"));
+        let trust_path_input =
+            cx.new(|cx| InputField::new(window, cx, i18n::t!("baaebbeb1af7eef5")));
         let task = cx.spawn(async |this, cx| {
             let home_dir = home_dir_task.await;
             this.update(cx, |this, cx| {
@@ -324,7 +317,7 @@ impl SecurityModal {
         });
         let mut this = Self {
             worktree_store,
-            remote_host,
+            remote_host: remote_host.map(|host| host.into()),
             restricted_paths: HashMap::default(),
             focus_handle: cx.focus_handle(),
             project_list_scroll_handle: ScrollHandle::new(),
@@ -332,7 +325,6 @@ impl SecurityModal {
             home_dir: None,
             _home_dir_task: task,
             trusted: None,
-            restriction_inherited: false,
             trust_path_input,
         };
         this.refresh_restricted_paths(cx);
@@ -369,17 +361,17 @@ impl SecurityModal {
         match available_parents.len() {
             0 => {
                 if has_restricted_files {
-                    Some(Cow::Borrowed("Trust all single files"))
+                    Some(Cow::Borrowed(i18n::t!("a8fd8cf29a18b8c7")))
                 } else {
                     None
                 }
             }
-            1 => Some(Cow::Owned(format!(
-                "Trust all projects in the {:} folder",
+            1 => Some(Cow::Owned(i18n::t_args!(
+                "1d1c562a996248fe",
                 self.shorten_path(available_parents[0], path_style)
                     .display()
             ))),
-            _ => Some(Cow::Borrowed("Trust all projects in the parent folders")),
+            _ => Some(Cow::Borrowed(i18n::t!("da8653298fb5d887"))),
         }
     }
 
@@ -395,8 +387,8 @@ impl SecurityModal {
             Some(home_dir) => path_style
                 .strip_prefix(path, home_dir)
                 .ok()
-                .map(|stripped| path_style.join(Path::new("~"), stripped))
-                .map(Cow::Owned)
+                .and_then(|stripped| path_style.join("~", stripped))
+                .map(|joined| Cow::Owned(PathBuf::from(joined)))
                 .unwrap_or(Cow::Borrowed(path)),
             None => Cow::Borrowed(path),
         }
@@ -468,16 +460,6 @@ impl SecurityModal {
         cx.emit(DismissEvent);
     }
 
-    pub(crate) fn dismiss_inherited_restriction(&mut self, cx: &mut Context<Self>) {
-        self.restriction_inherited = true;
-        self.dismiss(cx);
-    }
-
-    fn stay_restricted_and_dismiss(&mut self, cx: &mut Context<Self>) {
-        self.trusted = Some(false);
-        self.dismiss(cx);
-    }
-
     /// The sole untrusted, non-file project, when exactly one is being prompted
     /// for. This is the case where the trust scope can be edited (Delta opens
     /// one worktree per thread); with zero or several we keep the static label.
@@ -540,7 +522,7 @@ fn validate_trust_scope(
 ) -> Result<PathBuf, SharedString> {
     let trimmed = typed.trim();
     if trimmed.is_empty() {
-        return Err("Enter a folder to trust".into());
+        return Err(i18n::t!("1a972ebbb99a8845").into());
     }
     if home_dir.is_none() && trimmed.starts_with('~') {
         return Err("Home directory not available".into());
@@ -548,57 +530,29 @@ fn validate_trust_scope(
     let expanded = match (trimmed.strip_prefix('~'), home_dir) {
         (Some(rest), Some(home_dir)) => {
             let rest = rest.trim_start_matches(path_style.separators_ch());
-            if path_style.has_root(Path::new(rest)) {
-                return Err("Path must be relative to the home directory".into());
+            if path_style == PathStyle::local() {
+                home_dir.join(rest)
+            } else {
+                path_style
+                    .join_path_preserving_components(home_dir, rest)
+                    .map_err(|error| SharedString::from(error.to_string()))?
             }
-            path_style.join(home_dir, Path::new(rest))
         }
         _ => PathBuf::from(trimmed),
     };
     if !path_style.is_absolute(&expanded) {
-        return Err("Enter an absolute folder path".into());
+        return Err(i18n::t!("de12010beaf47a87").into());
     }
 
     if !path_style.starts_with(project, expanded.as_path()) {
-        return Err("Must be a parent folder of the project".into());
+        return Err(i18n::t!("d3207b855525a4f0").into());
     }
     Ok(expanded)
-}
-
-fn remote_host_label(remote_host: &RemoteConnectionIdentity<'_>) -> String {
-    let (user, host) = match remote_host {
-        RemoteConnectionIdentity::Ssh {
-            host,
-            username,
-            port,
-        } => (
-            username.as_deref(),
-            match port {
-                Some(port) if host.contains(':') => format!("[{host}]:{port}"),
-                Some(port) => format!("{host}:{port}"),
-                None => host.to_string(),
-            },
-        ),
-        RemoteConnectionIdentity::Wsl { distro_name, user } => {
-            (user.as_deref(), distro_name.to_string())
-        }
-        RemoteConnectionIdentity::Docker {
-            container_id,
-            remote_user,
-        } => (Some(remote_user.as_ref()), container_id.to_string()),
-        #[cfg(any(test, feature = "test-support"))]
-        RemoteConnectionIdentity::Mock { id } => (None, format!("mock-{id}")),
-    };
-    match user {
-        Some(user) => format!("{user}@{host}"),
-        None => host,
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use remote::{RemoteConnectionOptions, SshConnectionOptions};
 
     #[test]
     fn accepts_ancestor_or_equal() {
@@ -686,21 +640,6 @@ mod tests {
     }
 
     #[test]
-    fn rejects_rooted_tilde_suffix() {
-        let home = Path::new(r"C:\Users\me");
-        let project = Path::new(r"C:\Users\me\dev\project");
-        let style = PathStyle::Windows;
-
-        assert!(validate_trust_scope(r"~/C:\", project, Some(home), style).is_err());
-        assert!(validate_trust_scope(r"~\C:\Users\me\dev", project, Some(home), style).is_err());
-        assert!(validate_trust_scope(r"~C:\Users\me\dev", project, Some(home), style).is_err());
-        assert_eq!(
-            validate_trust_scope(r"~/dev", project, Some(home), style).unwrap(),
-            PathBuf::from(r"C:\Users\me\dev")
-        );
-    }
-
-    #[test]
     fn expands_leading_tilde() {
         let home = Path::new("/Users/me");
         let project = Path::new("/Users/me/dev/wt/t1");
@@ -713,32 +652,5 @@ mod tests {
             validate_trust_scope("~", project, Some(home), style).unwrap(),
             PathBuf::from("/Users/me"),
         );
-    }
-
-    #[test]
-    fn remote_host_label_matches_ssh_connection_string() {
-        for (host, username, port) in [
-            ("server", Some("user"), Some(2222)),
-            ("server", Some("user"), None),
-            ("server", None, Some(2222)),
-            ("server", None, None),
-            ("::1", Some("user"), Some(2222)),
-            ("::1", None, None),
-            ("127.0.0.1", None, Some(2222)),
-        ] {
-            let options = RemoteConnectionOptions::Ssh(SshConnectionOptions {
-                host: host.into(),
-                username: username.map(String::from),
-                port,
-                ..SshConnectionOptions::default()
-            });
-            let RemoteConnectionOptions::Ssh(ssh_options) = &options else {
-                unreachable!();
-            };
-            assert_eq!(
-                remote_host_label(&options.identity()),
-                ssh_options.connection_string(),
-            );
-        }
     }
 }

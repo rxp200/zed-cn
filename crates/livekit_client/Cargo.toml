@@ -20,6 +20,7 @@ name = "test_app"
 test-support = ["collections/test-support", "gpui/test-support", "livekit_api/test-support", "dep:nanoid", "dep:postage"]
 
 [dependencies]
+i18n.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true
 audio.workspace = true
@@ -40,6 +41,7 @@ serde.workspace = true
 serde_urlencoded.workspace = true
 settings.workspace = true
 smallvec.workspace = true
+ui.workspace = true
 util.workspace = true
 
 [target.'cfg(any(all(target_os = "windows", target_env = "gnu"), target_os = "freebsd"))'.dependencies]
@@ -58,9 +60,6 @@ webrtc-sys.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "windows"))'.dependencies]
 scap.workspace = true
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-ui.workspace = true
-
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-foundation = { workspace = true, features = ["CFDictionary", "CFNumber"] }
 objc2-core-video = { workspace = true, features = ["CVBase", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVPixelBufferPool", "CVReturn"] }
@@ -75,3 +74,9 @@ nanoid.workspace = true
 postage = { workspace = true, features = ["futures-traits", "logging"] }
 simplelog.workspace = true
 
+[build-dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+
+[package.metadata.cargo-shear]
+ignored = ["serde_json"]

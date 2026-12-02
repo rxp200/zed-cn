@@ -1,12 +1,11 @@
 use editor::{Editor, EditorElement, EditorStyle, MultiBufferOffset, ToOffset};
-use gpui::{
-    Action, App, ClickEvent, Context, Entity, FocusHandle, Hsla, IntoElement, TextStyle, Window,
-};
+use gpui::{Action, App, Entity, FocusHandle, Hsla, IntoElement, TextStyle};
 use settings::Settings;
 use theme_settings::ThemeSettings;
 use ui::{IconButton, IconButtonShape};
 use ui::{Tooltip, prelude::*};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum HistoryNavigationDirection {
     Previous,
     Next,
@@ -39,30 +38,28 @@ pub(super) enum ActionButtonState {
     Toggled,
 }
 
-pub(super) fn render_local_action_button<T: 'static, A: Action>(
+pub(super) fn render_action_button(
     id_prefix: &'static str,
     icon: ui::IconName,
     button_state: Option<ActionButtonState>,
     tooltip: &'static str,
-    action: &'static A,
+    action: &'static dyn Action,
     focus_handle: FocusHandle,
-    cx: &Context<T>,
-    handler: fn(&mut T, &A, &mut Window, &mut Context<T>),
 ) -> impl IntoElement {
     IconButton::new(
         SharedString::from(format!("{id_prefix}-{}", action.name())),
         icon,
     )
     .shape(IconButtonShape::Square)
-    .on_click(cx.listener({
+    .on_click({
         let focus_handle = focus_handle.clone();
-        move |this, _: &ClickEvent, window, cx| {
+        move |_, window, cx| {
             if !focus_handle.is_focused(window) {
                 window.focus(&focus_handle, cx);
             }
-            handler(this, action, window, cx);
+            window.dispatch_action(action.boxed_clone(), cx);
         }
-    }))
+    })
     .tooltip(move |_window, cx| Tooltip::for_action_in(tooltip, action, &focus_handle, cx))
     .when_some(button_state, |this, state| match state {
         ActionButtonState::Toggled => this.toggle_state(true),
@@ -94,7 +91,7 @@ pub(crate) fn filter_search_results_input(
             .border_r_1()
             .border_color(cx.theme().colors().border)
             .bg(cx.theme().colors().text_accent.opacity(0.05))
-            .child(Label::new("Find in Results").color(Color::Muted)),
+            .child(Label::new(i18n::t!("a6526bddcb27fa0b")).color(Color::Muted)),
     )
 }
 

@@ -425,6 +425,14 @@ actions!(
 actions!(
     editor,
     [
+        /// 运行选中的代码；没有选区时保存并运行当前文件。
+        RunCode,
+        /// 运行选中的独立代码片段。
+        RunSelection,
+        /// 停止当前工作区中的代码运行器任务。
+        StopCode,
+        /// 保存并运行当前文件，自动选择语言运行工具。
+        RunFile,
         /// Accepts the full edit prediction.
         AcceptEditPrediction,
         /// Amends the editor text with hint's edit (if sent).
@@ -570,9 +578,6 @@ actions!(
         /// Folds all code blocks at indentation level 9.
         #[action(name = "FoldAtLevel_9")]
         FoldAtLevel9,
-        /// Folds all code blocks at the same indentation level of the current
-        /// line.
-        FoldAtCurrentIndentationLevel,
         /// Folds all function bodies in the editor.
         FoldFunctionBodies,
         /// Folds the current code block and all its children.
@@ -815,6 +820,10 @@ actions!(
         SelectToEndOfLargerSyntaxNode,
         /// Selects the next larger syntax node.
         SelectLargerSyntaxNode,
+        /// Selects the contents of the innermost bracket pair containing the cursor.
+        ExpandBracketSelection,
+        /// Restores the selection replaced by the last bracket selection expansion.
+        UndoBracketSelection,
         /// Selects the next syntax node sibling.
         SelectNextSyntaxNode,
         /// Selects the previous syntax node sibling.
@@ -946,6 +955,15 @@ actions!(
         ToggleSoftWrap,
         /// Toggles the tab bar display.
         ToggleTabBar,
+        /// Generates a syntax-level explanation for the selected code and adds
+        /// a line-end control that opens the explanation in a modal.
+        DeepExplainSelection,
+        /// Sends the question currently typed in the deep code explanation dialog.
+        SendDeepExplanationFollowUp,
+        /// Translates the selected text, or the word under the cursor when
+        /// nothing is selected, using the model configured under
+        /// `hover_translation` in settings.
+        TranslateSelection,
         /// Transposes characters around cursor.
         Transpose,
         /// Undoes the last edit.

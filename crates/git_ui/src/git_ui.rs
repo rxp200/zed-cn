@@ -8,7 +8,7 @@ mod blame_ui;
 pub mod clone;
 
 use git::{
-    Oid, normalize_branch_name,
+    Oid,
     repository::{Branch, CommitDetails, Upstream, UpstreamTracking, UpstreamTrackingStatus},
     status::{FileStatus, StatusCode, UnmergedStatus, UnmergedStatusCode},
 };
@@ -38,6 +38,7 @@ use crate::{
 
 pub mod branch_diff;
 pub mod branch_picker;
+pub mod branch_tree;
 mod commit_context_menu;
 mod commit_modal;
 pub mod commit_tooltip;
@@ -45,14 +46,15 @@ pub mod commit_view;
 mod conflict_view;
 mod diff_multibuffer;
 pub mod git_graph;
+pub mod git_history_panel;
 pub mod git_panel;
 mod git_panel_settings;
 pub mod git_picker;
 mod git_runtime_diagnostics;
-mod git_timestamp;
 pub mod multi_diff_view;
 pub mod picker_prompt;
 pub mod project_diff;
+pub mod push_preview;
 pub(crate) mod remote_output;
 pub mod repository_selector;
 pub mod solo_diff_view;
@@ -115,8 +117,10 @@ pub fn init(cx: &mut App) {
         branch_diff::BranchDiff::register(workspace, cx);
         CommitModal::register(workspace);
         git_panel::register(workspace);
+        git_history_panel::register(workspace);
         repository_selector::register(workspace);
         git_picker::register(workspace);
+        git_ui_core::worktree_import::start_worktree_discovery(workspace, cx);
 
         workspace.register_action(
             |workspace, action: &zed_actions::CreateWorktree, window, cx| {
@@ -129,6 +133,16 @@ pub fn init(cx: &mut App) {
             |workspace, action: &zed_actions::SwitchWorktree, window, cx| {
                 git_ui_core::worktree_service::handle_switch_worktree(
                     workspace, action, window, None, cx,
+                );
+            },
+        );
+        workspace.register_action(
+            |workspace, action: &zed_actions::ImportWorktree, window, cx| {
+                git_ui_core::worktree_import::handle_import_worktree(
+                    workspace,
+                    action.path.clone(),
+                    window,
+                    cx,
                 );
             },
         );
@@ -154,11 +168,8 @@ pub fn init(cx: &mut App) {
                 let is_remote = !workspace.project().read(cx).is_local();
 
                 if is_remote {
-                    let connection_options = workspace
-                        .project()
-                        .read(cx)
-                        .remote_connection_options(cx)
-                        .cloned();
+                    let connection_options =
+                        workspace.project().read(cx).remote_connection_options(cx);
                     let app_state = workspace.app_state().clone();
                     let workspace_handle = workspace.weak_handle();
                     cx.spawn_in(window, async move |_, cx| {
@@ -220,6 +231,9 @@ pub fn init(cx: &mut App) {
                 panel.update(cx, |panel, cx| {
                     panel.push(false, false, window, cx);
                 });
+            });
+            workspace.register_action(|workspace, _: &git::PreviewPush, window, cx| {
+                crate::push_preview::PushPreview::deploy(workspace, window, cx);
             });
             workspace.register_action(|workspace, _: &git::PushTo, window, cx| {
                 let Some(panel) = workspace.panel::<git_panel::GitPanel>(cx) else {
@@ -453,7 +467,6 @@ struct RenameBranchModal {
     current_branch: SharedString,
     editor: Entity<Editor>,
     repo: Entity<Repository>,
-    _editor_subscription: Subscription,
 }
 
 impl RenameBranchModal {
@@ -468,16 +481,10 @@ impl RenameBranchModal {
             editor.set_text(current_branch.clone(), window, cx);
             editor
         });
-        let editor_subscription = cx.subscribe(&editor, |_, _, event, cx| {
-            if let editor::EditorEvent::BufferEdited = event {
-                cx.notify();
-            }
-        });
         Self {
             current_branch: current_branch.into(),
             editor,
             repo,
-            _editor_subscription: editor_subscription,
         }
     }
 
@@ -486,7 +493,7 @@ impl RenameBranchModal {
     }
 
     fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
-        let new_name = normalize_branch_name(&self.editor.read(cx).text(cx));
+        let new_name = self.editor.read(cx).text(cx);
         if new_name.is_empty() || new_name == self.current_branch.as_ref() {
             cx.emit(DismissEvent);
             return;
@@ -521,7 +528,6 @@ impl Focusable for RenameBranchModal {
 
 impl Render for RenameBranchModal {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let new_name = normalize_branch_name(&self.editor.read(cx).text(cx));
         v_flex()
             .key_context("RenameBranchModal")
             .on_action(cx.listener(Self::cancel))
@@ -541,21 +547,7 @@ impl Render for RenameBranchModal {
                             .size(HeadlineSize::XSmall),
                     ),
             )
-            .child(
-                v_flex()
-                    .px_3()
-                    .pb_3()
-                    .w_full()
-                    .gap_2()
-                    .child(self.editor.clone())
-                    .child(
-                        Label::new(new_name)
-                            .size(LabelSize::Small)
-                            .color(Color::Muted)
-                            .single_line()
-                            .truncate(),
-                    ),
-            )
+            .child(div().px_3().pb_3().w_full().child(self.editor.clone()))
     }
 }
 
@@ -756,7 +748,7 @@ impl RefPickerModal {
     ) -> Self {
         let editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Enter git ref...", window, cx);
+            editor.set_placeholder_text(i18n::t!("398c4265c44044ac"), window, cx);
             editor
         });
 
@@ -849,7 +841,8 @@ impl RefPickerModal {
                                 details.sha.to_string(),
                                 repo.downgrade(),
                                 workspace.weak_handle(),
-                                Default::default(),
+                                None,
+                                None,
                                 window,
                                 cx,
                             );
@@ -940,7 +933,7 @@ impl Render for RefPickerModal {
                     .w_full()
                     .gap_1p5()
                     .child(Icon::new(IconName::Hash).size(IconSize::XSmall))
-                    .child(Headline::new("View Commit").size(HeadlineSize::XSmall)),
+                    .child(Headline::new(i18n::t!("f9241c1ae340b651")).size(HeadlineSize::XSmall)),
             )
             .child(div().px_3().w_full().child(self.editor.clone()))
             .when_some(commit_preview, |el, preview| {
@@ -1227,14 +1220,15 @@ mod remote_button {
                         .when_some(keybinding_target.clone(), |el, keybinding_target| {
                             el.context(keybinding_target)
                         })
-                        .action("Fetch", git::Fetch.boxed_clone())
-                        .action("Fetch From", git::FetchFrom.boxed_clone())
-                        .action("Pull", git::Pull.boxed_clone())
-                        .action("Pull (Rebase)", git::PullRebase.boxed_clone())
+                        .action(i18n::t!("3025ba82c94c2575"), git::Fetch.boxed_clone())
+                        .action(i18n::t!("9076ee6c0bccb050"), git::FetchFrom.boxed_clone())
+                        .action(i18n::t!("b4588d032129f61b"), git::Pull.boxed_clone())
+                        .action(i18n::t!("98fd095c4dd942bb"), git::PullRebase.boxed_clone())
                         .separator()
-                        .action("Push", git::Push.boxed_clone())
-                        .action("Push To", git::PushTo.boxed_clone())
-                        .action("Force Push", git::ForcePush.boxed_clone())
+                        .action(i18n::t!("a33e65aa3a764f25"), git::PreviewPush.boxed_clone())
+                        .action(i18n::t!("c757c9cc2dfaf9d5"), git::Push.boxed_clone())
+                        .action(i18n::t!("f445565918f4dd5e"), git::PushTo.boxed_clone())
+                        .action(i18n::t!("cbb348f18bdea850"), git::ForcePush.boxed_clone())
                 }))
             })
             .anchor(Anchor::TopRight)
@@ -1445,7 +1439,7 @@ impl GitCloneModal {
     pub fn show(panel: Entity<GitPanel>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let repo_input = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
-            editor.set_placeholder_text("Enter repository URL…", window, cx);
+            editor.set_placeholder_text(i18n::t!("3cd1da214173427f"), window, cx);
             editor
         });
         let focus_handle = repo_input.focus_handle(cx);
@@ -1489,12 +1483,12 @@ impl Render for GitCloneModal {
                     .rounded_b_sm()
                     .bg(cx.theme().colors().editor_background)
                     .child(
-                        Label::new("Clone a repository from GitHub or other sources.")
+                        Label::new(i18n::t!("2048bf308be64dd2"))
                             .color(Color::Muted)
                             .size(LabelSize::Small),
                     )
                     .child(
-                        Button::new("learn-more", "Learn More")
+                        Button::new("learn-more", i18n::t!("ca66c2da6f5bf825"))
                             .label_size(LabelSize::Small)
                             .end_icon(Icon::new(IconName::ArrowUpRight).size(IconSize::XSmall))
                             .on_click(|_, _, cx| {
@@ -1690,6 +1684,8 @@ mod view_commit_tests {
                 commit_context_menu::CommitContextMenuData {
                     sha: selected_commit,
                     tag_names: Vec::new(),
+                    author_name: None,
+                    author_email: None,
                 },
                 commit_context_menu::CommitContextMenuSource::GitPanel,
                 None,

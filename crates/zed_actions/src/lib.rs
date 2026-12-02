@@ -345,6 +345,14 @@ pub struct OpenWorktreeInNewWindow {
     pub path: PathBuf,
 }
 
+/// Imports an existing worktree into the project that is already open.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Action)]
+#[action(namespace = git)]
+#[serde(deny_unknown_fields)]
+pub struct ImportWorktree {
+    pub path: PathBuf,
+}
+
 pub mod git {
     use gpui::actions;
 
@@ -591,8 +599,6 @@ pub mod agent {
             /// Toggles the language model selector dropdown.
             #[action(deprecated_aliases = ["assistant::ToggleModelSelector", "assistant2::ToggleModelSelector"])]
             ToggleModelSelector,
-            /// Cycles through favorited models in the ACP model selector.
-            CycleFavoriteModels,
             /// Triggers re-authentication on Gemini
             ReauthenticateAgent,
             /// Logs out of the current external agent
@@ -919,6 +925,20 @@ pub mod preview {
                 OpenPreview,
                 /// Opens an SVG preview in a split pane.
                 OpenPreviewToTheSide,
+            ]
+        );
+    }
+
+    pub mod web {
+        use gpui::actions;
+
+        actions!(
+            web,
+            [
+                /// Opens the current HTML file in a live browser preview.
+                OpenPreview,
+                /// Stops the live browser preview for the current workspace.
+                StopPreview,
             ]
         );
     }

@@ -17,14 +17,13 @@ pub use v2::AcpV2Connection;
 
 use acp_thread::{AcpThread, AuthRequired, ElicitationStore, LoadError};
 use action_log::ActionLog;
-use agent_client_protocol::{
-    Agent, Client, HandleDispatchFrom, Handled, JsonRpcMessage, JsonRpcResponse, Protocol,
-    Responder, UntypedMessage,
-    v2::{Builder as V2Builder, ConnectionTo as V2ConnectionTo, Responder as V2Responder},
+use agent_client_protocol::schema::{
+    v1::{self as acp, ErrorCode},
+    v2 as acp_v2,
 };
 use agent_client_protocol::{
-    v1::schema::{self as acp, ErrorCode},
-    v2::schema as acp_v2,
+    Agent, Client, HandleDispatchFrom, Handled, JsonRpcMessage, JsonRpcResponse, Responder,
+    UntypedMessage, V2Builder, V2ConnectionTo,
 };
 use anyhow::{Context as _, Result, anyhow};
 use collections::{HashMap, HashSet};
@@ -213,23 +212,30 @@ fn initialization_error(error: anyhow::Error, debug_log: &AcpDebugLog) -> anyhow
 
 /// Helper for flattening the nested `Result` shapes that come out of
 /// `entity.update(cx, |_, cx| fallible_op(cx))` into a single `Result<T,
-/// agent_client_protocol::Error>`.
+/// acp::Error>`.
 ///
-/// `anyhow::Error` values get converted via `agent_client_protocol::Error::from`, which
-/// downcasts an `agent_client_protocol::Error` back out of `anyhow` when present, so typed
+/// `anyhow::Error` values get converted via `acp::Error::from`, which
+/// downcasts an `acp::Error` back out of `anyhow` when present, so typed
 /// errors like auth-required survive the trip.
 trait FlattenAcpResult<T> {
-    fn flatten_acp(self) -> Result<T, agent_client_protocol::Error>;
+    fn flatten_acp(self) -> Result<T, acp::Error>;
 }
 
-impl<T, E> FlattenAcpResult<T> for Result<Result<T, E>, anyhow::Error>
-where
-    E: Into<agent_client_protocol::Error>,
-{
-    fn flatten_acp(self) -> Result<T, agent_client_protocol::Error> {
+impl<T> FlattenAcpResult<T> for Result<Result<T, anyhow::Error>, anyhow::Error> {
+    fn flatten_acp(self) -> Result<T, acp::Error> {
         match self {
             Ok(Ok(value)) => Ok(value),
             Ok(Err(err)) => Err(err.into()),
+            Err(err) => Err(err.into()),
+        }
+    }
+}
+
+impl<T> FlattenAcpResult<T> for Result<Result<T, acp::Error>, anyhow::Error> {
+    fn flatten_acp(self) -> Result<T, acp::Error> {
+        match self {
+            Ok(Ok(value)) => Ok(value),
+            Ok(Err(err)) => Err(err),
             Err(err) => Err(err.into()),
         }
     }
@@ -248,8 +254,8 @@ struct ClientContext {
     accepts_subagent_updates: bool,
 }
 
-fn dispatch_queue_closed_error() -> agent_client_protocol::Error {
-    agent_client_protocol::Error::internal_error().data("ACP foreground dispatch queue closed")
+fn dispatch_queue_closed_error() -> acp::Error {
+    acp::Error::internal_error().data("ACP foreground dispatch queue closed")
 }
 
 /// Work items sent from `Send` handler closures to the `!Send` foreground thread.
@@ -318,7 +324,7 @@ impl ForegroundWorkItem for ClientDisconnectWork {
 
 async fn settle_after_disconnect(
     dispatch_tx: mpsc::UnboundedSender<ForegroundWork>,
-) -> Result<(), agent_client_protocol::Error> {
+) -> Result<(), acp::Error> {
     let (acknowledgment, received) = futures::channel::oneshot::channel();
     let work: ForegroundWork = Box::new(ClientDisconnectWork { acknowledgment });
     if let Err(error) = dispatch_tx.unbounded_send(work) {
@@ -341,22 +347,20 @@ async fn drain_foreground_queue(dispatch_tx: &mpsc::UnboundedSender<ForegroundWo
         .context("ACP foreground dispatch queue closed")
 }
 
-struct RequestForegroundWork<Req, Res, P>
+struct RequestForegroundWork<Req, Res>
 where
     Req: Send + 'static,
     Res: JsonRpcResponse + Send + 'static,
-    P: Protocol,
 {
     request: Req,
-    responder: Responder<Res, P>,
-    handler: fn(Req, Responder<Res, P>, &mut AsyncApp, &ClientContext),
+    responder: Responder<Res>,
+    handler: fn(Req, Responder<Res>, &mut AsyncApp, &ClientContext),
 }
 
-impl<Req, Res, P> ForegroundWorkItem for RequestForegroundWork<Req, Res, P>
+impl<Req, Res> ForegroundWorkItem for RequestForegroundWork<Req, Res>
 where
     Req: Send + 'static,
     Res: JsonRpcResponse + Send + 'static,
-    P: Protocol,
 {
     fn run(self: Box<Self>, cx: &mut AsyncApp, ctx: &ClientContext) {
         let Self {
@@ -401,15 +405,14 @@ where
     }
 }
 
-fn enqueue_request<Req, Res, P>(
+fn enqueue_request<Req, Res>(
     dispatch_tx: &mpsc::UnboundedSender<ForegroundWork>,
     request: Req,
-    responder: Responder<Res, P>,
-    handler: fn(Req, Responder<Res, P>, &mut AsyncApp, &ClientContext),
+    responder: Responder<Res>,
+    handler: fn(Req, Responder<Res>, &mut AsyncApp, &ClientContext),
 ) where
     Req: Send + 'static,
     Res: JsonRpcResponse + Send + 'static,
-    P: Protocol,
 {
     let work: ForegroundWork = Box::new(RequestForegroundWork {
         request,
@@ -455,37 +458,8 @@ impl ConfigOptions {
     }
 }
 
-struct ReadOnlyConfigOptions(ConfigOptions);
-
-impl acp_thread::AgentSessionConfigOptions for ReadOnlyConfigOptions {
-    fn config_options(&self) -> Vec<acp_v2::SessionConfigOption> {
-        self.0.config_options.borrow().clone()
-    }
-
-    fn is_read_only(&self) -> bool {
-        true
-    }
-
-    fn set_config_option(
-        &self,
-        _config_id: acp_v2::SessionConfigId,
-        _value: acp_v2::SessionConfigOptionValue,
-        _cx: &mut App,
-    ) -> Task<Result<Vec<acp_v2::SessionConfigOption>>> {
-        Task::ready(Err(anyhow!("Subagent configuration is read-only")))
-    }
-
-    fn watch(&self, _cx: &mut App) -> Option<watch::Receiver<()>> {
-        Some(self.0.rx.clone())
-    }
-}
-
 pub struct AcpSession {
     thread: WeakEntity<AcpThread>,
-    /// Whether a parent announced this session as its ACP subagent. This mirrors the
-    /// thread's subagent association, so the connection can refuse a subagent's
-    /// mutations even while its thread is being updated.
-    is_subagent: bool,
     suppress_abort_err: bool,
     session_modes: Option<Rc<RefCell<acp::SessionModeState>>>,
     config_options: Option<ConfigOptions>,
@@ -725,15 +699,7 @@ fn is_disconnect_error(error: &anyhow::Error) -> bool {
         })
 }
 
-/// Agents report `-32002` for a session that is already gone, which `session/close` and
-/// `session/delete` treat as success.
-fn is_resource_not_found(error: &anyhow::Error) -> bool {
-    error
-        .downcast_ref::<agent_client_protocol::Error>()
-        .is_some_and(|error| error.code == agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND)
-}
-
-fn map_acp_error(err: agent_client_protocol::Error) -> anyhow::Error {
+fn map_acp_error(err: acp::Error) -> anyhow::Error {
     let error = anyhow!(err);
     match AuthRequired::from_error(&error) {
         Some(auth_required) => error.context(auth_required),
@@ -744,12 +710,12 @@ fn map_acp_error(err: agent_client_protocol::Error) -> anyhow::Error {
 fn session_thread(
     ctx: &ClientContext,
     session_id: &acp_v2::SessionId,
-) -> Result<WeakEntity<AcpThread>, agent_client_protocol::Error> {
+) -> Result<WeakEntity<AcpThread>, acp::Error> {
     let sessions = ctx.sessions.borrow();
     sessions
         .get(session_id)
         .map(|session| session.thread.clone())
-        .ok_or_else(|| acp_v2::Error::session_not_found(session_id.clone()).into())
+        .ok_or_else(|| acp::Error::internal_error().data(format!("unknown session: {session_id}")))
 }
 
 fn route_v2_session_notification(
@@ -805,12 +771,9 @@ fn apply_subagent_update(
 ) -> Result<Entity<AcpThread>> {
     let parent_session_id = parent.read(cx).session_id().clone();
     let session_id = update.session_id.clone();
-    let parent_work_dirs = parent.read(cx).work_dirs().cloned();
     if let Some(subagent) = parent.read(cx).subagent(&session_id).cloned() {
         subagent.update(cx, |subagent, cx| {
-            subagent.update_subagent_association(update, cx)?;
-            subagent.inherit_subagent_work_dirs(parent_work_dirs.as_ref(), cx);
-            anyhow::Ok(())
+            subagent.update_subagent_association(update, cx)
         })?;
         return Ok(subagent);
     }
@@ -846,9 +809,7 @@ fn apply_subagent_update(
         .agent_owned()
     });
     subagent.update(cx, |subagent, cx| {
-        subagent.update_subagent_association(update, cx)?;
-        subagent.inherit_subagent_work_dirs(parent_work_dirs.as_ref(), cx);
-        anyhow::Ok(())
+        subagent.update_subagent_association(update, cx)
     })?;
     // Unlike a session Zed opened, releasing a subagent must not close it: the agent
     // releases subagents when their parent closes.
@@ -873,10 +834,9 @@ fn apply_subagent_update(
         session_id,
         AcpSession {
             thread: subagent.downgrade(),
-            is_subagent: true,
             suppress_abort_err: false,
             session_modes: None,
-            config_options: Some(ConfigOptions::new(Rc::new(RefCell::new(Vec::new())))),
+            config_options: None,
             default_config_task: None,
             _release_subscription: release_subscription,
         },
@@ -950,11 +910,7 @@ fn handle_v2_session_notification(
         .log_err();
 }
 
-fn respond_err<T: JsonRpcResponse, P: Protocol>(
-    responder: Responder<T, P>,
-    err: impl Into<agent_client_protocol::Error>,
-) {
-    let err = err.into();
+fn respond_err<T: JsonRpcResponse>(responder: Responder<T>, err: acp::Error) {
     // Log the actual error we're returning — otherwise agents that hit an
     // error path (e.g. unknown session) would see only the generic internal
     // error returned over the wire with no trace of why on the client side.
@@ -965,10 +921,7 @@ fn respond_err<T: JsonRpcResponse, P: Protocol>(
     responder.respond_with_error(err).log_err();
 }
 
-fn respond_result<T: JsonRpcResponse, P: Protocol>(
-    responder: Responder<T, P>,
-    result: Result<T, agent_client_protocol::Error>,
-) {
+fn respond_result<T: JsonRpcResponse>(responder: Responder<T>, result: Result<T, acp::Error>) {
     match result {
         Ok(response) => {
             responder.respond(response).log_err();
@@ -979,13 +932,13 @@ fn respond_result<T: JsonRpcResponse, P: Protocol>(
 
 fn handle_v2_request_permission(
     request: acp_v2::RequestPermissionRequest,
-    responder: V2Responder<acp_v2::RequestPermissionResponse>,
+    responder: Responder<acp_v2::RequestPermissionResponse>,
     cx: &mut AsyncApp,
     context: &ClientContext,
 ) {
     let cancellation = responder.cancellation();
     if cancellation.is_cancelled() {
-        return respond_err(responder, agent_client_protocol::Error::request_cancelled());
+        return respond_err(responder, acp::Error::request_cancelled());
     }
     let thread = match session_thread(context, &request.session_id) {
         Ok(thread) => thread,
@@ -993,9 +946,9 @@ fn handle_v2_request_permission(
     };
     let (request_id, task) = match thread
         .update(cx, |thread, cx| {
-            thread.request_permission(request, cx).map_err(|error| {
-                agent_client_protocol::Error::invalid_params().data(error.to_string())
-            })
+            thread
+                .request_permission(request, cx)
+                .map_err(|error| acp::Error::invalid_params().data(error.to_string()))
         })
         .flatten_acp()
     {
@@ -1027,15 +980,15 @@ fn handle_v2_request_permission(
     .detach();
 }
 
-fn handle_v2_create_elicitation<P: Protocol>(
+fn handle_v2_create_elicitation(
     args: acp_v2::CreateElicitationRequest,
-    responder: Responder<acp_v2::CreateElicitationResponse, P>,
+    responder: Responder<acp_v2::CreateElicitationResponse>,
     cx: &mut AsyncApp,
     ctx: &ClientContext,
 ) {
     let cancellation = responder.cancellation();
     if cancellation.is_cancelled() {
-        return respond_err(responder, agent_client_protocol::Error::request_cancelled());
+        return respond_err(responder, acp::Error::request_cancelled());
     }
     match args.scope() {
         acp_v2::ElicitationScope::Session(scope) => {
@@ -1048,7 +1001,7 @@ fn handle_v2_create_elicitation<P: Protocol>(
                 .update(cx, |thread, cx| {
                     thread
                         .request_elicitation_with_id(args, cx)
-                        .map_err(agent_client_protocol::Error::from)
+                        .map_err(acp_thread::elicitation::error_to_v1)
                 })
                 .flatten_acp()
             {
@@ -1057,7 +1010,7 @@ fn handle_v2_create_elicitation<P: Protocol>(
             };
 
             cx.spawn(async move |cx| {
-                let result: Result<_, agent_client_protocol::Error> = cancellation
+                let result: Result<_, acp::Error> = cancellation
                     .run_until_cancelled(async { Ok(task.await) })
                     .await;
 
@@ -1085,7 +1038,7 @@ fn handle_v2_create_elicitation<P: Protocol>(
             {
                 return respond_err(
                     responder,
-                    agent_client_protocol::Error::invalid_params()
+                    acp::Error::invalid_params()
                         .data("Elicitation parent request is not owned by an active caller"),
                 );
             }
@@ -1093,7 +1046,7 @@ fn handle_v2_create_elicitation<P: Protocol>(
             let (elicitation_id, task) = match store.update(cx, |store, cx| {
                 store
                     .request_elicitation_with_id(args, cx)
-                    .map_err(agent_client_protocol::Error::from)
+                    .map_err(acp_thread::elicitation::error_to_v1)
             }) {
                 Ok(task) => task,
                 Err(e) => return respond_err(responder, e),
@@ -1101,7 +1054,7 @@ fn handle_v2_create_elicitation<P: Protocol>(
             let store = store.downgrade();
 
             cx.spawn(async move |cx| {
-                let result: Result<_, agent_client_protocol::Error> = cancellation
+                let result: Result<_, acp::Error> = cancellation
                     .run_until_cancelled(async { Ok(task.await) })
                     .await;
 
@@ -1126,7 +1079,7 @@ fn handle_v2_create_elicitation<P: Protocol>(
         _ => {
             respond_err(
                 responder,
-                agent_client_protocol::Error::invalid_params().data("unknown elicitation scope"),
+                acp::Error::invalid_params().data("unknown elicitation scope"),
             );
         }
     }
@@ -1158,34 +1111,31 @@ fn handle_v2_complete_elicitation(
     })
 }
 
-#[cfg(test)]
-fn set_acp_beta(enabled: bool, cx: &mut App) {
-    use gpui::UpdateGlobal as _;
-
-    cx.update_flags(
-        false,
-        if enabled {
-            vec!["acp-beta".into()]
-        } else {
-            vec![]
-        },
-    );
-    settings::SettingsStore::update_global(cx, |store, cx| {
-        store.update_user_settings(cx, |settings| {
-            settings
-                .feature_flags
-                .get_or_insert_default()
-                .insert("acp-beta".into(), if enabled { "on" } else { "off" }.into());
-        });
-    });
-    assert_eq!(cx.has_flag::<AcpBetaFeatureFlag>(), enabled);
-}
-
 #[cfg(all(test, unix))]
 mod selection_tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, UpdateGlobal as _};
     use serde_json::json;
+
+    fn set_beta(enabled: bool, cx: &mut App) {
+        cx.update_flags(
+            false,
+            if enabled {
+                vec!["acp-beta".into()]
+            } else {
+                vec![]
+            },
+        );
+        settings::SettingsStore::update_global(cx, |store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings
+                    .feature_flags
+                    .get_or_insert_default()
+                    .insert("acp-beta".into(), if enabled { "on" } else { "off" }.into());
+            });
+        });
+        assert_eq!(cx.has_flag::<AcpBetaFeatureFlag>(), enabled);
+    }
 
     #[gpui::test]
     async fn beta_selection_uses_fresh_v1_fallback_only_for_version_mismatch(
@@ -1265,7 +1215,7 @@ mod selection_tests {
             (true, "", true, None, "2"),
         ] {
             cx.update(|cx| {
-                set_acp_beta(beta, cx);
+                set_beta(beta, cx);
             });
             let trace = directory.path().join("connections");
             std::fs::write(&trace, "").expect("clear trace");
@@ -1329,7 +1279,7 @@ done
                     connection.clone().downcast::<AcpV2Connection>().is_some(),
                     v2
                 );
-                cx.update(|cx| set_acp_beta(false, cx));
+                cx.update(|cx| set_beta(false, cx));
                 assert_eq!(
                     connection.clone().downcast::<AcpV2Connection>().is_some(),
                     v2
@@ -1436,7 +1386,7 @@ done
             (true, true, true),
             (true, false, false),
         ] {
-            cx.update(|cx| set_acp_beta(beta, cx));
+            cx.update(|cx| set_beta(beta, cx));
             let command = AgentServerCommand {
                 path: "npx".into(),
                 args: vec![

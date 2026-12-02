@@ -7,8 +7,6 @@ pub mod archive;
 pub mod command;
 #[cfg(not(target_family = "wasm"))]
 pub mod fs;
-#[cfg(target_os = "linux")]
-pub mod libc_type;
 #[cfg(not(target_family = "wasm"))]
 pub mod process;
 #[cfg(not(target_family = "wasm"))]
@@ -17,6 +15,8 @@ pub mod shell;
 pub mod shell_builder;
 #[cfg(not(target_family = "wasm"))]
 pub mod shell_env;
+#[cfg(not(target_family = "wasm"))]
+pub mod ssh_proxy;
 
 pub mod disambiguate;
 pub mod markdown;
