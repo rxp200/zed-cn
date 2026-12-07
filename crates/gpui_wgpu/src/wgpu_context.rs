@@ -656,6 +656,7 @@ impl WgpuContext {
         let (device, queue, dual_source_blending, color_atlas_texture_format) =
             Self::create_device(adapter).await?;
         let error_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let out_of_memory_scope = device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
 
         let test_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -671,7 +672,8 @@ impl WgpuContext {
 
         surface.configure(&device, &test_config);
 
-        let error = error_scope.pop().await;
+        let out_of_memory_error = out_of_memory_scope.pop().await;
+        let error = error_scope.pop().await.or(out_of_memory_error);
         if let Some(e) = error {
             anyhow::bail!("surface configuration failed: {e}");
         }

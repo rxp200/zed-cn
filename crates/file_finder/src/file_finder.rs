@@ -2096,6 +2096,7 @@ impl PickerDelegate for FileFinderDelegate {
                 .store(false, atomic::Ordering::Release);
             Task::ready(())
         } else {
+            let path_style = self.project.read(cx).path_style(cx);
             let query = parse_file_search_query(raw_query);
             let path = query.path_position.path.clone();
 
@@ -2111,7 +2112,7 @@ impl PickerDelegate for FileFinderDelegate {
                     cx.background_executor().timer(SEARCH_DEBOUNCE).await;
                 }
                 let _ = maybe!(async move {
-                    let is_absolute_path = path.is_absolute();
+                    let is_absolute_path = path_style.is_absolute(&path);
                     let did_resolve_abs_path = is_absolute_path
                         && this
                             .update_in(cx, |this, window, cx| {

@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui::{DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement};
+use gpui::{DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, WeakEntity};
 use ui::{Tooltip, prelude::*};
 use workspace::{ToastAction, ToastView};
 use zed_actions::toast;
@@ -13,7 +13,7 @@ pub struct StatusToast {
     show_dismiss: bool,
     auto_dismiss: bool,
     dismiss_duration: std::time::Duration,
-    this_handle: Entity<Self>,
+    this_handle: WeakEntity<Self>,
     focus_handle: FocusHandle,
 }
 
@@ -34,7 +34,7 @@ impl StatusToast {
                     show_dismiss: false,
                     auto_dismiss: true,
                     dismiss_duration: std::time::Duration::from_secs(10),
-                    this_handle: cx.entity(),
+                    this_handle: cx.weak_entity(),
                     focus_handle,
                 },
                 cx,
@@ -66,9 +66,7 @@ impl StatusToast {
         self.action = Some(ToastAction::new(
             label.into(),
             Some(Rc::new(move |window, cx| {
-                this_handle.update(cx, |_, cx| {
-                    cx.emit(DismissEvent);
-                });
+                this_handle.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
                 f(window, cx);
             })),
         ));
@@ -125,9 +123,7 @@ impl Render for StatusToast {
                         .icon_color(Color::Muted)
                         .tooltip(Tooltip::text(i18n::t!("3fd47edce45b3603")))
                         .on_click(move |_click_event, _window, cx| {
-                            handle.update(cx, |_, cx| {
-                                cx.emit(DismissEvent);
-                            });
+                            handle.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
                         }),
                 )
             })
@@ -259,5 +255,20 @@ impl Component for StatusToast {
                 .vertical(),
             ])
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn test_status_toast_is_released(cx: &mut TestAppContext) {
+        let toast = cx.update(|cx| StatusToast::new("Toast", cx, |this, _| this));
+        let weak_toast = toast.downgrade();
+        drop(toast);
+        cx.run_until_parked();
+        assert!(weak_toast.upgrade().is_none());
     }
 }

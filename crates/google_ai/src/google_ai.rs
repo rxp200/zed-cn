@@ -527,7 +527,21 @@ pub struct GenerateContentCandidate {
 pub struct Content {
     #[serde(default)]
     pub parts: Vec<Part>,
+    #[serde(default = "default_model_role")]
     pub role: Role,
+}
+
+fn default_model_role() -> Role {
+    Role::Model
+}
+
+impl Default for Content {
+    fn default() -> Self {
+        Self {
+            parts: Vec::new(),
+            role: Role::Model,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]

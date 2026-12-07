@@ -1,6 +1,7 @@
 use std::{path::Path, sync::Arc};
 
-use gpui::{EventEmitter, FocusHandle, Focusable};
+use gpui::{Entity, EventEmitter, FocusHandle, Focusable};
+use project::{ProjectPath, Worktree};
 use ui::{
     App, Button, ButtonCommon, ButtonStyle, Clickable, Context, FluentBuilder, InteractiveElement,
     KeyBinding, Label, LabelCommon, LabelSize, ParentElement, Render, SharedString, Styled as _,
@@ -19,6 +20,7 @@ pub struct InvalidItemView {
     pub error: SharedString,
     is_local: bool,
     focus_handle: FocusHandle,
+    project_identity: Option<(Entity<Worktree>, ProjectPath)>,
 }
 
 impl InvalidItemView {
@@ -34,7 +36,18 @@ impl InvalidItemView {
             abs_path: Arc::from(abs_path),
             error: format!("{}", e.root_cause()).into(),
             focus_handle: cx.focus_handle(),
+            project_identity: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_project_path(
+        mut self,
+        worktree: Entity<Worktree>,
+        project_path: ProjectPath,
+    ) -> Self {
+        self.project_identity = Some((worktree, project_path));
+        self
     }
 }
 
@@ -64,6 +77,12 @@ impl Item for InvalidItemView {
         };
 
         SharedString::new(path.to_string_lossy())
+    }
+
+    fn active_project_path(&self, _: &App) -> Option<ProjectPath> {
+        self.project_identity
+            .as_ref()
+            .map(|(_, project_path)| project_path.clone())
     }
 }
 

@@ -1221,15 +1221,17 @@ impl HeadlessProject {
             after.len == metadata.len && after.mtime == metadata.mtime,
             "document changed while loading"
         );
-        let file = worktree.read_with(&cx, |worktree, _| proto::File {
-            worktree_id: request.worktree_id,
-            entry_id: worktree
-                .entry_for_path(&path)
-                .map(|entry| entry.id.to_proto()),
-            path: request.path.clone(),
-            mtime: Some(mtime),
-            is_deleted: false,
-            is_historic: false,
+        let file = worktree.read_with(&cx, |worktree, _| {
+            let entry = worktree.entry_for_path(&path);
+            proto::File {
+                worktree_id: request.worktree_id,
+                entry_id: entry.map(|entry| entry.id.to_proto()),
+                path: request.path.clone(),
+                mtime: Some(mtime),
+                is_deleted: false,
+                is_historic: false,
+                is_private: entry.is_some_and(|entry| entry.is_private),
+            }
         });
         log::debug!(
             "[open-debug] remote document chunk {:?} offset={} returned {} of {} bytes",
@@ -1306,15 +1308,17 @@ impl HeadlessProject {
             after.len == metadata.len && after.mtime == metadata.mtime,
             "file changed while downloading"
         );
-        let file = worktree.read_with(&cx, |worktree, _| proto::File {
-            worktree_id: request.worktree_id,
-            entry_id: worktree
-                .entry_for_path(&path)
-                .map(|entry| entry.id.to_proto()),
-            path: request.path.clone(),
-            mtime: Some(mtime),
-            is_deleted: false,
-            is_historic: false,
+        let file = worktree.read_with(&cx, |worktree, _| {
+            let entry = worktree.entry_for_path(&path);
+            proto::File {
+                worktree_id: request.worktree_id,
+                entry_id: entry.map(|entry| entry.id.to_proto()),
+                path: request.path.clone(),
+                mtime: Some(mtime),
+                is_deleted: false,
+                is_historic: false,
+                is_private: entry.is_some_and(|entry| entry.is_private),
+            }
         });
         Ok(proto::DownloadFileChunkResponse {
             file: Some(file),
