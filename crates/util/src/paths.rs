@@ -739,6 +739,55 @@ impl PathWithPosition {
     }
 }
 
+/// Parses a path containing a position (e.g. `path:line:column`)
+/// and returns its canonicalized string representation.
+///
+/// If a part of path doesn't exist, it will canonicalize the
+/// existing part and append the non-existing part.
+///
+/// This method must return an absolute path, as many zed
+/// crates assume absolute paths.
+pub fn parse_path_with_position(argument_str: &str) -> anyhow::Result<String> {
+    use anyhow::Context as _;
+
+    match Path::new(argument_str).canonicalize() {
+        Ok(existing_path) => Ok(PathWithPosition::from_path(existing_path)),
+        Err(_) => PathWithPosition::parse_str(argument_str).map_path(|mut path| {
+            let curdir = std::env::current_dir().context("retrieving current directory")?;
+            let mut children = Vec::new();
+            let root;
+            loop {
+                // canonicalize handles './', and '/'.
+                if let Ok(canonicalized) = std::fs::canonicalize(&path) {
+                    root = canonicalized;
+                    break;
+                }
+                // The comparison to `curdir` is just a shortcut
+                // since we know it is canonical. The other one
+                // is if `argument_str` is a string that starts
+                // with a name (e.g. "foo/bar").
+                if path == curdir || path == Path::new("") {
+                    root = curdir;
+                    break;
+                }
+                children.push(
+                    path.file_name()
+                        .with_context(|| format!("parsing as path with position {argument_str}"))?
+                        .to_owned(),
+                );
+                if !path.pop() {
+                    unreachable!("parsing as path with position {argument_str}");
+                }
+            }
+            Ok(children.iter().rev().fold(root, |mut path, child| {
+                path.push(child);
+                path
+            }))
+        }),
+    }
+    .map(|path_with_pos| path_with_pos.to_string(&|path| path.to_string_lossy().into_owned()))
+}
+
 #[derive(Clone)]
 pub struct PathMatcher {
     sources: Vec<(String, RelPathBuf, /*trailing separator*/ bool)>,
@@ -1038,6 +1087,16 @@ fn natural_sort_no_tiebreak(a: &str, b: &str) -> Ordering {
     }
 }
 
+fn compare_lowercase(a: &str, b: &str) -> Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        a.bytes()
+            .map(|byte| byte.to_ascii_lowercase())
+            .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
+    } else {
+        a.to_lowercase().cmp(&b.to_lowercase())
+    }
+}
+
 fn stem_and_extension(filename: &str) -> (Option<&str>, Option<&str>) {
     if filename.is_empty() {
         return (None, None);
@@ -1184,10 +1243,8 @@ pub fn compare_rel_paths_by(
                 if order == SortOrder::Extension {
                     // Directories have no extension and must take part in this comparison too,
                     // otherwise mixed mode would produce an inconsistent (non-transitive) ordering.
-                    let extension_ordering = a_ext
-                        .unwrap_or_default()
-                        .to_lowercase()
-                        .cmp(&b_ext.unwrap_or_default().to_lowercase());
+                    let extension_ordering =
+                        compare_lowercase(a_ext.unwrap_or_default(), b_ext.unwrap_or_default());
                     if !extension_ordering.is_eq() {
                         return extension_ordering;
                     }

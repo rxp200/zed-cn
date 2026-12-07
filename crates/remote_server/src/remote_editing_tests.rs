@@ -2018,6 +2018,111 @@ async fn test_remote_lsp(cx: &mut TestAppContext, server_cx: &mut TestAppContext
 }
 
 #[gpui::test]
+async fn test_remote_completions_with_concurrent_edit(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code/project"),
+        json!({ "lib.rs": "let x = foo.bar\n" }),
+    )
+    .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    let capabilities = lsp::ServerCapabilities {
+        completion_provider: Some(lsp::CompletionOptions::default()),
+        ..lsp::ServerCapabilities::default()
+    };
+    project.update(cx, |project, _| {
+        project.languages().add(rust_lang());
+        project.languages().register_fake_lsp_adapter(
+            "Rust",
+            FakeLspAdapter {
+                name: "rust-analyzer",
+                capabilities: capabilities.clone(),
+                ..FakeLspAdapter::default()
+            },
+        );
+    });
+    let mut fake_servers = server_cx.update(|cx| {
+        headless.read(cx).languages.register_fake_lsp_server(
+            LanguageServerName(SharedString::from("rust-analyzer")),
+            capabilities,
+            Some(Box::new(|fake_server| {
+                fake_server.set_request_handler::<lsp::request::Completion, _, _>(
+                    |params, _| async move {
+                        assert_eq!(
+                            params.text_document_position.position,
+                            lsp::Position::new(0, 8)
+                        );
+                        Ok(Some(CompletionResponse::Array(vec![
+                            lsp::CompletionItem {
+                                label: "boop".to_string(),
+                                text_edit: Some(lsp::CompletionTextEdit::Edit(lsp::TextEdit {
+                                    range: lsp::Range::new(
+                                        lsp::Position::new(0, 8),
+                                        lsp::Position::new(0, 8),
+                                    ),
+                                    new_text: "boop".to_string(),
+                                })),
+                                ..lsp::CompletionItem::default()
+                            },
+                            lsp::CompletionItem {
+                                label: "stale".to_string(),
+                                ..lsp::CompletionItem::default()
+                            },
+                        ])))
+                    },
+                );
+            })),
+        )
+    });
+    let worktree_id = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .expect("worktree should open")
+        .0
+        .read_with(cx, |worktree, _| worktree.id());
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_buffer_with_lsp((worktree_id, rel_path("lib.rs")), cx)
+        })
+        .await
+        .expect("buffer should open with LSP");
+    fake_servers.next().await.expect("LSP should start");
+    cx.run_until_parked();
+
+    let completions = project.update(cx, |project, cx| {
+        let completions = project.completions(
+            &buffer,
+            Point::new(0, 15),
+            CompletionContext {
+                trigger_kind: CompletionTriggerKind::INVOKED,
+                trigger_character: None,
+            },
+            cx,
+        );
+        // Edit the buffer before the spawned request task runs, invalidating the requested position.
+        buffer.update(cx, |buffer, cx| {
+            buffer.edit([(Point::new(0, 8)..Point::new(0, 15), "")], None, cx);
+        });
+        completions
+    });
+
+    let completions = completions.await.expect("completions should succeed");
+    assert_eq!(
+        completions
+            .into_iter()
+            .flat_map(|response| response.completions)
+            .map(|completion| completion.label.text)
+            .collect::<Vec<_>>(),
+        vec!["boop".to_string()]
+    );
+}
+
+#[gpui::test]
 async fn test_remote_completion_resolve_edit_ranges(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
@@ -2194,6 +2299,88 @@ async fn test_remote_completion_resolve_edit_ranges(
             assert_eq!(completion.new_text, expected_text);
         });
     }
+}
+
+#[gpui::test]
+async fn test_remote_completion_context(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/code/project"), json!({ "lib.rs": "a." }))
+        .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    let capabilities = lsp::ServerCapabilities {
+        completion_provider: Some(lsp::CompletionOptions {
+            trigger_characters: Some(vec![".".to_string()]),
+            ..lsp::CompletionOptions::default()
+        }),
+        ..lsp::ServerCapabilities::default()
+    };
+    project.update(cx, |project, _| {
+        project.languages().add(rust_lang());
+        project.languages().register_fake_lsp_adapter(
+            "Rust",
+            FakeLspAdapter {
+                name: "rust-analyzer",
+                capabilities: capabilities.clone(),
+                ..FakeLspAdapter::default()
+            },
+        );
+    });
+    let contexts = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut fake_servers = server_cx.update(|cx| {
+        headless.read(cx).languages.register_fake_lsp_server(
+            LanguageServerName(SharedString::from("rust-analyzer")),
+            capabilities,
+            Some(Box::new({
+                let contexts = contexts.clone();
+                move |fake_server| {
+                    let contexts = contexts.clone();
+                    fake_server.set_request_handler::<lsp::request::Completion, _, _>(
+                        move |params, _| {
+                            contexts.lock().unwrap().push(params.context);
+                            async move { Ok(None) }
+                        },
+                    );
+                }
+            })),
+        )
+    });
+    let worktree_id = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .expect("worktree should open")
+        .0
+        .read_with(cx, |worktree, _| worktree.id());
+    let (buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_buffer_with_lsp((worktree_id, rel_path("lib.rs")), cx)
+        })
+        .await
+        .expect("buffer should open with LSP");
+    fake_servers.next().await.expect("LSP should start");
+    cx.run_until_parked();
+
+    let trigger_character = |character: &str| CompletionContext {
+        trigger_kind: CompletionTriggerKind::TRIGGER_CHARACTER,
+        trigger_character: Some(character.to_string()),
+    };
+    for context in [trigger_character("."), trigger_character("!")] {
+        project
+            .update(cx, |project, cx| {
+                project.completions(&buffer, 2, context, cx)
+            })
+            .await
+            .expect("completions should load");
+    }
+    let invoked = CompletionContext {
+        trigger_kind: CompletionTriggerKind::INVOKED,
+        trigger_character: None,
+    };
+    assert_eq!(
+        *contexts.lock().unwrap(),
+        vec![Some(trigger_character(".")), Some(invoked)]
+    );
 }
 
 #[gpui::test]
@@ -3877,6 +4064,72 @@ async fn test_canceling_buffer_opening(cx: &mut TestAppContext, server_cx: &mut 
 }
 
 #[gpui::test]
+async fn test_removing_remote_worktree_keeps_remaining_repository_active(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "remaining": { ".git": {}, "file.txt": "remaining" },
+            "active": { ".git": {}, "file.txt": "active" },
+            "other": { ".git": {}, "file.txt": "other" },
+        }),
+    )
+    .await;
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let mut worktree_ids = HashMap::default();
+    for name in ["remaining", "active", "other"] {
+        let root = Path::new(path!("/code")).join(name);
+        let (worktree, _) = project
+            .update(cx, |project, cx| {
+                project.find_or_create_worktree(root, true, cx)
+            })
+            .await
+            .expect("open remote worktree");
+        worktree_ids.insert(name, worktree.read_with(cx, |worktree, _| worktree.id()));
+    }
+    cx.run_until_parked();
+
+    let git_store = project.read_with(cx, |project, _| project.git_store().clone());
+    let repository_for_name = |name: &str, cx: &mut TestAppContext| {
+        let root = Path::new(path!("/code")).join(name);
+        git_store.read_with(cx, |git_store, cx| {
+            git_store
+                .repositories()
+                .values()
+                .find(|repository| repository.read(cx).work_directory_abs_path.as_ref() == root)
+                .cloned()
+                .expect("remote repository is available")
+        })
+    };
+    let active_repository = repository_for_name("active", cx);
+    let remaining_repository = repository_for_name("remaining", cx);
+    active_repository.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+
+    for (name, expected_repository, expected_count) in [
+        ("other", Some(active_repository), 2),
+        ("active", Some(remaining_repository), 1),
+        ("remaining", None, 0),
+    ] {
+        let worktree_id = *worktree_ids.get(name).expect("remote worktree exists");
+        project.update(cx, |project, cx| project.remove_worktree(worktree_id, cx));
+        cx.run_until_parked();
+
+        git_store.read_with(cx, |git_store, _| {
+            assert_eq!(git_store.repositories().len(), expected_count);
+            assert_eq!(
+                git_store.active_repository(),
+                expected_repository,
+                "removing {name} should preserve a remaining active repository"
+            );
+        });
+    }
+}
+
+#[gpui::test]
 async fn test_adding_then_removing_then_adding_worktrees(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
@@ -4176,6 +4429,137 @@ async fn test_remote_root_rename(cx: &mut TestAppContext, server_cx: &mut TestAp
     worktree.update(cx, |worktree, _| {
         assert_eq!(worktree.root_name(), "project2")
     })
+}
+
+#[gpui::test]
+async fn test_remote_private_file_redaction(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/project"),
+        json!({
+            ".env": "TOKEN=secret\n",
+            "nested": { ".env.local": "TOKEN=secret\n" },
+            "custom.env": "TOKEN=secret\n",
+            "public.env": "TOKEN=secret\n",
+        }),
+    )
+    .await;
+
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    server_cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            store
+                .set_server_settings(r#"{"private_files": ["...", "**/custom.env"]}"#, cx)
+                .expect("valid server settings");
+        });
+    });
+    let env_language = headless
+        .read_with(server_cx, |headless, _| {
+            headless.languages.language_for_name("Env")
+        })
+        .await
+        .expect("env language");
+    cx.update(|cx| {
+        theme_settings::init(theme::LoadThemes::JustBase, cx);
+        editor::init(cx);
+    });
+
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/project"), true, cx)
+        })
+        .await
+        .expect("open remote worktree");
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let cx = cx.add_empty_window();
+
+    for (path, is_private) in [
+        (".env", true),
+        ("nested/.env.local", true),
+        ("custom.env", true),
+        ("public.env", false),
+    ] {
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_buffer((worktree_id, rel_path(path)), cx)
+            })
+            .await
+            .expect("open remote buffer");
+        buffer.update(cx, |buffer, cx| {
+            assert_eq!(buffer.file().expect("remote file").is_private(), is_private);
+            buffer.set_language(Some(env_language.clone()), cx);
+        });
+        buffer
+            .read_with(cx, |buffer, _| buffer.parsing_idle())
+            .await;
+        let editor = cx.new_window_entity(|window, cx| {
+            Editor::for_buffer(buffer, Some(project.clone()), window, cx)
+        });
+
+        for enabled in [true, false] {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.editor.redact_private_values = Some(enabled);
+                    });
+                });
+            });
+            editor.update(cx, |editor, cx| {
+                let snapshot = editor.display_snapshot(cx);
+                let ranges =
+                    editor.redacted_ranges(editor::Anchor::Min..editor::Anchor::Max, &snapshot, cx);
+                let points = ranges
+                    .iter()
+                    .map(|range| range.start.to_point(&snapshot)..range.end.to_point(&snapshot))
+                    .collect::<Vec<_>>();
+                let expected = if is_private && enabled {
+                    vec![Point::new(0, 6)..Point::new(0, 12)]
+                } else {
+                    vec![]
+                };
+                assert_eq!(points, expected, "{path}, redaction enabled: {enabled}");
+            });
+        }
+    }
+}
+
+#[gpui::test]
+async fn test_remote_private_file_rename(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/project"), json!({".env": "TOKEN=secret\n"}))
+        .await;
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/project"), true, cx)
+        })
+        .await
+        .expect("open remote worktree");
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/project/.env"), cx)
+        })
+        .await
+        .expect("open remote env file");
+    buffer.read_with(cx, |buffer, _| {
+        assert!(buffer.file().expect("remote file").is_private());
+    });
+
+    for (from, to, is_private) in [
+        (path!("/project/.env"), path!("/project/public.env"), false),
+        (path!("/project/public.env"), path!("/project/.env"), true),
+    ] {
+        fs.rename(Path::new(from), Path::new(to), Default::default())
+            .await
+            .expect("rename remote file");
+        cx.run_until_parked();
+        buffer.read_with(cx, |buffer, _| {
+            assert_eq!(buffer.file().expect("remote file").is_private(), is_private);
+        });
+    }
 }
 
 #[gpui::test]

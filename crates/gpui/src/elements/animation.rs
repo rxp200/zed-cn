@@ -413,6 +413,8 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 };
                 (animation_ix, delta, true)
             } else {
+                // The chain can be shorter than on the render that handed off to this index.
+                state.animation_ix = state.animation_ix.min(self.animations.len() - 1);
                 let animation_ix = state.animation_ix;
                 let duration = self.animations[animation_ix].duration;
 
@@ -961,6 +963,7 @@ mod tests {
         cx.run_until_parked();
         assert_deltas_approx_eq(&[0.0, 0.105, 0.21]);
     }
+
 
     #[gpui::test]
     fn test_synced_animations_share_phase_across_elements(cx: &mut TestAppContext) {
