@@ -8,11 +8,15 @@ license = "GPL-3.0-or-later"
 [lints]
 workspace = true
 
+[lib]
+path = "src/lib.rs"
+
 [[bin]]
 name = "ep"
 path = "src/main.rs"
 
 [dependencies]
+i18n.workspace = true
 anyhow.workspace = true
 anthropic.workspace = true
 http_client.workspace = true

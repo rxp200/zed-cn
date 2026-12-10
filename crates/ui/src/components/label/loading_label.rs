@@ -88,10 +88,7 @@ impl RenderOnce for LoadingLabel {
             "loading_label",
             vec![
                 Animation::new(Duration::from_secs(1)),
-                // After the reveal, only the trailing dots change, four times a second.
-                Animation::new(Duration::from_secs(1))
-                    .repeat()
-                    .with_steps(4),
+                Animation::new(Duration::from_secs(1)).repeat(),
             ],
             move |mut label, animation_ix, delta| {
                 match animation_ix {

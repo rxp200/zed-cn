@@ -106,30 +106,39 @@ impl TableView {
         let data_row = this.engine.d2d_mapping().get_data_row(display_row)?;
         let row = this.engine.contents.get_row(data_row)?;
 
-        let selection_bounds = this
-            .selection
-            .as_ref()
-            .and_then(|selection| selection.display_bounds(this.engine.d2d_mapping()));
-
         let mut elements = Vec::with_capacity(cols);
         elements.push(this.create_row_identifier_cell(display_row, data_row, cx)?);
 
         // Remaining columns: actual table data
         for col in (0..this.engine.contents.number_of_cols).map(AnyColumn) {
+            let data_cell_id = DataCellId::new(data_row, col);
+
+            // The cell being edited renders an inline editor instead of its value.
+            if let Some(editing) = this
+                .editing
+                .as_ref()
+                .filter(|editing| editing.cell == data_cell_id)
+            {
+                elements.push(
+                    div()
+                        .size_full()
+                        .h(row_height)
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(cx.theme().colors().border_focused)
+                        .bg(cx.theme().colors().editor_background)
+                        .child(editing.editor.clone())
+                        .into_any_element(),
+                );
+                continue;
+            }
+
             let table_cell = row.expect_get(col);
 
             // TODO: Introduce `<null>` cell type
             let cell_content = table_cell.display_value().cloned().unwrap_or_default();
 
             let display_cell_id = DisplayCellId::new(display_row, col);
-            let data_cell_id = DataCellId::new(data_row, col);
-
-            let is_in_selection =
-                selection_bounds
-                    .as_ref()
-                    .is_some_and(|(row_range, col_range)| {
-                        row_range.contains(&display_row.0) && col_range.contains(&col.0)
-                    });
 
             let is_focus_cell = this
                 .selection
@@ -138,8 +147,6 @@ impl TableView {
 
             let cell_bg = if is_focus_cell {
                 Some(cx.theme().colors().element_selected)
-            } else if is_in_selection {
-                Some(cx.theme().colors().element_hover)
             } else {
                 None
             };
@@ -157,8 +164,10 @@ impl TableView {
                 )
                 .child(TableView::create_selectable_cell(
                     display_cell_id,
+                    data_cell_id,
                     cell_content,
                     this.settings.vertical_alignment,
+                    this.editable,
                     cx,
                 ));
 

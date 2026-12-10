@@ -1,11 +1,13 @@
 use super::tool_permissions::{
     ResolvedProjectPath, authorize_symlink_access, canonicalize_worktree_roots,
-    resolve_project_path,
+    resolve_global_skill_path, resolve_project_path,
 };
-use crate::{AgentTool, GlobalSkillFiles, ToolCallEventStream, ToolInput};
-use agent_client_protocol::v2::schema as acp;
+use crate::{AgentTool, ToolCallEventStream, ToolInput};
+use agent_client_protocol::schema::v2 as acp;
 use anyhow::{Context as _, Result, anyhow};
-use gpui::{App, AsyncApp, Entity, SharedString, Task};
+use fs::Fs;
+use futures::StreamExt as _;
+use gpui::{App, Entity, SharedString, Task};
 use project::{Project, ProjectPath, WorktreeSettings};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -57,29 +59,38 @@ impl ListDirectoryTool {
         Self { project }
     }
 
-    /// List the contents of a directory under the global skills tree, which
-    /// is outside any worktree.
+    /// List the contents of a directory under the global skills tree directly
+    /// via the filesystem. Used for skill resources that live outside any
+    /// worktree.
     async fn list_global_skill_directory(
         canonical_path: &Path,
-        global_skill_files: &GlobalSkillFiles,
+        fs: &dyn Fs,
         input_path: &str,
-        cx: &mut AsyncApp,
     ) -> Result<String, String> {
-        let entries = global_skill_files
-            .list_directory(canonical_path, cx)
+        let mut entries = fs
+            .read_dir(canonical_path)
             .await
             .map_err(|err| err.to_string())?;
 
         let mut folders = Vec::new();
         let mut files = Vec::new();
-        for entry in entries {
-            let display = entry.path.to_string_lossy().into_owned();
-            if entry.is_dir {
+        while let Some(entry) = entries.next().await {
+            let Ok(entry_path) = entry else {
+                continue;
+            };
+            let display = entry_path.to_string_lossy().into_owned();
+            // Use a metadata call rather than `is_dir` so we can short-circuit
+            // on missing entries (e.g. dangling symlinks).
+            let Ok(Some(metadata)) = fs.metadata(&entry_path).await else {
+                continue;
+            };
+            if metadata.is_dir {
                 folders.push(display);
             } else {
                 files.push(display);
             }
         }
+
         folders.sort();
         files.sort();
 
@@ -230,16 +241,13 @@ impl AgentTool for ListDirectoryTool {
             // Fast path: a global skill resource lives outside any worktree, so
             // standard project-path resolution would refuse it. If the path
             // expands and resolves under the global skills tree, list it directly.
-            let global_skill_files = cx.update(|cx| GlobalSkillFiles::for_project(&project, cx));
-            if let Some(skill_path) = global_skill_files
-                .resolve(Path::new(&input.path), cx)
-                .await
+            if let Some(skill_path) =
+                resolve_global_skill_path(Path::new(&input.path), fs.as_ref()).await
             {
                 return Self::list_global_skill_directory(
                     &skill_path,
-                    &global_skill_files,
+                    fs.as_ref(),
                     &input.path,
-                    cx,
                 )
                 .await;
             }
@@ -330,7 +338,6 @@ impl AgentTool for ListDirectoryTool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fs::Fs as _;
     use gpui::{TestAppContext, UpdateGlobal};
     use indoc::indoc;
     use project::{FakeFs, Project};

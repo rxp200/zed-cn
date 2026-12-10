@@ -7,6 +7,7 @@ use language_model_core::{
     StopReason, TokenUsage,
 };
 use std::sync::Arc;
+use std::sync::atomic::{self, AtomicU64};
 
 use crate::{
     Content, FunctionCallingConfig, FunctionCallingMode, FunctionDeclaration,
@@ -47,9 +48,7 @@ pub fn into_google(
                     }
                 }
                 MessageContent::Thinking { .. } => {}
-                MessageContent::RedactedThinking(_)
-                | MessageContent::Compaction(_)
-                | MessageContent::ReasoningEffort { .. } => {}
+                MessageContent::RedactedThinking(_) | MessageContent::Compaction(_) => {}
                 MessageContent::Image(image) => {
                     mapped_parts.push(Part::InlineDataPart(InlineDataPart {
                         inline_data: GenerativeContentBlob {
@@ -208,7 +207,6 @@ pub fn into_google(
                 allowed_function_names: None,
             },
         }),
-        continuation_token: None,
     })
 }
 
@@ -256,7 +254,6 @@ impl ThinkingConfig {
 
 pub struct GoogleEventMapper {
     usage: UsageMetadata,
-    previous_hops_usage: Option<UsageMetadata>,
     stop_emitted: bool,
 }
 
@@ -264,7 +261,6 @@ impl GoogleEventMapper {
     pub fn new() -> Self {
         Self {
             usage: UsageMetadata::default(),
-            previous_hops_usage: None,
             stop_emitted: false,
         }
     }
@@ -296,13 +292,12 @@ impl GoogleEventMapper {
         &mut self,
         event: GenerateContentResponse,
     ) -> Vec<Result<LanguageModelCompletionEvent, LanguageModelCompletionError>> {
+        static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
         let mut events: Vec<_> = Vec::new();
         let mut wants_to_use_tool = false;
         let mut stop_reason = None;
-        if let Some(mut usage_metadata) = event.usage_metadata {
-            if let Some(previous_hops_usage) = &self.previous_hops_usage {
-                add_previous_hops_usage(&mut usage_metadata, previous_hops_usage);
-            }
+        if let Some(usage_metadata) = event.usage_metadata {
             update_usage(&mut self.usage, &usage_metadata);
             // Streamed chunks carry an empty `usageMetadata` until the final one.
             // Reporting usage before the prompt count is known would show zero context.
@@ -316,21 +311,18 @@ impl GoogleEventMapper {
         if let Some(prompt_feedback) = event.prompt_feedback
             && let Some(block_reason) = prompt_feedback.block_reason.as_deref()
         {
-            if !matches!(
-                block_reason,
-                "SAFETY" | "OTHER" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "IMAGE_SAFETY"
-            ) {
-                log::error!("Unexpected Google block_reason: {block_reason}");
-            }
+            let stop_reason = match block_reason {
+                "SAFETY" | "OTHER" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "IMAGE_SAFETY" => {
+                    StopReason::Refusal
+                }
+                _ => {
+                    log::error!("Unexpected Google block_reason: {block_reason}");
+                    StopReason::Refusal
+                }
+            };
             if !self.stop_emitted {
                 self.stop_emitted = true;
-                events.push(Ok(LanguageModelCompletionEvent::Stop(StopReason::Refusal(
-                    Some(refusal_details(
-                        block_reason,
-                        prompt_feedback.safety_ratings.as_deref(),
-                        language_model_core::RefusalStage::Input,
-                    )),
-                ))));
+                events.push(Ok(LanguageModelCompletionEvent::Stop(stop_reason)));
             }
 
             return events;
@@ -338,10 +330,7 @@ impl GoogleEventMapper {
 
         if let Some(candidates) = event.candidates {
             for candidate in candidates {
-                if candidate.finish_reason.as_deref() == Some("CONTINUATION") {
-                    // A long decode continues in another request, whose counts start over.
-                    self.previous_hops_usage = Some(self.usage.clone());
-                } else if let Some(finish_reason) = candidate.finish_reason.as_deref() {
+                if let Some(finish_reason) = candidate.finish_reason.as_deref() {
                     stop_reason = Some(match finish_reason {
                         "STOP" => StopReason::EndTurn,
                         "MAX_TOKENS" => StopReason::MaxTokens,
@@ -361,11 +350,7 @@ impl GoogleEventMapper {
                         | "UNEXPECTED_TOOL_CALL"
                         | "TOO_MANY_TOOL_CALLS"
                         | "MISSING_THOUGHT_SIGNATURE"
-                        | "MALFORMED_RESPONSE" => StopReason::Refusal(Some(refusal_details(
-                            finish_reason,
-                            candidate.safety_ratings.as_deref(),
-                            language_model_core::RefusalStage::Output,
-                        ))),
+                        | "MALFORMED_RESPONSE" => StopReason::Refusal,
                         _ => {
                             log::error!("Unexpected google finish_reason: {finish_reason}");
                             StopReason::EndTurn
@@ -409,7 +394,9 @@ impl GoogleEventMapper {
                                 if let Some(ref call_id) = function_call_part.function_call.id {
                                     call_id.clone().into()
                                 } else {
-                                    format!("{}-{}", name, uuid::Uuid::new_v4().simple()).into()
+                                    let next_tool_id =
+                                        TOOL_CALL_COUNTER.fetch_add(1, atomic::Ordering::SeqCst);
+                                    format!("{}-{}", name, next_tool_id).into()
                                 };
 
                             // Normalize empty string signatures to None
@@ -450,36 +437,6 @@ impl GoogleEventMapper {
     }
 }
 
-fn refusal_details(
-    reason: &str,
-    ratings: Option<&[crate::SafetyRating]>,
-    stage: language_model_core::RefusalStage,
-) -> language_model_core::RefusalDetails {
-    language_model_core::RefusalDetails {
-        reason: reason.into(),
-        categories: ratings
-            .unwrap_or_default()
-            .iter()
-            .filter(|rating| rating.blocked == Some(true))
-            .map(|rating| rating.category.clone())
-            .collect(),
-        stage: Some(stage),
-    }
-}
-
-/// Later long decode hops count everything generated so far as input again. That's already in
-/// the output counts, so the first hop's input counts are kept to avoid overstating the context.
-fn add_previous_hops_usage(usage: &mut UsageMetadata, previous_hops_usage: &UsageMetadata) {
-    usage.prompt_token_count = previous_hops_usage.prompt_token_count;
-    usage.cached_content_token_count = previous_hops_usage.cached_content_token_count;
-    if let Some(candidates_token_count) = &mut usage.candidates_token_count {
-        *candidates_token_count += previous_hops_usage.candidates_token_count.unwrap_or(0);
-    }
-    if let Some(thoughts_token_count) = &mut usage.thoughts_token_count {
-        *thoughts_token_count += previous_hops_usage.thoughts_token_count.unwrap_or(0);
-    }
-}
-
 fn update_usage(usage: &mut UsageMetadata, new: &UsageMetadata) {
     if let Some(prompt_token_count) = new.prompt_token_count {
         usage.prompt_token_count = Some(prompt_token_count);
@@ -505,8 +462,7 @@ fn convert_usage(usage: &UsageMetadata) -> TokenUsage {
     let prompt_tokens = usage.prompt_token_count.unwrap_or(0);
     let cached_tokens = usage.cached_content_token_count.unwrap_or(0);
     let input_tokens = prompt_tokens - cached_tokens;
-    let output_tokens =
-        usage.candidates_token_count.unwrap_or(0) + usage.thoughts_token_count.unwrap_or(0);
+    let output_tokens = usage.candidates_token_count.unwrap_or(0);
 
     TokenUsage {
         input_tokens,
@@ -550,11 +506,7 @@ mod tests {
             ),
             (
                 json!({"promptFeedback": {"blockReason": "SAFETY"}}),
-                StopReason::Refusal(Some(language_model_core::RefusalDetails {
-                    reason: "SAFETY".into(),
-                    categories: Vec::new(),
-                    stage: Some(language_model_core::RefusalStage::Input),
-                })),
+                StopReason::Refusal,
             ),
         ] {
             let responses = vec![
@@ -828,7 +780,6 @@ mod tests {
                 finish_message: None,
                 safety_ratings: None,
                 citation_metadata: None,
-                continuation_token: None,
             }]),
             prompt_feedback: None,
             usage_metadata: None,
@@ -861,8 +812,7 @@ mod tests {
                     "promptTokenCount": 33732,
                     "cachedContentTokenCount": 30436,
                     "candidatesTokenCount": 107,
-                    "thoughtsTokenCount": 250,
-                    "totalTokenCount": 34089
+                    "totalTokenCount": 33839
                 }
             }),
         ];
@@ -880,7 +830,7 @@ mod tests {
             usage_updates,
             vec![TokenUsage {
                 input_tokens: 3296,
-                output_tokens: 357,
+                output_tokens: 107,
                 cache_read_input_tokens: 30436,
                 cache_creation_input_tokens: 0,
             }]
@@ -926,7 +876,6 @@ mod tests {
                 finish_message: None,
                 safety_ratings: None,
                 citation_metadata: None,
-                continuation_token: None,
             }]),
             prompt_feedback: None,
             usage_metadata: None,
@@ -948,40 +897,26 @@ mod tests {
     #[test]
     fn safety_finish_reason_is_refusal() {
         let mut mapper = GoogleEventMapper::new();
-        let response = serde_json::from_value(serde_json::json!({
-            "candidates": [{"index":0, "finishReason":"SAFETY"}]
-        }))
-        .unwrap();
+        let response = GenerateContentResponse {
+            candidates: Some(vec![GenerateContentCandidate {
+                index: Some(0),
+                content: Content {
+                    parts: Vec::new(),
+                    role: GoogleRole::Model,
+                },
+                finish_reason: Some("SAFETY".to_string()),
+                finish_message: None,
+                safety_ratings: None,
+                citation_metadata: None,
+            }]),
+            prompt_feedback: None,
+            usage_metadata: None,
+        };
 
         assert!(matches!(
             mapper.map_event(response).as_slice(),
-            [Ok(LanguageModelCompletionEvent::Stop(StopReason::Refusal(Some(details))))]
-                if details.reason == "SAFETY" && details.categories.is_empty()
-                    && details.stage == Some(language_model_core::RefusalStage::Output)
+            [Ok(LanguageModelCompletionEvent::Stop(StopReason::Refusal))]
         ));
-    }
-
-    #[test]
-    fn prompt_refusal_reports_only_explicitly_blocking_categories() {
-        let response = serde_json::from_value(serde_json::json!({
-            "promptFeedback": {
-                "blockReason": "SAFETY",
-                "blockReasonMessage": "private user content",
-                "safetyRatings": [
-                    {"category":"HARM_CATEGORY_HARASSMENT","probability":"HIGH","blocked":true},
-                    {"category":"HARM_CATEGORY_HATE_SPEECH","probability":"HIGH","blocked":false},
-                    {"category":"HARM_CATEGORY_DANGEROUS_CONTENT","probability":"HIGH"},
-                    {"category":"FUTURE_CATEGORY","probability":"HIGH","blocked":true}
-                ]
-            }
-        }))
-        .unwrap();
-        let events = GoogleEventMapper::new().map_event(response);
-        assert!(matches!(events.as_slice(),
-            [Ok(LanguageModelCompletionEvent::Stop(StopReason::Refusal(Some(details))))]
-                if details.reason == "SAFETY"
-                    && details.categories == ["HARM_CATEGORY_HARASSMENT", "FUTURE_CATEGORY"]
-                    && details.stage == Some(language_model_core::RefusalStage::Input)));
     }
 
     #[test]
@@ -1006,7 +941,6 @@ mod tests {
                 finish_message: None,
                 safety_ratings: None,
                 citation_metadata: None,
-                continuation_token: None,
             }]),
             prompt_feedback: None,
             usage_metadata: None,
@@ -1048,7 +982,6 @@ mod tests {
                 finish_message: None,
                 safety_ratings: None,
                 citation_metadata: None,
-                continuation_token: None,
             }]),
             prompt_feedback: None,
             usage_metadata: None,
@@ -1086,7 +1019,6 @@ mod tests {
                 finish_message: None,
                 safety_ratings: None,
                 citation_metadata: None,
-                continuation_token: None,
             }]),
             prompt_feedback: None,
             usage_metadata: None,
@@ -1098,55 +1030,5 @@ mod tests {
         } else {
             panic!("Expected ToolUse event");
         }
-    }
-
-    #[test]
-    fn long_decode_usage_counts_each_generated_token_once() {
-        // Each hop counts output from zero but re-counts earlier output as prompt input.
-        let hops = [
-            (10, 0, 4, 20, "CONTINUATION"),
-            (34, 30, 6, 14, "CONTINUATION"),
-            (54, 50, 5, 1, "STOP"),
-        ];
-        let mut mapper = GoogleEventMapper::new();
-        let events = hops
-            .into_iter()
-            .flat_map(|(prompt, cached, candidates, thoughts, finish_reason)| {
-                mapper.map_event(
-                    serde_json::from_value(json!({
-                        "candidates": [{
-                            "content": {"role": "model", "parts": []},
-                            "finishReason": finish_reason
-                        }],
-                        "usageMetadata": {
-                            "promptTokenCount": prompt,
-                            "cachedContentTokenCount": cached,
-                            "candidatesTokenCount": candidates,
-                            "thoughtsTokenCount": thoughts
-                        }
-                    }))
-                    .unwrap(),
-                )
-            })
-            .map(Result::unwrap)
-            .collect::<Vec<_>>();
-
-        let usage = |output_tokens| {
-            LanguageModelCompletionEvent::UsageUpdate(TokenUsage {
-                input_tokens: 10,
-                output_tokens,
-                cache_read_input_tokens: 0,
-                cache_creation_input_tokens: 0,
-            })
-        };
-        assert_eq!(
-            events,
-            [
-                usage(24),
-                usage(44),
-                usage(50),
-                LanguageModelCompletionEvent::Stop(StopReason::EndTurn),
-            ]
-        );
     }
 }

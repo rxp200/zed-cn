@@ -2,11 +2,9 @@ use crate::tasks::workflows::{
     nix_build::build_nix,
     release::{
         ReleaseBundleJobs, create_sentry_release, download_workflow_artifacts, notify_on_failure,
-        prep_release_artifacts, publish_snap,
+        prep_release_artifacts,
     },
-    run_bundling::{
-        build_static_bwrap, bundle_linux, bundle_mac, bundle_windows, set_release_channel,
-    },
+    run_bundling::{build_static_bwrap, bundle_linux, bundle_mac, bundle_windows},
     run_tests::run_platform_tests_no_filter,
     runners::{Arch, Platform, ReleaseChannel},
     steps::{
@@ -46,29 +44,7 @@ pub fn release_nightly() -> Workflow {
     let nix_linux_x86 = build_nix(Platform::Linux, Arch::X86_64, "default", None, &[&tests]);
     let nix_mac_arm = build_nix(Platform::Mac, Arch::AARCH64, "default", None, &[&tests]);
     let update_nightly_tag = update_nightly_tag_job(&bundle);
-    fn download_nightly_tarball(arch: Arch) -> steps::DownloadArtifactStep {
-        steps::download_artifact()
-            .artifact_name(format!("zed-linux-{arch}.tar.gz"))
-            .path("target/release")
-    }
-
-    let publish_snap = [Arch::X86_64, Arch::AARCH64].map(|arch| {
-        publish_snap(arch, &[&update_nightly_tag], |job| {
-            job.add_step(steps::checkout_repo())
-                .add_step(set_release_channel(
-                    Platform::Linux,
-                    ReleaseChannel::Nightly,
-                ))
-                .add_step(download_nightly_tarball(arch))
-        })
-    });
-    let notify_on_failure = notify_on_failure(
-        &bundle
-            .jobs()
-            .into_iter()
-            .chain(&publish_snap)
-            .collect::<Vec<_>>(),
-    );
+    let notify_on_failure = notify_on_failure(&bundle.jobs());
 
     named::workflow()
         .with_minimal_permissions()
@@ -94,11 +70,6 @@ pub fn release_nightly() -> Workflow {
         .add_job(nix_linux_x86.name, nix_linux_x86.job)
         .add_job(nix_mac_arm.name, nix_mac_arm.job)
         .add_job(update_nightly_tag.name, update_nightly_tag.job)
-        .map(|workflow| {
-            publish_snap.into_iter().fold(workflow, |workflow, job| {
-                workflow.add_job(job.name, job.job)
-            })
-        })
         .add_job(notify_on_failure.name, notify_on_failure.job)
 }
 

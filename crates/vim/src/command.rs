@@ -340,9 +340,9 @@ pub fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
     Vim::action(editor, cx, |_, _: &ArgumentRequired, window, cx| {
         let _ = window.prompt(
             gpui::PromptLevel::Critical,
-            "Argument required",
+            i18n::t!("76eb72d6b89771e9"),
             None,
-            &["Cancel"],
+            &[i18n::t!("2cd0f3be8738a86c")],
             cx,
         );
     });
@@ -377,9 +377,9 @@ pub fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
                     else {
                         let _ = window.prompt(
                             gpui::PromptLevel::Warning,
-                            "No file name",
-                            Some("Partial buffer write requires file name."),
-                            &["Cancel"],
+                            i18n::t!("df09f17844415c96"),
+                            Some(i18n::t!("52766b74838d4c4f")),
+                            &[i18n::t!("2cd0f3be8738a86c")],
                             cx,
                         );
                         return;
@@ -407,9 +407,9 @@ pub fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
                     if Some(SaveIntent::Overwrite) != action.save_intent {
                         let _ = window.prompt(
                             gpui::PromptLevel::Warning,
-                            "Use ! to write partial buffer",
-                            Some("Overwriting the current file with selected buffer content requires '!'."),
-                            &["Cancel"],
+                            i18n::t!("6287496e07dc2864"),
+                            Some(i18n::t!("476279ab32c0615e")),
+                            &[i18n::t!("2cd0f3be8738a86c")],
                             cx,
                         );
                         return;
@@ -437,7 +437,7 @@ pub fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
                                 Some(
                                     "A file or folder with the same name already exists. Replacing it will overwrite its current contents.",
                                 ),
-                                &["Replace", "Cancel"],
+                                &[i18n::t!("131b13aa265996df"), i18n::t!("2cd0f3be8738a86c")],
                                 cx
                             )
                         });
@@ -518,7 +518,7 @@ pub fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
                         "A file or folder with the same name already exists. \
                         Replacing it will overwrite its current contents.",
                     ),
-                    &["Replace", "Cancel"],
+                    &[i18n::t!("131b13aa265996df"), i18n::t!("2cd0f3be8738a86c")],
                     cx,
                 );
                 cx.spawn_in(window, async move |editor, cx| {
@@ -658,7 +658,7 @@ pub fn register(editor: &mut Editor, cx: &mut Context<Vim>) {
                 path: path.into_arc(),
             };
 
-            workspace.update(cx, |workspace, cx| {
+            let _ = workspace.update(cx, |workspace, cx| {
                 workspace
                     .open_path(project_path, None, true, window, cx)
                     .detach_and_log_err(cx);
@@ -995,6 +995,7 @@ struct VimCommand {
                 + 'static,
         >,
     >,
+    has_count: bool,
     has_filename: bool,
 }
 
@@ -1059,6 +1060,11 @@ impl VimCommand {
 
     fn default_range(mut self, range: CommandRange) -> Self {
         self.default_range = Some(range);
+        self
+    }
+
+    fn count(mut self) -> Self {
+        self.has_count = true;
         self
     }
 
@@ -1137,19 +1143,23 @@ impl VimCommand {
     fn get_parsed_query(&self, query: String) -> Option<ParsedQuery> {
         let rest = query
             .strip_prefix(self.prefix)?
+            .to_string()
             .chars()
-            .zip_longest(self.suffix.chars())
+            .zip_longest(self.suffix.to_string().chars())
             .skip_while(|e| e.clone().both().map(|(s, q)| s == q).unwrap_or(false))
             .filter_map(|e| e.left())
             .collect::<String>();
         let has_bang = rest.starts_with('!');
-        let rest = rest.trim_prefix('!');
-        let has_space = rest.starts_with(' ');
-        if !has_bang && !has_space && !rest.is_empty() {
-            return None;
-        }
+        let has_space = rest.starts_with("! ") || rest.starts_with(' ');
+        let args = if has_bang {
+            rest.strip_prefix('!')?.trim_start().to_string()
+        } else if rest.is_empty() {
+            "".into()
+        } else {
+            rest.strip_prefix(' ')?.trim_start().to_string()
+        };
         Some(ParsedQuery {
-            args: rest.trim_start().to_string(),
+            args,
             has_bang,
             has_space,
         })
@@ -1640,12 +1650,13 @@ fn generate_commands(_: &App) -> Vec<VimCommand> {
             action.range.replace(range.clone());
             Some(Box::new(action))
         }),
-        VimCommand::new(("bn", "ext"), workspace::ActivateNextItem::default()),
-        VimCommand::new(("bN", "ext"), workspace::ActivatePreviousItem::default()),
+        VimCommand::new(("bn", "ext"), workspace::ActivateNextItem::default()).count(),
+        VimCommand::new(("bN", "ext"), workspace::ActivatePreviousItem::default()).count(),
         VimCommand::new(
             ("bp", "revious"),
             workspace::ActivatePreviousItem::default(),
-        ),
+        )
+        .count(),
         VimCommand::new(("bf", "irst"), workspace::ActivateItem(0)),
         VimCommand::new(("br", "ewind"), workspace::ActivateItem(0)),
         VimCommand::new(("bl", "ast"), workspace::ActivateLastItem),
@@ -1653,12 +1664,13 @@ fn generate_commands(_: &App) -> Vec<VimCommand> {
         VimCommand::str(("ls", ""), "tab_switcher::ToggleAll"),
         VimCommand::new(("new", ""), workspace::NewFileSplitHorizontal),
         VimCommand::new(("vne", "w"), workspace::NewFileSplitVertical),
-        VimCommand::new(("tabn", "ext"), workspace::ActivateNextItem::default()),
+        VimCommand::new(("tabn", "ext"), workspace::ActivateNextItem::default()).count(),
         VimCommand::new(
             ("tabp", "revious"),
             workspace::ActivatePreviousItem::default(),
-        ),
-        VimCommand::new(("tabN", "ext"), workspace::ActivatePreviousItem::default()),
+        )
+        .count(),
+        VimCommand::new(("tabN", "ext"), workspace::ActivatePreviousItem::default()).count(),
         VimCommand::new(
             ("tabc", "lose"),
             workspace::CloseActiveItem {
@@ -2749,7 +2761,7 @@ mod test {
         // conflict!
         cx.simulate_keystrokes("i @ escape");
         cx.simulate_keystrokes(": w enter");
-        cx.simulate_prompt_answer("Cancel");
+        cx.simulate_prompt_answer("取消");
 
         assert_eq!(fs.load(path).await.unwrap().replace("\r\n", "\n"), "oops\n");
         assert!(!cx.has_pending_prompt());
@@ -2999,7 +3011,7 @@ mod test {
         cx.simulate_keystrokes(": w space dir/file.rs");
         cx.simulate_keystrokes("enter");
 
-        cx.simulate_prompt_answer("Replace");
+        cx.simulate_prompt_answer("替换");
         cx.run_until_parked();
 
         cx.workspace(|workspace, _, cx| {

@@ -1,13 +1,12 @@
-use crate::provider::model_catalog_cache;
-use anyhow::{Result, anyhow};
+use anyhow::{Context as _, Result, anyhow, bail};
 use collections::{BTreeMap, HashMap};
 use credentials_provider::CredentialsProvider;
 use fs::Fs;
-use futures::{FutureExt, StreamExt, future::BoxFuture};
+use futures::{AsyncReadExt, FutureExt, StreamExt, future::BoxFuture};
 use gpui::{
     App, AsyncApp, BackgroundExecutor, Context, Entity, SharedString, Task, TaskExt, Window,
 };
-use http_client::{AsyncBody, CustomHeaders, HttpClient, http};
+use http_client::{AsyncBody, CustomHeaders, HttpClient, Method, Request, http};
 use language_model::{
     ApiKeyState, AuthenticateError, EnvVar, IconOrSvg, InlineDescription, LanguageModel,
     LanguageModelClient, LanguageModelCompletionError, LanguageModelCompletionStream,
@@ -24,7 +23,7 @@ use settings::{Settings, SettingsStore, update_settings_file};
 use std::{
     path::{Path, PathBuf},
     sync::{Arc, LazyLock},
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 use ui::{
     Banner, ButtonLink, ConfiguredApiCard, Divider, List, ListBulletItem, Severity, Switch,
@@ -57,7 +56,10 @@ const PROVIDER_NAME: LanguageModelProviderName = LanguageModelProviderName::new(
 const API_KEY_ENV_VAR_NAME: &str = "OPENCODE_API_KEY";
 static API_KEY_ENV_VAR: LazyLock<EnvVar> = env_var!(API_KEY_ENV_VAR_NAME);
 const OPENCODE_SESSION_HEADER_NAME: &str = "x-opencode-session";
-const MODEL_CATALOG_REFRESH_INTERVAL: Duration = model_catalog_cache::REFRESH_INTERVAL;
+const MODEL_CATALOG_RESPONSE_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
+const MODEL_CATALOG_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+const MODEL_CATALOG_DISK_FRESHNESS: Duration = Duration::from_secs(5 * 60);
+const MODEL_CATALOG_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub(crate) const RESERVED_HEADER_NAMES: &[&str] = &[OPENCODE_SESSION_HEADER_NAME];
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -141,6 +143,7 @@ impl State {
         self.refresh_models_task = None;
         let api_url = OpenCodeLanguageModelProvider::api_url(cx);
         if self.api_key_state.key(&api_url).is_none() {
+            self.fetch_models_task = None;
             cx.notify();
             return;
         }
@@ -149,7 +152,7 @@ impl State {
         let cache_path = self.cache_path.clone();
         let executor = cx.background_executor().clone();
         self.fetch_models_task = Some(cx.spawn(async move |this, cx| {
-            let cached_catalog = load_cached_catalog(fs.clone(), &cache_path, &executor).await;
+            let cached_catalog = load_cached_catalog(fs.as_ref(), &cache_path).await;
             if let Ok(Some((catalog, _))) = &cached_catalog {
                 let results = catalog_results(Ok(catalog));
                 this.update(cx, |this, cx| {
@@ -174,8 +177,14 @@ impl State {
                 return;
             }
 
-            let results =
-                refresh_catalog(http_client.as_ref(), &executor, fs.as_ref(), &cache_path).await;
+            let catalog = fetch_model_catalog(http_client, executor).await;
+            let results = catalog_results(catalog.as_ref().map(String::as_str));
+            if results.iter().all(|(_, result)| result.is_ok())
+                && let Ok(catalog) = catalog
+                && let Err(error) = store_cached_catalog(fs.as_ref(), cache_path, catalog).await
+            {
+                log::warn!("Failed to cache OpenCode model catalog: {error:#}");
+            }
             this.update(cx, |this, cx| {
                 apply_discovery_results(
                     &mut this.discovered_models,
@@ -195,9 +204,15 @@ impl State {
         self.refresh_models_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 executor.timer(MODEL_CATALOG_REFRESH_INTERVAL).await;
-                let results =
-                    refresh_catalog(http_client.as_ref(), &executor, fs.as_ref(), &cache_path)
-                        .await;
+                let catalog = fetch_model_catalog(http_client.clone(), executor.clone()).await;
+                let results = catalog_results(catalog.as_ref().map(String::as_str));
+                if results.iter().all(|(_, result)| result.is_ok())
+                    && let Ok(catalog) = catalog
+                    && let Err(error) =
+                        store_cached_catalog(fs.as_ref(), cache_path.clone(), catalog).await
+                {
+                    log::warn!("Failed to cache OpenCode model catalog: {error:#}");
+                }
                 if this
                     .update(cx, |this, cx| {
                         apply_discovery_results(
@@ -233,25 +248,28 @@ fn catalog_results(
     })
 }
 
-async fn load_cached_catalog(
-    fs: Arc<dyn Fs>,
-    path: &Path,
-    executor: &BackgroundExecutor,
-) -> Result<Option<(String, bool)>> {
-    let Some((catalog, is_fresh)) = model_catalog_cache::load_cached(fs, path, executor).await?
-    else {
+async fn load_cached_catalog(fs: &dyn Fs, path: &Path) -> Result<Option<(String, bool)>> {
+    let Some(metadata) = fs.metadata(path).await? else {
         return Ok(None);
     };
+    let catalog = fs.load(path).await?;
     for subscription in [OpenCodeSubscription::Zen, OpenCodeSubscription::Go] {
         parse_discovered_models(&catalog, subscription)?;
     }
+    let is_fresh = SystemTime::now()
+        .duration_since(metadata.mtime.timestamp_for_user())
+        .is_ok_and(|age| age < MODEL_CATALOG_DISK_FRESHNESS);
     Ok(Some((catalog, is_fresh)))
 }
 
 async fn store_cached_catalog(fs: &dyn Fs, path: PathBuf, catalog: String) -> Result<()> {
     let mut catalog = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&catalog)?;
     catalog.retain(|provider, _| matches!(provider.as_str(), "opencode" | "opencode-go"));
-    model_catalog_cache::store_cached(fs, path, serde_json::to_string(&catalog)?).await
+    if let Some(parent) = path.parent() {
+        fs.create_dir(parent).await?;
+    }
+    fs.atomic_write(path, serde_json::to_string(&catalog)?)
+        .await
 }
 
 fn apply_discovery_results(
@@ -510,11 +528,6 @@ impl LanguageModelProvider for OpenCodeLanguageModelProvider {
         self.state.update(cx, |state, cx| state.authenticate(cx))
     }
 
-    fn refresh_models(&self, cx: &mut App) {
-        self.state
-            .update(cx, |state, cx| state.restart_fetch_models_task(cx));
-    }
-
     fn settings_view(&self, _cx: &mut App) -> Option<ProviderSettingsView> {
         let state = self.state.clone();
         Some(ProviderSettingsView::SubPage(
@@ -522,9 +535,7 @@ impl LanguageModelProvider for OpenCodeLanguageModelProvider {
                 cx.new(|cx| ConfigurationView::new(state.clone(), window, cx))
                     .into()
             })
-            .description(InlineDescription::Text(
-                "To use OpenCode models in Zed, you need an API key.".into(),
-            )),
+            .description(InlineDescription::Text(i18n::t!("8da4a8a38e97b6ce").into())),
         ))
     }
 }
@@ -704,21 +715,39 @@ fn parse_discovered_models(
     opencode::catalog::parse_model_catalog(rich_catalog, subscription, None)
 }
 
-async fn refresh_catalog(
-    client: &dyn HttpClient,
-    executor: &BackgroundExecutor,
-    fs: &dyn Fs,
-    path: &Path,
-) -> [(OpenCodeSubscription, Result<Vec<DiscoveredModel>>); 2] {
-    let catalog = model_catalog_cache::fetch(client, executor, RICH_MODEL_CATALOG_URL).await;
-    let results = catalog_results(catalog.as_ref().map(String::as_str));
-    if results.iter().all(|(_, result)| result.is_ok())
-        && let Ok(catalog) = catalog
-        && let Err(error) = store_cached_catalog(fs, path.to_path_buf(), catalog).await
-    {
-        log::warn!("Failed to cache OpenCode model catalog: {error:#}");
+async fn fetch_model_catalog(
+    client: Arc<dyn HttpClient>,
+    executor: BackgroundExecutor,
+) -> Result<String> {
+    let fetch = fetch_catalog_resource(client.as_ref(), RICH_MODEL_CATALOG_URL).fuse();
+    let timeout = executor.timer(MODEL_CATALOG_FETCH_TIMEOUT).fuse();
+    futures::pin_mut!(fetch, timeout);
+    futures::select_biased! {
+        result = fetch => result,
+        _ = timeout => bail!("OpenCode model catalog request timed out"),
     }
-    results
+}
+
+async fn fetch_catalog_resource(client: &dyn HttpClient, url: &str) -> Result<String> {
+    // Catalogs are public; completion credentials and custom headers must not be sent here.
+    let request = Request::builder().method(Method::GET).uri(url);
+    let mut response = client
+        .send(request.body(AsyncBody::empty())?)
+        .await
+        .with_context(|| format!("requesting OpenCode catalog at {url}"))?;
+    if !response.status().is_success() {
+        bail!(
+            "OpenCode catalog request to {url} returned {}",
+            response.status()
+        );
+    }
+    let mut body = String::new();
+    response
+        .body_mut()
+        .take(MODEL_CATALOG_RESPONSE_LIMIT_BYTES)
+        .read_to_string(&mut body)
+        .await?;
+    Ok(body)
 }
 
 struct ConfigurationView {
@@ -730,7 +759,8 @@ struct ConfigurationView {
 impl ConfigurationView {
     fn new(state: Entity<State>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let api_key_editor = cx.new(|cx| {
-            InputField::new(window, cx, "sk-00000000000000000000000000000000").label("API key")
+            InputField::new(window, cx, "sk-00000000000000000000000000000000")
+                .label(i18n::t!("5f600b307b4eb0fb"))
         });
 
         cx.observe(&state, |_, _, cx| {
@@ -822,13 +852,16 @@ impl Render for ConfigurationView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let env_var_set = self.state.read(cx).api_key_state.is_from_env_var();
         let configured_card_label = if env_var_set {
-            format!("API key set in {API_KEY_ENV_VAR_NAME} environment variable")
+            i18n::t!(
+                "76458a040bb8fcb7",
+                API_KEY_ENV_VAR_NAME = API_KEY_ENV_VAR_NAME
+            )
         } else {
             let api_url = OpenCodeLanguageModelProvider::api_url(cx);
             if api_url == OPENCODE_API_URL {
-                "API key configured".to_string()
+                i18n::t!("d95b24a24825e6c7").to_string()
             } else {
-                format!("API key configured for {}", api_url)
+                i18n::t_args!("3113f909247641a1", api_url)
             }
         };
 
@@ -840,8 +873,9 @@ impl Render for ConfigurationView {
             ConfiguredApiCard::new("opencode-reset-key", configured_card_label)
                 .disabled(env_var_set)
                 .when(env_var_set, |this| {
-                    this.tooltip_label(format!(
-                        "To reset your API key, unset the {API_KEY_ENV_VAR_NAME} environment variable."
+                    this.tooltip_label(i18n::t!(
+                        "d402e5e520ed1b1e",
+                        API_KEY_ENV_VAR_NAME = API_KEY_ENV_VAR_NAME
                     ))
                 })
                 .on_click(cx.listener(|this, _, window, cx| this.reset_api_key(window, cx)))
@@ -850,37 +884,38 @@ impl Render for ConfigurationView {
 
         let api_key_section = v_flex()
             .on_action(cx.listener(Self::save_api_key))
-            .child(Label::new(
-                "To use OpenCode models in Zed, you need an API key:",
-            ).color(Color::Muted))
+            .child(Label::new(i18n::t!("b52cd45f2b152232")).color(Color::Muted))
             .child(
                 List::new()
                     .child(
                         ListBulletItem::new("")
-                            .child(Label::new("Sign in and get your key at").color(Color::Muted))
+                            .child(Label::new(i18n::t!("6c233ad9df453549")).color(Color::Muted))
                             .child(ButtonLink::new(
-                                "OpenCode Console",
+                                i18n::t!("f291b49e8011485f"),
                                 "https://opencode.ai/auth",
                             )),
                     )
                     .when(is_editing, |this| {
-                        this.child(ListBulletItem::new(
-                            "Paste your API key below and hit enter to start using OpenCode",
-                        ).label_color(Color::Muted))
+                        this.child(
+                            ListBulletItem::new(i18n::t!("2d5da040703dcc48"))
+                                .label_color(Color::Muted),
+                        )
                     }),
             )
             .child(api_key_control)
             .child(
-                Label::new(format!(
-                    "You can also set the {API_KEY_ENV_VAR_NAME} environment variable and restart Zed."
+                Label::new(i18n::t!(
+                    "db72caa0fa37b7f9",
+                    API_KEY_ENV_VAR_NAME = API_KEY_ENV_VAR_NAME
                 ))
                 .size(LabelSize::Small)
-                .color(Color::Muted).mt_1p5(),
+                .color(Color::Muted)
+                .mt_1p5(),
             )
             .into_any_element();
 
         if self.load_credentials_task.is_some() {
-            Label::new("Loading Credentials…").into_any_element()
+            Label::new(i18n::t!("301bd57882aa3f94")).into_any_element()
         } else {
             let settings = OpenCodeLanguageModelProvider::settings(cx);
             let show_zen = settings.show_zen_models;
@@ -888,11 +923,11 @@ impl Render for ConfigurationView {
 
             let subscription_toggles = v_flex()
                 .gap_2()
-                .child(Label::new("Subscriptions"))
+                .child(Label::new(i18n::t!("cf8efc450f718fbf")))
                 .child(
                     Switch::new("opencode-show-zen-models", show_zen.into())
                         .full_width(true)
-                        .label("Show Zen models")
+                        .label(i18n::t!("eb94cf0c7a03b1d1"))
                         .label_position(SwitchLabelPosition::Start)
                         .on_click(cx.listener(|this, state, window, cx| {
                             this.set_subscription_enabled(
@@ -907,7 +942,7 @@ impl Render for ConfigurationView {
                 .child(
                     Switch::new("opencode-show-go-models", show_go.into())
                         .full_width(true)
-                        .label("Show Go models")
+                        .label(i18n::t!("a38092f134abd260"))
                         .label_position(SwitchLabelPosition::Start)
                         .on_click(cx.listener(|this, state, window, cx| {
                             this.set_subscription_enabled(
@@ -920,9 +955,11 @@ impl Render for ConfigurationView {
                 );
 
             let no_subscriptions_warning = if !show_zen && !show_go {
-                Some(Banner::new().severity(Severity::Warning).child(Label::new(
-                    "No subscriptions enabled. Enable at least one subscription to use OpenCode.",
-                )))
+                Some(
+                    Banner::new()
+                        .severity(Severity::Warning)
+                        .child(Label::new(i18n::t!("9d4c0a5a0933e137"))),
+                )
             } else {
                 None
             };
@@ -961,7 +998,6 @@ mod tests {
     use http_client::{FakeHttpClient, Response};
     use language_model::{LanguageModelRequestMessage, MessageContent, Role};
     use parking_lot::Mutex;
-    use std::time::SystemTime;
 
     fn test_catalog() -> &'static str {
         r#"{
@@ -1101,11 +1137,10 @@ mod tests {
             .await
             .unwrap();
 
-        let (catalog, is_fresh) =
-            load_cached_catalog(fs.clone(), &cache_path, &cx.background_executor)
-                .await
-                .unwrap()
-                .unwrap();
+        let (catalog, is_fresh) = load_cached_catalog(fs.as_ref(), &cache_path)
+            .await
+            .unwrap()
+            .unwrap();
 
         assert!(is_fresh);
         assert_eq!(catalog, test_catalog());
@@ -1119,11 +1154,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(
-            load_cached_catalog(fs.clone(), &cache_path, &cx.background_executor)
-                .await
-                .is_err()
-        );
+        assert!(load_cached_catalog(fs.as_ref(), &cache_path).await.is_err());
         assert_eq!(fs.load(&cache_path).await.unwrap(), "not json");
     }
 

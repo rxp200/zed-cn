@@ -57,11 +57,16 @@ impl Azure {
 
     fn parse_visualstudio_com_url(&self, url: &RemoteUrl) -> Option<ParsedGitRemote> {
         let host = url.host_str()?;
+
+        if !host.ends_with(".visualstudio.com") {
+            return None;
+        }
+
         let organization = host.strip_suffix(".visualstudio.com")?;
 
         // HTTPS format: https://{organization}.visualstudio.com/{project}/_git/{repo}
         // or with DefaultCollection: https://{organization}.visualstudio.com/DefaultCollection/{project}/_git/{repo}
-        let mut path_segments = url.path_segments()?;
+        let mut path_segments = url.path_segments()?.peekable();
 
         let first_segment = path_segments.next()?;
         let project = if first_segment == "DefaultCollection" {

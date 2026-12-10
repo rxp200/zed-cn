@@ -40,9 +40,7 @@ use loaded_source_list::LoadedSourceList;
 use module_list::ModuleList;
 use project::{
     DebugScenarioContext, Project, WorktreeId,
-    debugger::session::{
-        self, Session, SessionEndReason, SessionEvent, SessionStateEvent, ThreadId, ThreadStatus,
-    },
+    debugger::session::{self, Session, SessionEvent, SessionStateEvent, ThreadId, ThreadStatus},
 };
 use rpc::proto::ViewId;
 use serde_json::Value;
@@ -357,7 +355,9 @@ impl Item for SubView {
                     cx.subscribe_in(&new_pane, window, RunningState::handle_pane_event),
                 );
                 debug_assert!(_previous_subscription.is_none());
-                running.panes.split(&this_pane, &new_pane, split_direction);
+                running
+                    .panes
+                    .split(&this_pane, &new_pane, split_direction, cx);
                 anyhow::Ok(new_pane)
             });
 
@@ -610,6 +610,7 @@ fn render_debugger_tab_bar(
                     .on_click(cx.listener(move |pane, _, _, cx| {
                         let is_zoomed = pane.is_zoomed();
                         pane.set_zoomed(!is_zoomed, cx);
+                        cx.notify();
                     }))
                     .tooltip({
                         let focus_handle = focus_handle.clone();
@@ -964,9 +965,7 @@ impl RunningState {
             cx.subscribe(
                 &session,
                 |this, session, event: &SessionStateEvent, cx| match event {
-                    SessionStateEvent::Shutdown(SessionEndReason::StopRequested)
-                        if session.read(cx).is_building() =>
-                    {
+                    SessionStateEvent::Shutdown if session.read(cx).is_building() => {
                         this.shutdown(cx);
                     }
                     _ => {}
@@ -1347,7 +1346,13 @@ impl RunningState {
             // This prevents the NodeJS REPL from appearing, which is not the desired behavior
             // The expected usage is for users to provide their own Node command, e.g., `node test.js`
             // This allows the NodeJS debug client to attach correctly
-            if args.iter().filter(|arg| !arg.starts_with("--")).count() > 1 {
+            if args
+                .iter()
+                .filter(|arg| !arg.starts_with("--"))
+                .collect::<Vec<_>>()
+                .len()
+                > 1
+            {
                 Some(args.remove(0))
             } else {
                 None
@@ -1627,7 +1632,7 @@ impl RunningState {
                 }
             }
             Event::Remove { .. } => {
-                let _did_find_pane = this.panes.remove(source_pane).is_ok();
+                let _did_find_pane = this.panes.remove(source_pane, cx).is_ok();
                 debug_assert!(_did_find_pane);
                 cx.notify();
             }
@@ -1758,7 +1763,9 @@ impl RunningState {
             return;
         };
 
-        self.select_thread(ThreadId(selected_thread.id), window, cx);
+        if Some(ThreadId(selected_thread.id)) != self.thread_id {
+            self.select_thread(ThreadId(selected_thread.id), window, cx);
+        }
     }
 
     pub fn selected_thread_id(&self) -> Option<ThreadId> {
@@ -1921,7 +1928,7 @@ impl RunningState {
                 if let Some(view) = terminal.terminal.as_ref() {
                     view.update(cx, |view, cx| {
                         view.terminal()
-                            .update(cx, |terminal, _| terminal.kill_active_task())
+                            .update(cx, |terminal, cx| terminal.kill_active_task(cx))
                     })
                 }
             })
@@ -2065,9 +2072,9 @@ impl RunningState {
         Member::Axis(group_root)
     }
 
-    pub(crate) fn invert_axies(&mut self) {
+    pub(crate) fn invert_axies(&mut self, cx: &mut App) {
         self.dock_axis = self.dock_axis.invert();
-        self.panes.invert_axies();
+        self.panes.invert_axies(cx);
     }
 }
 

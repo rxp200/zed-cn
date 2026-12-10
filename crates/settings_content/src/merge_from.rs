@@ -13,6 +13,7 @@
 /// * For other types (including Vec), a merge overwrites the current value.
 ///
 /// If you want to break the rules you can (e.g. ExtendingVec, or SaturatingBool).
+#[allow(unused)]
 pub trait MergeFrom {
     /// Merge from a source of the same type.
     fn merge_from(&mut self, other: &Self);
@@ -56,6 +57,7 @@ merge_from_overwrites!(
     std::path::PathBuf,
     std::sync::Arc<std::path::Path>,
     language_model_core::Speed,
+    gpui::Hsla,
 );
 
 impl<T: Clone + MergeFrom> MergeFrom for Option<T> {

@@ -198,6 +198,7 @@ impl TasksModal {
             picker.delegate.last_used_candidate_index = last_used_candidate_index;
             picker.delegate.candidates = Some(new_candidates);
             picker.refresh(window, cx);
+            cx.notify();
         })
     }
 }
@@ -372,7 +373,7 @@ impl PickerDelegate for TasksModalDelegate {
                         let index = delegate
                             .matches
                             .partition_point(|matching_task| matching_task.candidate_id <= index);
-                        (index != 0).then(|| index - 1)
+                        Some(index).and_then(|index| (index != 0).then(|| index - 1))
                     });
 
                     if delegate.matches.is_empty() {
@@ -568,7 +569,7 @@ impl PickerDelegate for TasksModalDelegate {
                                         .checked_sub(1);
                                     picker.refresh(window, cx);
                                 }))
-                                .tooltip(|_, cx| Tooltip::simple("Delete from Recent Tasks", cx)),
+                                .tooltip(|_, cx| Tooltip::simple(i18n::t!("bf33ec0bd2deb076"), cx)),
                         );
                         item.end_slot_on_hover(delete_button)
                     } else {

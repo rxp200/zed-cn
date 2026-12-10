@@ -1,6 +1,6 @@
 use anyhow::Result;
 use gpui::{FontId, GlyphId, SharedString};
-use gpui_util::collections::FxHashMap;
+use std::collections::HashMap;
 
 #[derive(Clone)]
 pub(crate) struct CanvasGlyph {
@@ -12,7 +12,7 @@ pub(crate) struct CanvasGlyph {
 #[derive(Default)]
 pub(crate) struct GlyphCache {
     glyphs: Vec<CanvasGlyph>,
-    ids_by_font: FxHashMap<(FontId, bool), FxHashMap<SharedString, GlyphId>>,
+    ids_by_font: HashMap<(FontId, bool), HashMap<SharedString, GlyphId>>,
 }
 
 impl GlyphCache {

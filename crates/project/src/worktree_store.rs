@@ -1,5 +1,4 @@
 use std::{
-    collections::BTreeMap,
     future::Future,
     path::{Path, PathBuf},
     sync::{
@@ -13,8 +12,8 @@ use collections::HashMap;
 use fs::{Fs, copy_recursive};
 use futures::{FutureExt, future::Shared};
 use gpui::{
-    App, AppContext as _, AsyncApp, BorrowAppContext, Context, Entity, EntityId, EventEmitter,
-    Global, Task, TaskExt, WeakEntity,
+    App, AppContext as _, AsyncApp, Context, Entity, EntityId, EventEmitter, Global, Task, TaskExt,
+    WeakEntity,
 };
 use itertools::Either;
 use postage::{prelude::Stream as _, watch};
@@ -22,8 +21,6 @@ use rpc::{
     AnyProtoClient, ErrorExt, TypedEnvelope,
     proto::{self, REMOTE_SERVER_PROJECT_ID},
 };
-use serde::{Deserialize, Serialize};
-use settings::SettingsStore;
 use text::ReplicaId;
 use util::{
     ResultExt,
@@ -49,21 +46,11 @@ use crate::{ProjectPath, trusted_worktrees::TrustedWorktrees};
 pub struct WorktreePaths {
     paths: PathList,
     main_paths: PathList,
-    delta_clones: BTreeMap<PathBuf, DeltaClone>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeltaClone {
-    pub path: PathBuf,
-    #[serde(default)]
-    pub is_linked_worktree: bool,
-    #[serde(default)]
-    pub checkout_path: Option<PathBuf>,
 }
 
 impl PartialEq for WorktreePaths {
     fn eq(&self, other: &Self) -> bool {
-        self.ordered_pairs().eq(other.ordered_pairs()) && self.delta_clones == other.delta_clones
+        self.ordered_pairs().eq(other.ordered_pairs())
     }
 }
 
@@ -86,55 +73,7 @@ impl WorktreePaths {
         Ok(Self {
             paths: folder_paths,
             main_paths: main_worktree_paths,
-            delta_clones: BTreeMap::new(),
         })
-    }
-
-    pub fn with_delta_clones(
-        mut self,
-        delta_clones: impl IntoIterator<Item = (PathBuf, DeltaClone)>,
-    ) -> Self {
-        self.delta_clones = delta_clones
-            .into_iter()
-            .filter(|(folder_path, _)| self.paths.paths().contains(folder_path))
-            .collect();
-        self
-    }
-
-    pub fn with_serialized_delta_clones(self, delta_clones: Option<&str>) -> Self {
-        let delta_clones = delta_clones
-            .and_then(|delta_clones| {
-                serde_json::from_str::<BTreeMap<PathBuf, DeltaClone>>(delta_clones).log_err()
-            })
-            .unwrap_or_default();
-        self.with_delta_clones(delta_clones)
-    }
-
-    pub fn serialized_delta_clones(&self) -> Option<String> {
-        if self.delta_clones.is_empty() {
-            return None;
-        }
-        serde_json::to_string(&self.delta_clones).log_err()
-    }
-
-    pub fn delta_clones(&self) -> &BTreeMap<PathBuf, DeltaClone> {
-        &self.delta_clones
-    }
-
-    pub fn delta_clone(&self, folder_path: &Path) -> Option<&DeltaClone> {
-        self.delta_clones.get(folder_path)
-    }
-
-    pub fn set_delta_clone(&mut self, folder_path: &Path, delta_clone: Option<DeltaClone>) {
-        match delta_clone {
-            Some(delta_clone) if self.paths.paths().iter().any(|path| path == folder_path) => {
-                self.delta_clones
-                    .insert(folder_path.to_path_buf(), delta_clone);
-            }
-            _ => {
-                self.delta_clones.remove(folder_path);
-            }
-        }
     }
 
     /// Build for non-linked worktrees where main == folder for every path.
@@ -142,7 +81,6 @@ impl WorktreePaths {
         Self {
             paths: folder_paths.clone(),
             main_paths: folder_paths.clone(),
-            delta_clones: BTreeMap::new(),
         }
     }
 
@@ -181,16 +119,8 @@ impl WorktreePaths {
             .ordered_pairs()
             .map(|(m, f)| (m.clone(), f.clone()))
             .unzip();
-        if let Some((main, _)) = mains
-            .iter_mut()
-            .zip(&folders)
-            .find(|(_, folder)| folder.as_path() == folder_path)
-        {
-            *main = main_path.to_path_buf();
-        } else {
-            mains.push(main_path.to_path_buf());
-            folders.push(folder_path.to_path_buf());
-        }
+        mains.push(main_path.to_path_buf());
+        folders.push(folder_path.to_path_buf());
         self.main_paths = PathList::new(&mains);
         self.paths = PathList::new(&folders);
     }
@@ -205,8 +135,6 @@ impl WorktreePaths {
             .unzip();
         self.main_paths = PathList::new(&mains);
         self.paths = PathList::new(&folders);
-        self.delta_clones
-            .retain(|folder_path, _| folders.contains(folder_path));
     }
 
     /// Remove all pairs whose folder path matches the given path.
@@ -219,7 +147,6 @@ impl WorktreePaths {
             .unzip();
         self.main_paths = PathList::new(&mains);
         self.paths = PathList::new(&folders);
-        self.delta_clones.remove(folder_path);
     }
 }
 
@@ -284,6 +211,11 @@ pub struct WorktreeStore {
     retain_worktrees: bool,
     worktrees: Vec<WorktreeHandle>,
     scanning_enabled: bool,
+    /// Overrides the scan depth sent to the remote host for subsequently
+    /// created worktrees. Terminal workspaces use this to avoid indexing the
+    /// entire remote home directory eagerly.
+    scan_depth_override: Option<u32>,
+    #[allow(clippy::type_complexity)]
     loading_worktrees:
         HashMap<Arc<SanitizedPath>, Shared<Task<Result<Entity<Worktree>, Arc<anyhow::Error>>>>>,
     initial_scan_complete: (watch::Sender<bool>, watch::Receiver<bool>),
@@ -305,9 +237,28 @@ pub enum WorktreeStoreEvent {
 
 impl EventEmitter<WorktreeStoreEvent> for WorktreeStore {}
 
+/// Returns whether `abs_path` can name a directory on the project host.
+///
+/// The path is interpreted with the project host's path style, because the
+/// client's own path style says nothing about where the project lives. A
+/// relative path, or an absolute path from another platform (for example a
+/// Windows drive path sent to a POSIX host), would otherwise be resolved by
+/// the host against its own working directory or home directory and produce a
+/// root that can never exist.
+fn is_path_on_project_host(abs_path: &str, path_style: PathStyle) -> bool {
+    if abs_path == "~" || abs_path.starts_with("~/") || abs_path.starts_with("~\\") {
+        return true;
+    }
+    path_style.is_absolute(Path::new(abs_path))
+}
+
 impl WorktreeStore {
     pub fn init(client: &AnyProtoClient) {
         client.add_entity_request_handler(Self::handle_create_project_entry);
+        client.add_entity_request_handler(Self::handle_begin_entry_upload);
+        client.add_entity_request_handler(Self::handle_write_entry_chunk);
+        client.add_entity_request_handler(Self::handle_finish_entry_upload);
+        client.add_entity_request_handler(Self::handle_abort_entry_upload);
         client.add_entity_request_handler(Self::handle_copy_project_entry);
         client.add_entity_request_handler(Self::handle_delete_project_entry);
         client.add_entity_request_handler(Self::handle_trash_project_entry);
@@ -332,6 +283,7 @@ impl WorktreeStore {
             downstream_client: None,
             worktrees: Vec::new(),
             scanning_enabled: true,
+            scan_depth_override: None,
             retain_worktrees,
             initial_scan_complete: watch::channel_with(true),
             state: WorktreeStoreState::Local { fs },
@@ -352,6 +304,7 @@ impl WorktreeStore {
             downstream_client: None,
             worktrees: Vec::new(),
             scanning_enabled: true,
+            scan_depth_override: None,
             retain_worktrees,
             initial_scan_complete: watch::channel_with(true),
             state: WorktreeStoreState::Remote {
@@ -360,6 +313,12 @@ impl WorktreeStore {
                 path_style,
             },
         }
+    }
+
+    /// Overrides the scan depth sent to the remote host for subsequently
+    /// created worktrees. Must be set before the worktree is created.
+    pub fn set_scan_depth_override(&mut self, depth: Option<u32>) {
+        self.scan_depth_override = depth;
     }
 
     pub fn next_worktree_id(&self) -> impl Future<Output = Result<WorktreeId>> + use<> {
@@ -579,8 +538,14 @@ impl WorktreeStore {
     ) -> Task<Result<(Entity<Worktree>, Arc<RelPath>)>> {
         let abs_path = abs_path.as_ref();
         if let Some((tree, relative_path)) = self.find_worktree(abs_path, cx) {
+            log::debug!(
+                "[open-debug] reusing worktree {} for {:?}",
+                tree.read(cx).id(),
+                abs_path
+            );
             Task::ready(Ok((tree, relative_path)))
         } else {
+            log::debug!("[open-debug] creating worktree for {:?}", abs_path);
             let worktree = self.create_worktree(abs_path, visible, cx);
             cx.background_spawn(async move { Ok((worktree.await?, RelPath::empty_arc())) })
         }
@@ -851,6 +816,10 @@ impl WorktreeStore {
         cx: &mut Context<Self>,
     ) -> Task<Result<Entity<Worktree>>> {
         let abs_path: Arc<SanitizedPath> = SanitizedPath::new_arc(&abs_path);
+        log::debug!(
+            "[open-debug] create_worktree path={:?} visible={visible}",
+            abs_path
+        );
         let is_via_collab = matches!(&self.state, WorktreeStoreState::Remote { upstream_client, .. } if upstream_client.is_via_collab());
         if !self.loading_worktrees.contains_key(&abs_path) {
             let task = match &self.state {
@@ -944,6 +913,19 @@ impl WorktreeStore {
         if abs_path.is_empty() {
             abs_path = "~/".to_string();
         }
+        if !is_path_on_project_host(&abs_path, path_style) {
+            let message = format!(
+                "cannot open `{abs_path}` on the project host: it is not an absolute {} path",
+                if path_style.is_posix() {
+                    "POSIX"
+                } else {
+                    "Windows"
+                }
+            );
+            log::warn!("{message}");
+            return Task::ready(Err(Arc::new(anyhow!(message))));
+        }
+        let scan_depth_override = self.scan_depth_override;
 
         cx.spawn(async move |this, cx| {
             let this = this.upgrade().context("Dropped worktree store")?;
@@ -954,6 +936,7 @@ impl WorktreeStore {
                     project_id: REMOTE_SERVER_PROJECT_ID,
                     path: path.to_proto(),
                     visible,
+                    file_scan_depth: scan_depth_override,
                 })
                 .await?;
 
@@ -970,11 +953,6 @@ impl WorktreeStore {
                 .unwrap_or(root_path_buf.to_string_lossy().into_owned());
 
             let worktree = cx.update(|cx| {
-                cx.update_global::<SettingsStore, _>(|store, cx| {
-                    store
-                        .clear_local_settings(WorktreeId::from_proto(response.worktree_id), cx)
-                        .log_err();
-                });
                 Worktree::remote(
                     REMOTE_SERVER_PROJECT_ID,
                     ReplicaId::REMOTE_SERVER,
@@ -1098,7 +1076,6 @@ impl WorktreeStore {
                         worktree_id,
                     ));
                 }
-                worktree::Event::UpdatedRootAbsPath { .. } => {}
             }
         })
         .detach();
@@ -1146,6 +1123,21 @@ impl WorktreeStore {
         self.send_project_updates(cx);
     }
 
+    pub fn worktree_for_main_worktree_path(
+        &self,
+        path: &Path,
+        cx: &App,
+    ) -> Option<Entity<Worktree>> {
+        self.visible_worktrees(cx).find(|worktree| {
+            let worktree = worktree.read(cx);
+            if let Some(common_dir) = worktree.root_repo_common_dir() {
+                common_dir.parent() == Some(path)
+            } else {
+                worktree.abs_path().as_ref() == path
+            }
+        })
+    }
+
     fn upstream_client(&self) -> Option<(AnyProtoClient, u64)> {
         match &self.state {
             WorktreeStoreState::Remote {
@@ -1181,7 +1173,7 @@ impl WorktreeStore {
                 let push_strong_handle =
                     self.retain_worktrees || old_worktree.read(cx).is_visible();
                 let handle = if push_strong_handle {
-                    WorktreeHandle::Strong(old_worktree)
+                    WorktreeHandle::Strong(old_worktree.clone())
                 } else {
                     WorktreeHandle::Weak(old_worktree.downgrade())
                 };
@@ -1394,6 +1386,58 @@ impl WorktreeStore {
         Worktree::handle_create_entry(worktree, envelope.payload, cx).await
     }
 
+    pub async fn handle_begin_entry_upload(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::BeginProjectEntryUpload>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::BeginProjectEntryUploadResponse> {
+        let worktree = this.update(&mut cx, |this, cx| {
+            let worktree_id = WorktreeId::from_proto(envelope.payload.worktree_id);
+            this.worktree_for_id(worktree_id, cx)
+                .context("worktree not found")
+        })?;
+        Worktree::handle_begin_entry_upload(worktree, envelope.payload, cx).await
+    }
+
+    pub async fn handle_write_entry_chunk(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::WriteProjectEntryChunk>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::WriteProjectEntryChunkResponse> {
+        let worktree = this.update(&mut cx, |this, cx| {
+            let worktree_id = WorktreeId::from_proto(envelope.payload.worktree_id);
+            this.worktree_for_id(worktree_id, cx)
+                .context("worktree not found")
+        })?;
+        Worktree::handle_write_entry_chunk(worktree, envelope.payload, cx).await
+    }
+
+    pub async fn handle_finish_entry_upload(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::FinishProjectEntryUpload>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::FinishProjectEntryUploadResponse> {
+        let worktree = this.update(&mut cx, |this, cx| {
+            let worktree_id = WorktreeId::from_proto(envelope.payload.worktree_id);
+            this.worktree_for_id(worktree_id, cx)
+                .context("worktree not found")
+        })?;
+        Worktree::handle_finish_entry_upload(worktree, envelope.payload, cx).await
+    }
+
+    pub async fn handle_abort_entry_upload(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::AbortProjectEntryUpload>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::AbortProjectEntryUploadResponse> {
+        let worktree = this.update(&mut cx, |this, cx| {
+            let worktree_id = WorktreeId::from_proto(envelope.payload.worktree_id);
+            this.worktree_for_id(worktree_id, cx)
+                .context("worktree not found")
+        })?;
+        Worktree::handle_abort_entry_upload(worktree, envelope.payload, cx).await
+    }
+
     pub async fn handle_copy_project_entry(
         this: Entity<Self>,
         envelope: TypedEnvelope<proto::CopyProjectEntry>,
@@ -1572,65 +1616,30 @@ impl WorktreeStore {
         }
     }
 
-    pub(crate) fn paths(&self, cx: &App) -> WorktreePaths {
-        self.worktree_paths(true, cx)
-    }
-
-    pub(crate) fn git_paths(&self, cx: &App) -> WorktreePaths {
-        self.worktree_paths(false, cx)
-    }
-
-    fn worktree_paths(&self, group_by_source: bool, cx: &App) -> WorktreePaths {
-        let mut delta_clones = BTreeMap::new();
+    pub fn paths(&self, cx: &App) -> WorktreePaths {
         let (mains, folders): (Vec<PathBuf>, Vec<PathBuf>) = self
             .visible_worktrees(cx)
             .map(|worktree| {
                 let snapshot = worktree.read(cx).snapshot();
                 let folder_path = snapshot.abs_path().to_path_buf();
-                let main_path =
-                    snapshot
-                        .root_repo_common_dir()
-                        .map_or(folder_path.as_path(), |common_dir| {
-                            crate::git_store::root_repository_group_path(
-                                &folder_path,
-                                common_dir,
-                                snapshot.root_repo_is_linked_worktree(),
-                                snapshot
-                                    .root_repo_source_common_dir()
-                                    .filter(|_| group_by_source)
-                                    .map(|source_common_dir| source_common_dir.as_ref()),
-                                snapshot.path_style(),
-                            )
-                        });
-                if let Some(common_dir) = snapshot.root_repo_common_dir()
-                    && main_path
-                        != crate::git_store::root_repository_group_path(
-                            &folder_path,
-                            common_dir,
-                            snapshot.root_repo_is_linked_worktree(),
-                            None,
-                            snapshot.path_style(),
-                        )
-                {
-                    delta_clones.insert(
-                        folder_path.clone(),
-                        DeltaClone {
-                            path: common_dir.to_path_buf(),
-                            is_linked_worktree: snapshot.root_repo_is_linked_worktree(),
-                            checkout_path: snapshot
-                                .root_repo_work_directory()
-                                .map(|work_directory| work_directory.to_path_buf()),
-                        },
-                    );
-                }
-                (main_path.to_path_buf(), folder_path)
+                let main_path = snapshot
+                    .root_repo_common_dir()
+                    .filter(|dir| !crate::git_store::is_submodule_git_dir(dir))
+                    .map(|dir| crate::git_store::repo_identity_path(dir, snapshot.path_style()))
+                    .filter(|repo_path| {
+                        snapshot.root_repo_is_linked_worktree()
+                            || *repo_path == folder_path.as_path()
+                            || !folder_path.starts_with(*repo_path)
+                    })
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| folder_path.clone());
+                (main_path, folder_path)
             })
             .unzip();
 
         WorktreePaths {
             paths: PathList::new(&folders),
             main_paths: PathList::new(&mains),
-            delta_clones,
         }
     }
 }
@@ -1647,5 +1656,30 @@ impl WorktreeHandle {
             WorktreeHandle::Strong(handle) => Some(handle.clone()),
             WorktreeHandle::Weak(handle) => handle.upgrade(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_paths_of_the_project_host_reach_the_project_host() {
+        let posix = PathStyle::Unix;
+        assert!(is_path_on_project_host("/home/user/project", posix));
+        assert!(is_path_on_project_host("~", posix));
+        assert!(is_path_on_project_host("~/project", posix));
+        assert!(!is_path_on_project_host(
+            r"C:\Users\user\.ssh\config",
+            posix
+        ));
+        assert!(!is_path_on_project_host(r"relative\folder", posix));
+        assert!(!is_path_on_project_host("", posix));
+
+        let windows = PathStyle::Windows;
+        assert!(is_path_on_project_host(r"C:\Users\user\project", windows));
+        assert!(is_path_on_project_host("~/project", windows));
+        assert!(!is_path_on_project_host("/home/user/project", windows));
+        assert!(!is_path_on_project_host("project", windows));
     }
 }

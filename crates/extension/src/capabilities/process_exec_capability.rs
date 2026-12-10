@@ -35,7 +35,11 @@ impl ProcessExecCapability {
             }
         }
 
-        self.args.len() >= desired_args.len()
+        if self.args.len() < desired_args.len() {
+            return false;
+        }
+
+        true
     }
 }
 

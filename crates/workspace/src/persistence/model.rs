@@ -5,12 +5,12 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use async_recursion::async_recursion;
-use collections::{HashSet, IndexSet};
+use collections::IndexSet;
 use db::sqlez::{
     bindable::{Bind, Column, StaticColumnCount},
     statement::Statement,
 };
-use gpui::{AsyncWindowContext, Axis, Entity, WeakEntity, WindowId};
+use gpui::{AsyncWindowContext, Entity, WeakEntity, WindowId};
 
 use language::{Toolchain, ToolchainScope};
 use project::{
@@ -24,7 +24,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use util::{ResultExt, path_list::SerializedPathList, paths::PathStyle};
+use util::{ResultExt, path_list::SerializedPathList};
 use uuid::Uuid;
 
 #[derive(
@@ -43,6 +43,13 @@ pub(crate) enum RemoteConnectionKind {
 pub enum SerializedWorkspaceLocation {
     Local,
     Remote(RemoteConnectionOptions),
+}
+
+impl SerializedWorkspaceLocation {
+    /// Get sorted paths
+    pub fn sorted_paths(&self) -> Arc<Vec<PathBuf>> {
+        unimplemented!()
+    }
 }
 
 /// A workspace entry from a previous session, containing all the info needed
@@ -71,7 +78,7 @@ impl SerializedProjectGroup {
     pub fn from_group(key: &ProjectGroupKey, expanded: bool) -> Self {
         Self {
             path_list: key.path_list().serialize(),
-            location: match key.host().cloned() {
+            location: match key.host() {
                 Some(host) => SerializedWorkspaceLocation::Remote(host),
                 None => SerializedWorkspaceLocation::Local,
             },
@@ -133,6 +140,9 @@ pub(crate) struct SerializedWorkspace {
     pub(crate) center_group: SerializedPaneGroup,
     pub(crate) window_bounds: Option<SerializedWindowBounds>,
     pub(crate) centered_layout: bool,
+    /// Whether this workspace was opened as a remote terminal workspace
+    /// (a terminal-centric remote session) rather than a regular remote project.
+    pub(crate) remote_terminal_mode: bool,
     pub(crate) display: Option<Uuid>,
     pub(crate) docks: DockStructure,
     pub(crate) session_id: Option<String>,
@@ -141,7 +151,6 @@ pub(crate) struct SerializedWorkspace {
     pub(crate) user_toolchains: BTreeMap<ToolchainScope, IndexSet<Toolchain>>,
     pub(crate) recent_navigation_history: Vec<PathBuf>,
     pub(crate) window_id: Option<u64>,
-    pub(crate) path_style: PathStyle,
 }
 
 #[derive(Debug, PartialEq, Clone, Default, Serialize, Deserialize)]
@@ -233,63 +242,6 @@ pub(crate) enum SerializedPaneGroup {
         children: Vec<SerializedPaneGroup>,
     },
     Pane(SerializedPane),
-}
-
-impl SerializedPaneGroup {
-    pub(crate) fn with_panes_opened_while_restoring(mut self, mut opened: Self) -> Self {
-        let mut opened_item_ids = HashSet::default();
-        let mut opened_pane_is_active = false;
-        opened.for_each_pane(&mut |pane| {
-            opened_item_ids.extend(pane.children.iter().map(|item| item.item_id));
-            opened_pane_is_active |= pane.active;
-        });
-        if opened_item_ids.is_empty() {
-            return self;
-        }
-        self.for_each_pane(&mut |pane| {
-            let replaced_pinned_items = pane
-                .children
-                .iter()
-                .take(pane.pinned_count)
-                .filter(|item| opened_item_ids.contains(&item.item_id))
-                .count();
-            pane.children
-                .retain(|item| !opened_item_ids.contains(&item.item_id));
-            pane.pinned_count -= replaced_pinned_items;
-            pane.active &= !opened_pane_is_active;
-        });
-        Self::Group {
-            axis: SerializedAxis(Axis::Horizontal),
-            children: vec![self, opened],
-            flexes: None,
-        }
-    }
-
-    fn for_each_pane(&mut self, update: &mut impl FnMut(&mut SerializedPane)) {
-        match self {
-            Self::Pane(pane) => update(pane),
-            Self::Group { children, .. } => {
-                for child in children {
-                    child.for_each_pane(update);
-                }
-            }
-        }
-    }
-}
-
-pub(crate) fn add_saved_rows<T>(
-    rows: &mut BTreeMap<Arc<Path>, Vec<T>>,
-    saved_rows: BTreeMap<Arc<Path>, Vec<T>>,
-    row: impl Fn(&T) -> u32,
-) {
-    for (path, saved_rows) in saved_rows {
-        let rows = rows.entry(path).or_default();
-        for saved_row in saved_rows {
-            if !rows.iter().any(|existing| row(existing) == row(&saved_row)) {
-                rows.push(saved_row);
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -416,7 +368,12 @@ impl SerializedPane {
         let mut preview_item_index = None;
         for (index, item) in self.children.iter().enumerate() {
             let project = project.clone();
-            item_tasks.push(pane.update_in(cx, |_, window, cx| {
+            let diagnostic = zlog::diagnostics::DiagnosticSpan::new("restore_item");
+            diagnostic.record(format_args!(
+                "workspace={workspace_id:?} index={index} kind={:?} item={}",
+                item.kind, item.item_id
+            ));
+            let task = pane.update_in(cx, |_, window, cx| {
                 SerializableItemRegistry::deserialize(
                     &item.kind,
                     project,
@@ -426,7 +383,16 @@ impl SerializedPane {
                     window,
                     cx,
                 )
-            })?);
+            })?;
+            item_tasks.push(async move {
+                let result = task.await;
+                diagnostic.record(format_args!(
+                    "result={}",
+                    if result.is_ok() { "ok" } else { "error" }
+                ));
+                diagnostic.finish();
+                result
+            });
             if item.active {
                 active_item_index = Some(index);
             }
@@ -435,29 +401,16 @@ impl SerializedPane {
             }
         }
 
-        let items = futures::future::join_all(item_tasks)
-            .await
-            .into_iter()
-            .map(|item_handle| item_handle.log_err())
-            .collect::<Vec<_>>();
+        let mut items = Vec::new();
+        for item_handle in futures::future::join_all(item_tasks).await {
+            let item_handle = item_handle.log_err();
+            items.push(item_handle.clone());
 
-        // `items` keeps a `None` for every item that failed to deserialize, and those
-        // are never added to the pane. Counting them would leave the pinned count
-        // pointing past the pinned tabs and pin unpinned ones in their place. It's set
-        // before adding the items so that `max_tabs` can't close the pinned ones.
-        let pinned_count = items
-            .iter()
-            .take(self.pinned_count)
-            .filter(|item| item.is_some())
-            .count();
-        pane.update(cx, |pane, _| {
-            pane.set_pinned_count(pinned_count);
-        })?;
-
-        for item_handle in items.iter().flatten() {
-            pane.update_in(cx, |pane, window, cx| {
-                pane.add_item(item_handle.clone(), true, true, None, window, cx);
-            })?;
+            if let Some(item_handle) = item_handle {
+                pane.update_in(cx, |pane, window, cx| {
+                    pane.add_item(item_handle.clone(), true, true, None, window, cx);
+                })?;
+            }
         }
 
         if let Some(active_item) = active_item_index.and_then(|index| items.get(index)?.clone()) {
@@ -473,6 +426,18 @@ impl SerializedPane {
                 pane.set_preview_item_id(Some(preview_item.item_id()), cx);
             })?;
         }
+
+        // `items` keeps a `None` for every item that failed to deserialize, and those
+        // were never added to the pane. Counting them would leave the pinned count
+        // pointing past the pinned tabs and pin unpinned ones in their place.
+        let pinned_count = items
+            .iter()
+            .take(self.pinned_count)
+            .filter(|item| item.is_some())
+            .count();
+        pane.update(cx, |pane, _| {
+            pane.set_pinned_count(pinned_count);
+        })?;
 
         anyhow::Ok(items)
     }

@@ -37,6 +37,7 @@ use std::{
         atomic::{self, AtomicBool},
     },
     time::Duration,
+    u32,
 };
 
 use outline_panel_settings::{DockSide, FolderIndicator, OutlinePanelSettings, ShowIndentGuides};
@@ -1071,7 +1072,7 @@ impl OutlinePanel {
         cx.new(|cx| {
             let filter_editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
-                editor.set_placeholder_text("Search buffer symbols…", window, cx);
+                editor.set_placeholder_text(i18n::t!("e91ad374cf85632a"), window, cx);
                 editor
             });
             let filter_update_subscription = cx.subscribe_in(
@@ -1170,9 +1171,8 @@ impl OutlinePanel {
                             outline_panel.default_depth_applied_buffers = outline_panel
                                 .buffers
                                 .iter()
-                                .filter(|(_, buffer)| match &buffer.outlines {
-                                    OutlineState::Outlines(outlines) => !outlines.is_empty(),
-                                    _ => false,
+                                .filter(|(_, buffer)| {
+                                    matches!(buffer.outlines, OutlineState::Outlines(_))
                                 })
                                 .map(|(buffer_id, _)| *buffer_id)
                                 .collect();
@@ -1797,7 +1797,10 @@ impl OutlinePanel {
                 .first()
                 .is_some_and(|entry| entry.path.is_empty()),
             PanelEntry::Fs(FsEntry::ExternalFile(_)) => false,
-            PanelEntry::Outline(_) | PanelEntry::Search(_) => return,
+            PanelEntry::Outline(_) | PanelEntry::Search(_) => {
+                cx.notify();
+                return;
+            }
         };
         let auto_fold_dirs = OutlinePanelSettings::get_global(cx).auto_fold_dirs;
         let is_foldable = auto_fold_dirs && !is_root && self.is_foldable(&entry);
@@ -1809,15 +1812,18 @@ impl OutlinePanel {
                     ui::utils::reveal_in_file_manager_label(false),
                     Box::new(RevealInFileManager),
                 )
-                .action("Open in Terminal", Box::new(OpenInTerminal))
+                .action(i18n::t!("a04c3bc562c5f568"), Box::new(OpenInTerminal))
                 .when(is_unfoldable, |menu| {
-                    menu.action("Unfold Directory", Box::new(UnfoldDirectory))
+                    menu.action(i18n::t!("a49f5287fc9ef2d0"), Box::new(UnfoldDirectory))
                 })
                 .when(is_foldable, |menu| {
-                    menu.action("Fold Directory", Box::new(FoldDirectory))
+                    menu.action(i18n::t!("7b4c4c37a5658899"), Box::new(FoldDirectory))
                 })
                 .separator()
-                .action("Copy Path", Box::new(zed_actions::workspace::CopyPath))
+                .action(
+                    i18n::t!("b97c49acb93028ec"),
+                    Box::new(zed_actions::workspace::CopyPath),
+                )
                 .action(
                     "Copy Relative Path",
                     Box::new(zed_actions::workspace::CopyRelativePath),
@@ -2954,8 +2960,8 @@ impl OutlinePanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let settings = OutlinePanelSettings::get_global(cx);
-        let file_icons = settings.file_icons;
         let indicator = settings.folder_indicator;
+        let file_icons = settings.file_icons;
         let indicators = FileIcons::get_folder_indicators(indicator, is_expanded, path, cx);
         let chevron = indicators.chevron.map(|path| {
             self.expand_collapse_icon(
@@ -2968,11 +2974,7 @@ impl OutlinePanel {
         let icon = indicators
             .icon
             .map(|path| Icon::from_path(path).color(color).into_any_element());
-
-        // In the case a file row shows both the chevron and an icon, we need to
-        // ensure that folder rows also use two slots, so they line up.
-        let file_uses_two_slots = file_icons && !self.hide_symbols_active(cx);
-        let (leading, trailing) = if indicator == FolderIndicator::Both || file_uses_two_slots {
+        let (leading, trailing) = if file_icons || indicator == FolderIndicator::Both {
             (
                 chevron.unwrap_or_else(empty_icon),
                 Some(icon.unwrap_or_else(empty_icon)),
@@ -2980,7 +2982,6 @@ impl OutlinePanel {
         } else {
             (chevron.or(icon).unwrap_or_else(empty_icon), None)
         };
-
         h_flex()
             .flex_none()
             .gap_0p5()
@@ -3005,22 +3006,15 @@ impl OutlinePanel {
             (settings.file_icons || settings.folder_indicator == FolderIndicator::Both)
                 .then(empty_icon)
         });
-        let expand_collapse_icon = if !self.hide_symbols_active(cx) {
-            Some(self.chevron_toggle(PanelEntry::Fs(entry.clone()), is_expanded, color, cx))
+        let expand_collapse_icon = if self.hide_symbols_active(cx) {
+            empty_icon()
         } else {
-            (settings.folder_indicator == FolderIndicator::Both).then(empty_icon)
+            self.chevron_toggle(PanelEntry::Fs(entry.clone()), is_expanded, color, cx)
         };
-
-        // Always keep one slot so the label lines up with the folder rows,
-        // which always use at least one.
-        if expand_collapse_icon.is_none() && icon.is_none() {
-            return empty_icon();
-        }
-
         h_flex()
             .flex_none()
             .gap_0p5()
-            .children(expand_collapse_icon)
+            .child(expand_collapse_icon)
             .children(icon)
             .into_any_element()
     }
@@ -3063,27 +3057,24 @@ impl OutlinePanel {
                 })
             })
             .cursor_pointer()
+            // Inset the row so its rounded highlight reads as a card, matching the
+            // project panel and the activity bar.
+            .mx(ui::LIST_ITEM_HIGHLIGHT_INSET)
             .child(
                 ListItem::new(item_id)
                     .indent_level(depth)
                     .indent_step_size(px(settings.indent_size))
+                    .rounded()
                     .toggle_state(is_active)
                     .child(
                         h_flex()
-                            .child(
-                                h_flex()
-                                    .min_w(px(16.))
-                                    .justify_center()
-                                    .child(icon_element)
-                                    .debug_selector(|| "outline-panel-entry-icons".to_owned()),
-                            )
+                            .child(h_flex().min_w(px(16.)).justify_center().child(icon_element))
                             .child(
                                 h_flex()
                                     .h_6()
                                     .child(label_element)
                                     .ml_1()
-                                    .when(is_deleted, |this| this.line_through())
-                                    .debug_selector(|| "outline-panel-entry-label".to_owned()),
+                                    .when(is_deleted, |this| this.line_through()),
                             ),
                     )
                     .on_secondary_mouse_down(cx.listener(
@@ -3837,10 +3828,9 @@ impl OutlinePanel {
                         .update_in(cx, |outline_panel, window, cx| {
                             let pending_default_depth =
                                 outline_panel.pending_default_expansion_depth.filter(|_| {
-                                    !fetched_outlines.is_empty()
-                                        && outline_panel
-                                            .default_depth_applied_buffers
-                                            .insert(buffer_id)
+                                    outline_panel
+                                        .default_depth_applied_buffers
+                                        .insert(buffer_id)
                                 });
 
                             let mut entries_changed = false;
@@ -5305,7 +5295,7 @@ impl OutlinePanel {
                     h_flex()
                         .gap_1()
                         .justify_center()
-                        .child(Label::new("Toggle Panel With").color(Color::Muted))
+                        .child(Label::new(i18n::t!("32a0c71b85c05235")).color(Color::Muted))
                         .child({
                             let key_binding = match self.position(window, cx) {
                                 DockPosition::Left => {
@@ -5413,7 +5403,10 @@ impl OutlinePanel {
                                 }
                             })
                             .with_render_fn(cx.entity(), move |outline_panel, params, _, _| {
-                                const LEFT_OFFSET: Pixels = ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET;
+                                // Rows are inset by `LIST_ITEM_HIGHLIGHT_INSET`, so their
+                                // indent guides move with them.
+                                let left_offset = ui::LIST_ITEM_INDENT_GUIDE_LEFT_OFFSET
+                                    + ui::LIST_ITEM_HIGHLIGHT_INSET;
 
                                 let indent_size = params.indent_size;
                                 let item_height = params.item_height;
@@ -5429,7 +5422,7 @@ impl OutlinePanel {
                                     .map(|(ix, layout)| {
                                         let bounds = Bounds::new(
                                             point(
-                                                layout.offset.x * indent_size + LEFT_OFFSET,
+                                                layout.offset.x * indent_size + left_offset,
                                                 layout.offset.y * item_height,
                                             ),
                                             size(px(1.), layout.length * item_height),
@@ -5453,7 +5446,7 @@ impl OutlinePanel {
                 .child(list_contents.size_full().flex_shrink_1())
                 .custom_scrollbars(
                     Scrollbars::for_settings::<OutlinePanelSettingsScrollbarProxy>()
-                        .tracked_scroll_handle(&self.scroll_handle)
+                        .tracked_scroll_handle(&self.scroll_handle.clone())
                         .with_track_along(
                             ScrollAxes::Horizontal,
                             cx.theme().colors().panel_background,
@@ -5487,9 +5480,9 @@ impl OutlinePanel {
         let show_symbols_toggle = self.multi_buffer_active(cx);
         let hide_symbols = self.hide_symbols_active(cx);
         let (hide_symbols_icon, hide_symbols_tooltip) = if hide_symbols {
-            (IconName::FileCodeOff, "Show Symbols")
+            (IconName::FileCodeOff, i18n::t!("d27ac93dd575e204"))
         } else {
-            (IconName::FileCode, "Hide Symbols")
+            (IconName::FileCode, i18n::t!("1c183e690a9a315e"))
         };
 
         h_flex()
@@ -5515,7 +5508,7 @@ impl OutlinePanel {
                         this.child(
                             IconButton::new("clear_filter", IconName::Close)
                                 .shape(IconButtonShape::Square)
-                                .tooltip(Tooltip::text("Clear Filter"))
+                                .tooltip(Tooltip::text(i18n::t!("657d9cbf45ec9e6a")))
                                 .on_click(cx.listener(|outline_panel, _, window, cx| {
                                     outline_panel.filter_editor.update(cx, |editor, cx| {
                                         editor.set_text("", window, cx);
@@ -5798,7 +5791,7 @@ impl Render for OutlinePanel {
                         .gap_0p5()
                         .border_b_1()
                         .border_color(cx.theme().colors().border_variant)
-                        .child(Label::new("Searching:").color(Color::Muted))
+                        .child(Label::new(i18n::t!("0f7df62bdd1df7cf")).color(Color::Muted))
                         .child(Label::new(query_text)),
                 )
             })
@@ -13111,221 +13104,6 @@ test/
     }
 
     #[gpui::test]
-    async fn test_default_depth_applies_to_outlines_loaded_later(cx: &mut TestAppContext) {
-        init_test(cx);
-        cx.update(|cx| {
-            SettingsStore::update_global(cx, |store, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings
-                        .outline_panel
-                        .get_or_insert_default()
-                        .expand_outlines_with_depth = Some(0);
-                });
-            });
-        });
-
-        let fs = FakeFs::new(cx.background_executor.clone());
-        fs.insert_tree(
-            path!("/test"),
-            json!({"src": {"one.rs": "mod alpha {\n    fn a() {}\n}\n"}}),
-        )
-        .await;
-
-        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
-        let (window, workspace) = add_outline_panel(&project, cx).await;
-        let cx = &mut VisualTestContext::from_window(window.into(), cx);
-        let outline_panel = outline_panel(&workspace, cx);
-        outline_panel.update_in(cx, |outline_panel, window, cx| {
-            outline_panel.set_active(true, window, cx)
-        });
-
-        let buffer = open_buffer(&project, path!("/test/src/one.rs"), cx).await;
-        add_multi_buffer_editor(&workspace, &project, &[(&buffer, Vec::new())], cx);
-        wait_for_outline_tasks(&outline_panel, cx).await;
-
-        project.read_with(cx, |project, _| project.languages().add(rust_lang()));
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
-        wait_for_outline_tasks(&outline_panel, cx).await;
-
-        outline_panel.update(cx, |panel, cx| {
-            assert_eq!(
-                display_entries(
-                    &project,
-                    &snapshot(panel, cx),
-                    &panel.cached_entries,
-                    None,
-                    cx
-                ),
-                indoc!(
-                    "
-test/
-  src/
-    one.rs
-        outline: mod alpha"
-                ),
-                "an outline that arrives after the initial fetch should still be collapsed \
-                 by the default expansion depth"
-            );
-        });
-    }
-
-    #[gpui::test]
-    async fn test_manually_expanded_outline_survives_edit_at_boundary(cx: &mut TestAppContext) {
-        init_test(cx);
-        cx.update(|cx| {
-            SettingsStore::update_global(cx, |store, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings
-                        .outline_panel
-                        .get_or_insert_default()
-                        .expand_outlines_with_depth = Some(0);
-                });
-            });
-        });
-
-        let fs = FakeFs::new(cx.background_executor.clone());
-        fs.insert_tree(
-            path!("/test"),
-            json!({
-                "doc.md": "# Doc\n\n## A\n\ntext a\n\n## B\n\ntext b\n",
-            }),
-        )
-        .await;
-
-        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
-        project.read_with(cx, |project, _| project.languages().add(markdown_lang()));
-        let (window, workspace) = add_outline_panel(&project, cx).await;
-        let cx = &mut VisualTestContext::from_window(window.into(), cx);
-        let outline_panel = outline_panel(&workspace, cx);
-        outline_panel.update_in(cx, |outline_panel, window, cx| {
-            outline_panel.set_active(true, window, cx)
-        });
-
-        let buffer = open_buffer(&project, path!("/test/doc.md"), cx).await;
-        add_multi_buffer_editor(&workspace, &project, &[(&buffer, Vec::new())], cx);
-        wait_for_outline_tasks(&outline_panel, cx).await;
-
-        outline_panel.update_in(cx, |panel, window, cx| {
-            let doc_entry = panel
-                .cached_entries
-                .iter()
-                .map(|entry| entry.entry.clone())
-                .find(|entry| {
-                    matches!(
-                        entry,
-                        PanelEntry::Outline(OutlineEntry::Outline(outline)) if outline.text == "# Doc"
-                    )
-                })
-                .expect("the Doc outline should be listed");
-            panel.toggle_expanded(&doc_entry, window, cx);
-        });
-        wait_for_outline_tasks(&outline_panel, cx).await;
-
-        let expanded = indoc!(
-            "
-test/
-  doc.md
-      outline: # Doc
-        outline: ## A
-        outline: ## B"
-        );
-        outline_panel.update(cx, |panel, cx| {
-            assert_eq!(
-                display_entries(
-                    &project,
-                    &snapshot(panel, cx),
-                    &panel.cached_entries,
-                    None,
-                    cx
-                ),
-                expanded
-            );
-        });
-
-        buffer.update(cx, |buffer, cx| {
-            let end = buffer.len();
-            buffer.edit([(end..end, "!")], None, cx);
-        });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
-        wait_for_outline_tasks(&outline_panel, cx).await;
-
-        outline_panel.update(cx, |panel, cx| {
-            assert_eq!(
-                display_entries(
-                    &project,
-                    &snapshot(panel, cx),
-                    &panel.cached_entries,
-                    None,
-                    cx
-                ),
-                expanded,
-                "an outline the user expanded must stay expanded after an edit at its boundary"
-            );
-        });
-    }
-
-    #[gpui::test]
-    async fn test_depth_change_while_outlines_empty_applies_to_later_symbols(
-        cx: &mut TestAppContext,
-    ) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.background_executor.clone());
-        fs.insert_tree(path!("/test"), json!({"src": {"one.rs": ""}}))
-            .await;
-
-        let project = Project::test(fs.clone(), [path!("/test").as_ref()], cx).await;
-        project.read_with(cx, |project, _| project.languages().add(rust_lang()));
-        let (window, workspace) = add_outline_panel(&project, cx).await;
-        let cx = &mut VisualTestContext::from_window(window.into(), cx);
-        let outline_panel = outline_panel(&workspace, cx);
-        outline_panel.update_in(cx, |outline_panel, window, cx| {
-            outline_panel.set_active(true, window, cx)
-        });
-
-        let buffer = open_buffer(&project, path!("/test/src/one.rs"), cx).await;
-        add_multi_buffer_editor(&workspace, &project, &[(&buffer, Vec::new())], cx);
-        wait_for_outline_tasks(&outline_panel, cx).await;
-
-        update_outline_panel_settings(cx, |settings| {
-            settings.expand_outlines_with_depth = Some(0);
-        });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
-        wait_for_outline_tasks(&outline_panel, cx).await;
-
-        buffer.update(cx, |buffer, cx| {
-            buffer.edit([(0..0, "mod alpha {\n    fn a() {}\n}\n")], None, cx);
-        });
-        cx.executor()
-            .advance_clock(UPDATE_DEBOUNCE + Duration::from_millis(500));
-        wait_for_outline_tasks(&outline_panel, cx).await;
-
-        outline_panel.update(cx, |panel, cx| {
-            assert_eq!(
-                display_entries(
-                    &project,
-                    &snapshot(panel, cx),
-                    &panel.cached_entries,
-                    None,
-                    cx
-                ),
-                indoc!(
-                    "
-test/
-  src/
-    one.rs
-        outline: mod alpha"
-                ),
-                "a depth change made while a buffer had no outlines should apply to \
-                 outlines that appear later"
-            );
-        });
-    }
-
-    #[gpui::test]
     async fn test_depth_change_while_symbols_hidden_applies_on_reveal(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
@@ -13416,115 +13194,6 @@ test/
                  fetched after the symbols are shown again"
             );
         });
-    }
-
-    #[gpui::test]
-    async fn test_file_and_directory_rows_align_at_non_default_ui_size(cx: &mut TestAppContext) {
-        init_test(cx);
-
-        let fs = FakeFs::new(cx.background_executor.clone());
-        fs.insert_tree(path!("/test"), json!({ "dir": { "a.rs": "" } }))
-            .await;
-
-        let project = Project::test(fs, [Path::new(path!("/test"))], cx).await;
-        let (workspace, panel, mut cx) = active_outline_panel(&project, cx).await;
-        let cx = &mut cx;
-        let buffer = open_buffer(&project, path!("/test/dir/a.rs"), cx).await;
-        add_multi_buffer_editor(&workspace, &project, &[(&buffer, Vec::new())], cx);
-
-        cx.update(|_window, cx| {
-            SettingsStore::update_global(cx, |store, cx| {
-                store.update_user_settings(cx, |settings| {
-                    settings.theme.ui_font_size = Some(32.0.into());
-                });
-            })
-        });
-
-        let icon_width =
-            cx.update(|window, _cx| IconSize::default().rems().to_pixels(window.rem_size()));
-
-        // Different combinations of settings to test, as well as the number of
-        // icon slots expected.
-        //
-        // (file_icons, multi_buffer_hide_symbols, folder_indicator, expected_slots)
-        let cases = [
-            (true, true, FolderIndicator::Both, 2),
-            (true, true, FolderIndicator::Icon, 1),
-            (true, true, FolderIndicator::Chevron, 1),
-            (true, false, FolderIndicator::Both, 2),
-            (true, false, FolderIndicator::Icon, 2),
-            (true, false, FolderIndicator::Chevron, 2),
-            (false, true, FolderIndicator::Both, 2),
-            (false, true, FolderIndicator::Icon, 1),
-            (false, true, FolderIndicator::Chevron, 1),
-            (false, false, FolderIndicator::Both, 2),
-            (false, false, FolderIndicator::Icon, 1),
-            (false, false, FolderIndicator::Chevron, 1),
-        ];
-
-        for (file_icons, multi_buffer_hide_symbols, folder_indicator, expected_slots) in cases {
-            let case = format!(
-                "file_icons: {file_icons}, \
-                multi_buffer_hide_symbols: {multi_buffer_hide_symbols}, \
-                folder_indicator: {folder_indicator:?}, \
-                expected_slots: {expected_slots}"
-            );
-
-            update_outline_panel_settings(cx, |settings| {
-                settings.file_icons = Some(file_icons);
-                settings.multi_buffer_hide_symbols = Some(multi_buffer_hide_symbols);
-                settings.folder_indicator = Some(folder_indicator);
-            });
-            wait_for_outline_tasks(&panel, cx).await;
-
-            let (directory, file) = panel.read_with(cx, |panel, _cx| {
-                let entries = || panel.cached_entries.iter().map(|entry| &entry.entry);
-                let directory = entries()
-                    .find(|entry| matches!(entry, PanelEntry::Fs(FsEntry::Directory(_))))
-                    .cloned()
-                    .expect("should be able to find directory row");
-                let file = entries()
-                    .find(|entry| matches!(entry, PanelEntry::Fs(FsEntry::File(_))))
-                    .cloned()
-                    .expect("should be able to find file row");
-
-                (directory, file)
-            });
-
-            render_outline_row(&panel, &directory, cx);
-            let directory_bounds = cx
-                .debug_bounds("outline-panel-entry-label")
-                .expect("should find rendered label bounds");
-            let directory_icons_bounds = cx
-                .debug_bounds("outline-panel-entry-icons")
-                .expect("should find rendered icons bounds");
-
-            render_outline_row(&panel, &file, cx);
-            let file_bounds = cx
-                .debug_bounds("outline-panel-entry-label")
-                .expect("should find rendered label bounds");
-            let file_icons_bounds = cx
-                .debug_bounds("outline-panel-entry-icons")
-                .expect("should find rendered icons bounds");
-
-            assert_eq!(
-                directory_bounds.left(),
-                file_bounds.left(),
-                "file and directory labels should start at the same x position. {case}"
-            );
-
-            let directory_slots = (directory_icons_bounds.size.width / icon_width).floor() as usize;
-            let file_slots = (file_icons_bounds.size.width / icon_width).floor() as usize;
-
-            assert_eq!(
-                directory_slots, expected_slots,
-                "directory row uses the wrong number of icon slots. {case}"
-            );
-            assert_eq!(
-                file_slots, expected_slots,
-                "file row uses the wrong number of icon slots. {case}"
-            );
-        }
     }
 
     struct ClickTestRow(Entity<OutlinePanel>, PanelEntry);

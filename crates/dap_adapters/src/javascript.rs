@@ -205,7 +205,6 @@ impl JsDebugAdapter {
                 host,
                 port,
                 timeout,
-                stdio_proxy: None,
             }),
             request_args: StartDebuggingRequestArguments {
                 configuration,
@@ -543,7 +542,7 @@ impl DebugAdapter for JsDebugAdapter {
         cx: &mut AsyncApp,
     ) -> Result<DebugAdapterBinary> {
         if self.checked.set(()).is_ok() {
-            delegate.output_to_console(format!("Checking latest version of {}...", self.name()));
+            delegate.output_to_console(i18n::t_args!("24dd5944b5421e28", self.name()));
             if let Some(version) = self.fetch_latest_adapter_version(delegate).await.log_err() {
                 adapters::download_adapter_from_github(
                     self.name(),
@@ -598,14 +597,6 @@ impl DebugAdapter for JsDebugAdapter {
 
     fn prefer_thread_name(&self) -> bool {
         true
-    }
-
-    fn keep_session_on_last_child_exit(&self, config: &Value) -> bool {
-        // Navigation can replace every browser target without ending the parent session.
-        matches!(
-            config.get("type").and_then(Value::as_str),
-            Some("pwa-chrome" | "pwa-msedge")
-        )
     }
 }
 

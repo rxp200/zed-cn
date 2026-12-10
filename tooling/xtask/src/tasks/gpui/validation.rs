@@ -7,16 +7,13 @@ mod unique_publish_names;
 
 use std::fmt;
 
-use guppy::graph::{DependencyDirection, ExternalSource, PackageMetadata, PackageSet};
 use thiserror::Error;
 
-use super::crate_graph::is_zed_fork;
 use crate::tasks::gpui::publish_plan::PublishPlanEntry;
 
 const RULES: &[&dyn Rule] = &[
     &apache_licensed::ApacheLicensed,
     &unique_publish_names::UniquePublishNames,
-    &ZedOwnedRepositories,
 ];
 
 /// A check over the crates selected for a GPUI release.
@@ -25,11 +22,7 @@ pub(crate) trait Rule {
     fn name(&self) -> &'static str;
 
     /// Returns one violation per crate that breaks the rule.
-    fn check(
-        &self,
-        plan: &[PublishPlanEntry<'_>],
-        dependencies: &[PackageMetadata<'_>],
-    ) -> Vec<Violation>;
+    fn check(&self, plan: &[PublishPlanEntry<'_>]) -> Vec<Violation>;
 }
 
 /// Why a crate does not satisfy a [`Rule`].
@@ -37,54 +30,18 @@ pub(crate) type Violation = Box<dyn std::error::Error + Send + Sync>;
 
 /// Runs every rule and reports all violations at once, so that a single run
 /// surfaces everything that needs fixing.
-pub fn validate(
-    plan: &[PublishPlanEntry<'_>],
-    dependencies: &PackageSet<'_>,
-) -> Result<(), ValidationError> {
-    let dependencies: Vec<_> = dependencies
-        .packages(DependencyDirection::Forward)
-        .collect();
-    validate_with(RULES, plan, &dependencies)
-}
-
-struct ZedOwnedRepositories;
-
-impl Rule for ZedOwnedRepositories {
-    fn name(&self) -> &'static str {
-        "Zed-owned repositories"
-    }
-
-    fn check(
-        &self,
-        _: &[PublishPlanEntry<'_>],
-        dependencies: &[PackageMetadata<'_>],
-    ) -> Vec<Violation> {
-        dependencies
-            .iter()
-            .filter_map(|package| {
-                let source = package.source();
-                if let Some(ExternalSource::Git { repository, .. }) = source.parse_external()
-                    && !is_zed_fork(source)
-                {
-                    return Some(
-                        format!("{} requires a fork of {repository}", package.name()).into(),
-                    );
-                }
-                None
-            })
-            .collect()
-    }
+pub fn validate(plan: &[PublishPlanEntry<'_>]) -> Result<(), ValidationError> {
+    validate_with(RULES, plan)
 }
 
 fn validate_with(
     rules: &[&dyn Rule],
     plan: &[PublishPlanEntry<'_>],
-    dependencies: &[PackageMetadata<'_>],
 ) -> Result<(), ValidationError> {
     let violations = rules
         .iter()
         .flat_map(|rule| {
-            rule.check(plan, dependencies)
+            rule.check(plan)
                 .into_iter()
                 .map(|violation| (rule.name(), violation))
         })
@@ -130,7 +87,7 @@ mod tests {
             "crates are structurally sound"
         }
 
-        fn check(&self, _: &[PublishPlanEntry<'_>], _: &[PackageMetadata<'_>]) -> Vec<Violation> {
+        fn check(&self, _: &[PublishPlanEntry<'_>]) -> Vec<Violation> {
             vec![
                 Violation::from(Ramshackle("util")),
                 Violation::from(Ramshackle("gpui")),
@@ -140,10 +97,10 @@ mod tests {
 
     #[test]
     fn labels_each_violation_with_the_rule_that_found_it() {
-        assert!(validate_with(&[], &[], &[]).is_ok());
+        assert!(validate_with(&[], &[]).is_ok());
 
-        let error = validate_with(&[&Failing], &[], &[])
-            .expect_err("expected the failing rule to be reported");
+        let error =
+            validate_with(&[&Failing], &[]).expect_err("expected the failing rule to be reported");
         assert_eq!(
             error.to_string(),
             indoc::indoc! {"

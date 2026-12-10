@@ -251,12 +251,11 @@ impl LanguageServerState {
                                         .size(IconSize::XSmall),
                                 )
                                 .child(
-                                    Label::new("Project is in Restricted Mode")
-                                        .size(LabelSize::Small),
+                                    Label::new(i18n::t!("0f10972485d5fea7")).size(LabelSize::Small),
                                 ),
                         )
                         .child(
-                            Label::new("Language Servers can't run until you trust this project.")
+                            Label::new(i18n::t!("44133835dedb7043"))
                                 .size(LabelSize::Small)
                                 .color(Color::Muted),
                         )
@@ -404,6 +403,8 @@ impl LanguageServerState {
                 status_color,
                 {
                     let lsp_logs = lsp_logs.clone();
+                    let message = message.clone();
+                    let server_selector = server_selector.clone();
                     let workspace = self.workspace.clone();
                     let lsp_store = self.lsp_store.clone();
                     let state = cx.entity().downgrade();
@@ -1162,7 +1163,7 @@ impl LspButton {
                 };
                 if let Some(worktree_name) = worktree_name {
                     servers_per_worktree
-                        .entry(worktree_name)
+                        .entry(worktree_name.clone())
                         .or_default()
                         .push(server_data);
                 }
@@ -1208,13 +1209,14 @@ impl LspButton {
                         .or_else(|| worktrees_for_name.iter().next())
                 {
                     let worktree_name = SharedString::new(worktree.read(cx).root_name_str());
-                    servers_per_worktree.entry(worktree_name).or_default().push(
-                        ServerData::WithBinaryStatus {
+                    servers_per_worktree
+                        .entry(worktree_name.clone())
+                        .or_default()
+                        .push(ServerData::WithBinaryStatus {
                             server_name,
                             binary_status,
                             server_id: *server_id,
-                        },
-                    );
+                        });
                 }
             }
 
@@ -1469,7 +1471,12 @@ impl Render for LspButton {
                         .when(is_restricted, |s| s.icon_color(Color::Warning))
                         .indicator_border_color(Some(cx.theme().colors().status_bar_background)),
                     move |_window, cx| {
-                        Tooltip::with_meta("Language Servers", Some(&ToggleMenu), description, cx)
+                        Tooltip::with_meta(
+                            i18n::t!("09375000f874c8ec"),
+                            Some(&ToggleMenu),
+                            description,
+                            cx,
+                        )
                     },
                 ),
         )

@@ -1,8 +1,6 @@
 use std::sync::Arc;
 
-use fuzzy_nucleo::{
-    MaxResults, StringMatch, StringMatchCandidate, StringMatchOptions, match_strings,
-};
+use fuzzy_nucleo::{StringMatch, StringMatchCandidate, match_strings};
 use gpui::{
     Action, AnyElement, App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     Subscription, Task, TaskExt, WeakEntity, Window,
@@ -22,7 +20,7 @@ use workspace::{
 
 use zed_actions::OpenRemote;
 
-use crate::{highlights_for_path, icon_for_remote_connection, open_remote_project};
+use crate::{highlights_for_path, icon_for_remote_connection_with_mode, open_remote_project};
 
 pub struct SidebarRecentProjects {
     pub picker: Entity<Picker<SidebarRecentProjectsDelegate>>,
@@ -169,6 +167,7 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
         let query = query.trim_start();
+        let case = fuzzy_nucleo::Case::smart_if_uppercase_in(query);
         let is_empty_query = query.is_empty();
 
         let current_workspace_id = self
@@ -185,7 +184,7 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
                     && !self
                         .window_project_groups
                         .iter()
-                        .any(|key| key.matches_identity(&workspace.project_group_key()))
+                        .any(|key| key.matches(&workspace.project_group_key()))
             })
             .map(|(id, workspace)| {
                 let combined_string = workspace
@@ -212,10 +211,9 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
             self.filtered_workspaces = match_strings(
                 &candidates,
                 query,
-                StringMatchOptions {
-                    max_results: MaxResults::limit::<100>(),
-                    ..Default::default()
-                },
+                case,
+                fuzzy_nucleo::LengthPenalty::On,
+                100,
             );
         }
 
@@ -265,9 +263,26 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
                             .fill_connection_options_from_settings(connection);
                     };
                     let paths = recent_workspace.paths.paths().to_vec();
+                    let remote_terminal_mode = recent_workspace.remote_terminal_mode;
                     cx.spawn_in(window, async move |_, cx| {
-                        open_remote_project(connection.clone(), paths, app_state, open_options, cx)
+                        if remote_terminal_mode {
+                            crate::remote_terminal_workspace::open_remote_terminal_workspace(
+                                connection.clone(),
+                                app_state,
+                                open_options,
+                                cx,
+                            )
                             .await
+                        } else {
+                            open_remote_project(
+                                connection.clone(),
+                                paths,
+                                app_state,
+                                open_options,
+                                cx,
+                            )
+                            .await
+                        }
                     })
                     .detach_and_prompt_err(
                         "Failed to open project",
@@ -285,9 +300,9 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
 
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
         let text = if self.workspaces.is_empty() {
-            "Recently opened projects will show up here"
+            i18n::t!("ac988c0bd18bef78")
         } else {
-            "No matches"
+            i18n::t!("336cba9a92414d13")
         };
         Some(text.into())
     }
@@ -326,12 +341,8 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
             .ordered_paths()
             .map(|p| p.compact())
             .map(|path| {
-                let (label, path_match) = highlights_for_path(
-                    path.as_ref(),
-                    workspace.effective_path_style(),
-                    &hit.positions,
-                    path_start_offset,
-                );
+                let (label, path_match) =
+                    highlights_for_path(path.as_ref(), &hit.positions, path_start_offset);
                 path_start_offset += path_match.text.len();
                 label
             })
@@ -346,15 +357,18 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
 
         let highlighted_match = HighlightedMatchWithPaths {
             prefix,
-            match_label: HighlightedMatch::join(match_labels.into_iter(), ", "),
+            match_label: HighlightedMatch::join(match_labels.into_iter().flatten(), ", "),
             paths: Vec::new(),
             active: false,
         };
 
-        let icon = icon_for_remote_connection(match &workspace.location {
-            SerializedWorkspaceLocation::Local => None,
-            SerializedWorkspaceLocation::Remote(options) => Some(options),
-        });
+        let icon = icon_for_remote_connection_with_mode(
+            match &workspace.location {
+                SerializedWorkspaceLocation::Local => None,
+                SerializedWorkspaceLocation::Remote(options) => Some(options),
+            },
+            workspace.remote_terminal_mode,
+        );
 
         Some(
             ListItem::new(ix)
@@ -405,7 +419,7 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
                                 .w_full()
                                 .gap_1()
                                 .justify_between()
-                                .child(Label::new("Open Local Folders"))
+                                .child(Label::new(i18n::t!("51541381cd3e6c3c")))
                                 .child(KeyBinding::for_action_in(&open_action, &focus_handle, cx)),
                         )
                         .on_click(cx.listener(move |_, _, window, cx| {
@@ -420,7 +434,7 @@ impl PickerDelegate for SidebarRecentProjectsDelegate {
                                 .w_full()
                                 .gap_1()
                                 .justify_between()
-                                .child(Label::new("Open Remote Folder"))
+                                .child(Label::new(i18n::t!("8231c3d317598e09")))
                                 .child(KeyBinding::for_action(
                                     &OpenRemote {
                                         from_existing_connection: false,

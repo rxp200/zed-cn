@@ -30,16 +30,9 @@ impl GitRepository {
             .trim_matches('/')
             .split_once('/')
             .context("repository URL must contain an owner and repository name")?;
-        let repo = repo.trim_suffix(".git");
+        let repo = repo.strip_suffix(".git").unwrap_or(repo);
         ensure!(
-            !owner.is_empty()
-                && owner
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-                && !matches!(repo, "" | "." | "..")
-                && repo
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')),
+            !owner.is_empty() && !repo.is_empty() && !repo.contains('/'),
             "expected an owner/repo path, got {repository}"
         );
         let revision = revision
@@ -48,8 +41,8 @@ impl GitRepository {
             .with_context(|| format!("invalid resolved revision for {repository}"))?;
 
         Ok(Self {
-            owner: owner.to_ascii_lowercase(),
-            repo: repo.to_ascii_lowercase(),
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
             revision,
         })
     }
@@ -100,7 +93,10 @@ impl Repository {
     }
 
     pub fn display<'a>(&'a self, args: &'a GpuiArgs) -> impl fmt::Display + 'a {
-        let revision = self.revision(&args.sha);
+        let revision = match self {
+            Self::Workspace => &args.sha,
+            Self::Git(repository) => &repository.revision,
+        };
         fmt::from_fn(move |formatter| {
             write!(
                 formatter,
@@ -109,13 +105,6 @@ impl Repository {
                 revision = revision.as_ref()
             )
         })
-    }
-
-    pub fn revision<'a>(&'a self, workspace: &'a GitSha) -> &'a GitSha {
-        match self {
-            Self::Workspace => workspace,
-            Self::Git(repository) => &repository.revision,
-        }
     }
 }
 
@@ -232,9 +221,6 @@ mod tests {
         for revision in [REVISION, WORKSPACE_REVISION] {
             let args = GpuiArgs {
                 sha: revision.parse().map_err(anyhow::Error::msg)?,
-                update_registry: false,
-                bump: super::super::ReleaseBump::Patch,
-                workflow_output: None,
             };
             assert_eq!(
                 package.repository.display(&args).to_string(),
@@ -248,9 +234,6 @@ mod tests {
     fn git_repositories_have_checkout_coordinates() -> Result<()> {
         let args = GpuiArgs {
             sha: WORKSPACE_REVISION.parse().map_err(anyhow::Error::msg)?,
-            update_registry: false,
-            bump: super::super::ReleaseBump::Patch,
-            workflow_output: None,
         };
         for url in [
             "https://github.com/zed-industries/fork",

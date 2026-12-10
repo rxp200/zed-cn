@@ -4,7 +4,7 @@ use gpui::{BackgroundExecutor, Task};
 use notify::{Event, EventKind};
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry},
+    collections::HashMap,
     ops::DerefMut,
     path::Path,
     pin::Pin,
@@ -542,9 +542,11 @@ fn path_is_under(path: &SanitizedPath, root: &SanitizedPath, case_insensitive: b
 /// never be hit by a folded lookup (or vice versa); dispatch can therefore probe
 /// both forms of an event path without risking a cross-rule false match.
 ///
-/// Folded keys use path-component spelling so separators and `.` components
-/// agree with exact path equality. macOS also normalizes Unicode before folding.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+/// NOTE: folding only normalizes case. macOS (APFS/HFS+) is also Unicode
+/// normalization-insensitive (NFC vs NFD); that normalization is intentionally
+/// centralized here so it can be added in one place later without touching the
+/// add/remove/dispatch call sites.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum WatchKey {
     Exact(Arc<Path>),
     Folded(Arc<str>),
@@ -556,30 +558,19 @@ impl WatchKey {
     }
 
     fn folded(path: &SanitizedPath) -> Self {
-        Self::Folded(Self::folded_path(path).into())
-    }
-
-    fn folded_path(path: &SanitizedPath) -> String {
-        // Event ancestors omit trailing separators, even when registration paths include them.
-        let normalized_path = path.as_path().components().collect::<std::path::PathBuf>();
-        let lossy = normalized_path.to_string_lossy();
+        let lossy = path.as_path().to_string_lossy();
         // macOS (APFS/HFS+) compares names normalization-insensitively (NFC vs
         // NFD), and FSEvents can report NFD while a config/LSP supplies NFC, so
         // normalize before folding case. Windows (NTFS) and Linux are
         // normalization-sensitive, so there we only fold case.
         #[cfg(target_os = "macos")]
-        {
+        let folded = {
             use unicode_normalization::UnicodeNormalization as _;
-
-            if lossy.is_ascii() {
-                return lossy.to_ascii_lowercase();
-            }
-
             lossy.chars().nfc().collect::<String>().to_lowercase()
-        }
-
+        };
         #[cfg(not(target_os = "macos"))]
-        lossy.to_lowercase()
+        let folded = lossy.to_lowercase();
+        Self::Folded(folded.into())
     }
 
     fn for_registration(path: &SanitizedPath, case_insensitive: bool) -> Self {
@@ -802,10 +793,6 @@ fn coalesce_pending_rescans(pending_paths: &mut Vec<PathEvent>, path_events: &mu
     });
 }
 
-fn path_depth(path: &SanitizedPath) -> usize {
-    path.as_path().components().count()
-}
-
 fn is_covered_rescan(kind: Option<PathEventKind>, path: &Path, ancestor: &Path) -> bool {
     kind == Some(PathEventKind::Rescan) && path != ancestor && path.starts_with(ancestor)
 }
@@ -816,153 +803,67 @@ pub struct WatcherRegistrationId(u32);
 struct WatcherRegistrationState {
     callback: Arc<dyn Fn(&notify::Event) + Send + Sync>,
     key: WatchKey,
+    path: Arc<SanitizedPath>,
 }
 
 struct PathRegistrationState {
-    path: Arc<SanitizedPath>,
-    /// Empty while a backend watch is retained for covered descendants that
-    /// could not get their own backend watch.
     watcher_ids: Vec<WatcherRegistrationId>,
-    coverage: Coverage,
+    has_os_watcher: bool,
     stale: bool,
-}
-
-enum Coverage {
-    /// Has its own backend watch. On recursive backends, that watch also
-    /// serves the descendant registrations listed here by [`path_depth`] and
-    /// key, so promotion proceeds shallowest first without re-sorting.
-    Watched {
-        covered: BTreeSet<(usize, WatchKey)>,
-    },
-    /// Served by the recursive backend watch of this ancestor registration.
-    CoveredBy(WatchKey),
 }
 
 /// The registered watch paths for one backend, keyed by [`WatchKey`] so that
 /// add (dedup), remove, and dispatch share a single notion of path identity.
 #[derive(Default)]
-struct WatchPaths {
-    entries: FxHashMap<WatchKey, PathRegistrationState>,
-    exact_depths: BTreeMap<usize, usize>,
-    folded_depths: BTreeMap<usize, usize>,
-}
+struct WatchPaths(FxHashMap<WatchKey, PathRegistrationState>);
 
 impl WatchPaths {
-    fn insert(&mut self, key: WatchKey, registration: PathRegistrationState) {
-        let (depth, depths) = match &key {
-            WatchKey::Exact(path) => (path.components().count(), &mut self.exact_depths),
-            WatchKey::Folded(path) => (
-                Path::new(path.as_ref()).components().count(),
-                &mut self.folded_depths,
-            ),
-        };
-        if self.entries.insert(key, registration).is_none() {
-            *depths.entry(depth).or_default() += 1;
-        }
-    }
-
-    fn remove(&mut self, key: &WatchKey) -> Option<PathRegistrationState> {
-        let registration = self.entries.remove(key)?;
-        let (depth, depths) = match key {
-            WatchKey::Exact(path) => (path.components().count(), &mut self.exact_depths),
-            WatchKey::Folded(path) => (
-                Path::new(path.as_ref()).components().count(),
-                &mut self.folded_depths,
-            ),
-        };
-        if let Entry::Occupied(mut entry) = depths.entry(depth) {
-            *entry.get_mut() -= 1;
-            if *entry.get() == 0 {
-                entry.remove();
-            }
-        }
-        Some(registration)
-    }
-
     fn contains(&self, key: &WatchKey) -> bool {
-        self.entries.contains_key(key)
+        self.0.contains_key(key)
     }
 
     fn get_mut(&mut self, key: &WatchKey) -> Option<&mut PathRegistrationState> {
-        self.entries.get_mut(key)
+        self.0.get_mut(key)
     }
 
-    /// The nearest strict ancestor whose recursive backend watch covers `path`.
-    /// Only poll watches and native macOS/Windows watches are recursive.
-    fn covering_ancestor(&self, path: &SanitizedPath, recursive: bool) -> Option<WatchKey> {
+    fn entry(
+        &mut self,
+        key: WatchKey,
+    ) -> std::collections::hash_map::Entry<'_, WatchKey, PathRegistrationState> {
+        self.0.entry(key)
+    }
+
+    fn remove(&mut self, key: &WatchKey) {
+        self.0.remove(key);
+    }
+
+    /// True if a recursive registration on a strict ancestor already covers
+    /// `path`. Only poll watches and native macOS/Windows watches are recursive.
+    fn covered_by_recursive_ancestor(&self, path: &SanitizedPath, recursive: bool) -> bool {
         if !recursive {
-            return None;
+            return false;
         }
-        path.as_path().ancestors().skip(1).find_map(|ancestor| {
+        path.as_path().ancestors().skip(1).any(|ancestor| {
             let ancestor = SanitizedPath::unchecked_new(ancestor);
-            [WatchKey::exact(ancestor), WatchKey::folded(ancestor)]
-                .into_iter()
-                .find(|key| {
-                    self.entries.get(key).is_some_and(|registration| {
-                        matches!(registration.coverage, Coverage::Watched { .. })
-                    })
-                })
+            self.0.contains_key(&WatchKey::exact(ancestor))
+                || self.0.contains_key(&WatchKey::folded(ancestor))
         })
-    }
-
-    fn covered_by_mut(&mut self, key: &WatchKey) -> Option<&mut BTreeSet<(usize, WatchKey)>> {
-        match &mut self.entries.get_mut(key)?.coverage {
-            Coverage::Watched { covered } => Some(covered),
-            Coverage::CoveredBy(_) => None,
-        }
     }
 
     /// Collects the watcher ids of every registration whose directory is an
     /// ancestor of (or equal to) `path`. Both exact and folded keys are probed,
     /// so a real-cased event path matches a folded registration and vice versa.
     fn watcher_ids_covering(&self, path: &SanitizedPath, ids: &mut Vec<WatcherRegistrationId>) {
-        for ancestor in ancestors_at_depths(path.as_path(), &self.exact_depths) {
+        for ancestor in path.as_path().ancestors() {
             let ancestor = SanitizedPath::unchecked_new(ancestor);
-            if let Some(registration) = self.entries.get(&WatchKey::exact(ancestor)) {
+            if let Some(registration) = self.0.get(&WatchKey::exact(ancestor)) {
+                ids.extend_from_slice(&registration.watcher_ids);
+            }
+            if let Some(registration) = self.0.get(&WatchKey::folded(ancestor)) {
                 ids.extend_from_slice(&registration.watcher_ids);
             }
         }
-
-        #[cfg(not(target_os = "macos"))]
-        if !self.folded_depths.is_empty() {
-            for ancestor in path.as_path().ancestors() {
-                let ancestor = SanitizedPath::unchecked_new(ancestor);
-                if let Some(registration) = self.entries.get(&WatchKey::folded(ancestor)) {
-                    ids.extend_from_slice(&registration.watcher_ids);
-                }
-            }
-        }
-
-        #[cfg(target_os = "macos")]
-        if let Some(ancestor) = ancestors_at_depths(path.as_path(), &self.folded_depths).next() {
-            let folded_path = WatchKey::folded_path(SanitizedPath::unchecked_new(ancestor));
-            for ancestor in ancestors_at_depths(Path::new(&folded_path), &self.folded_depths) {
-                let key = WatchKey::Folded(Arc::from(ancestor.to_string_lossy().as_ref()));
-                if let Some(registration) = self.entries.get(&key) {
-                    ids.extend_from_slice(&registration.watcher_ids);
-                }
-            }
-        }
     }
-}
-
-fn ancestors_at_depths<'a>(
-    path: &'a Path,
-    depths: &'a BTreeMap<usize, usize>,
-) -> impl Iterator<Item = &'a Path> {
-    let path_depth = path.components().count();
-    let mut ancestor_depth = Some(path_depth);
-    let mut ancestors = path.ancestors();
-
-    depths
-        .range(..=path_depth)
-        .rev()
-        .filter_map(move |(&depth, _)| {
-            let current_depth = ancestor_depth?;
-            let ancestor = ancestors.nth(current_depth - depth)?;
-            ancestor_depth = depth.checked_sub(1);
-            Some(ancestor)
-        })
 }
 
 struct WatcherState {
@@ -987,6 +888,20 @@ impl WatcherState {
                 NATIVE_WATCH_LIMIT_COOLDOWN.as_secs()
             );
         }
+    }
+
+    fn remove_registration(&mut self, id: WatcherRegistrationId) -> Option<Arc<SanitizedPath>> {
+        let registration_state = self.watchers.remove(&id)?;
+        let path_state = self.paths.get_mut(&registration_state.key)?;
+        path_state.watcher_ids.retain(|&existing| existing != id);
+        if !path_state.watcher_ids.is_empty() {
+            return None;
+        }
+
+        let was_actually_watched = path_state.has_os_watcher;
+        self.paths.remove(&registration_state.key);
+
+        was_actually_watched.then_some(registration_state.path)
     }
 }
 
@@ -1101,12 +1016,14 @@ impl OsWatcher {
         let path = SanitizedPath::from_arc(path);
         let key = WatchKey::for_registration(&path, case_insensitive);
         let mut state = self.state.lock();
-        let new_coverage = if state.paths.contains(&key) {
+        let path_already_covered = state
+            .paths
+            .covered_by_recursive_ancestor(&path, self.recursive);
+        let path_already_registered = state.paths.contains(&key);
+
+        if path_already_registered {
             self.rewatch_if_stale(&mut state, &path, &key)?;
-            None
-        } else if let Some(ancestor) = state.paths.covering_ancestor(&path, self.recursive) {
-            Some(Coverage::CoveredBy(ancestor))
-        } else {
+        } else if !path_already_covered {
             if self.kind == OsWatcherKind::Native && state.is_native_watch_limit_cooldown_active() {
                 self.diagnostics.record(|| {
                     WatchDiagnosticEvent::new(
@@ -1131,10 +1048,7 @@ impl OsWatcher {
                 }
                 Err(error) => return Err(error),
             }
-            Some(Coverage::Watched {
-                covered: BTreeSet::new(),
-            })
-        };
+        }
 
         let id = state.last_registration;
         state.last_registration = WatcherRegistrationId(id.0 + 1);
@@ -1142,31 +1056,18 @@ impl OsWatcher {
         let registration_state = WatcherRegistrationState {
             callback: Arc::new(cb),
             key: key.clone(),
+            path,
         };
         state.watchers.insert(id, registration_state);
-        match new_coverage {
-            None => {
-                if let Some(registration) = state.paths.get_mut(&key) {
-                    registration.watcher_ids.push(id);
-                }
-            }
-            Some(coverage) => {
-                if let Coverage::CoveredBy(ancestor) = &coverage
-                    && let Some(covered) = state.paths.covered_by_mut(ancestor)
-                {
-                    covered.insert((path_depth(&path), key.clone()));
-                }
-                state.paths.insert(
-                    key,
-                    PathRegistrationState {
-                        path,
-                        watcher_ids: vec![id],
-                        coverage,
-                        stale: false,
-                    },
-                );
-            }
-        }
+        state
+            .paths
+            .entry(key)
+            .and_modify(|registration| registration.watcher_ids.push(id))
+            .or_insert_with(|| PathRegistrationState {
+                watcher_ids: vec![id],
+                has_os_watcher: !path_already_covered,
+                stale: false,
+            });
 
         Ok(Some(id))
     }
@@ -1215,114 +1116,10 @@ impl OsWatcher {
 
     pub fn remove(&self, id: WatcherRegistrationId) {
         let mut state = self.state.lock();
-        let Some(registration) = state.watchers.remove(&id) else {
+        let Some(path) = state.remove_registration(id) else {
             return;
         };
-        let key = registration.key;
-        let Some(path_state) = state.paths.get_mut(&key) else {
-            return;
-        };
-        path_state.watcher_ids.retain(|&existing| existing != id);
-        if !path_state.watcher_ids.is_empty() {
-            return;
-        }
-        match &path_state.coverage {
-            Coverage::Watched { .. } => self.release_watch(&mut state, key),
-            Coverage::CoveredBy(ancestor) => {
-                let ancestor = ancestor.clone();
-                let covered_entry = (path_depth(&path_state.path), key);
-                state.paths.remove(&covered_entry.1);
-                let Some(ancestor_state) = state.paths.get_mut(&ancestor) else {
-                    return;
-                };
-                let retained = ancestor_state.watcher_ids.is_empty();
-                let Coverage::Watched { covered } = &mut ancestor_state.coverage else {
-                    return;
-                };
-                // A retained watch stopped at its shallowest covered registration,
-                // so only that registration leaving can unblock its release.
-                let blocked_release = covered.first() == Some(&covered_entry);
-                covered.remove(&covered_entry);
-                if retained && blocked_release {
-                    self.release_watch(&mut state, ancestor);
-                }
-            }
-        }
-    }
-
-    /// Unwatches the unused backend watch at `key` once every registration it
-    /// covers is served by another watch.
-    ///
-    /// Replacements are installed shallowest first, so one can cover deeper
-    /// registrations. If one cannot be installed, the watch is retained for
-    /// the registrations still covered by it, and is reconsidered when the one
-    /// that could not be promoted is removed.
-    fn release_watch(&self, state: &mut WatcherState, key: WatchKey) {
-        // Exclude this watch from coverage checks while it stays installed.
-        let Some(mut released) = state.paths.remove(&key) else {
-            return;
-        };
-        let mut pending = match &mut released.coverage {
-            Coverage::Watched { covered } => std::mem::take(covered),
-            Coverage::CoveredBy(_) => {
-                state.paths.insert(key, released);
-                return;
-            }
-        };
-        while let Some((depth, covered_key)) = pending.pop_first() {
-            let Some(covered_path) = state
-                .paths
-                .entries
-                .get(&covered_key)
-                .map(|registration| registration.path.clone())
-            else {
-                continue;
-            };
-            let coverage = match state.paths.covering_ancestor(&covered_path, self.recursive) {
-                Some(ancestor) => {
-                    if let Some(covered) = state.paths.covered_by_mut(&ancestor) {
-                        covered.insert((depth, covered_key.clone()));
-                    }
-                    Coverage::CoveredBy(ancestor)
-                }
-                None if self.watch_replacement(state, &covered_path) => Coverage::Watched {
-                    covered: BTreeSet::new(),
-                },
-                None => {
-                    pending.insert((depth, covered_key));
-                    released.coverage = Coverage::Watched { covered: pending };
-                    state.paths.insert(key, released);
-                    return;
-                }
-            };
-            if let Some(registration) = state.paths.get_mut(&covered_key) {
-                registration.coverage = coverage;
-                registration.stale = false;
-            }
-        }
-
-        // Forget the watch even if unwatching fails: notify can report failure
-        // after dropping the watch (FSEvents restarts its stream afterwards), so
-        // a later registration of this path must install a fresh watch.
-        self.unwatch(released.path.as_path()).log_err();
-    }
-
-    fn watch_replacement(&self, state: &mut WatcherState, path: &SanitizedPath) -> bool {
-        if self.kind == OsWatcherKind::Native && state.is_native_watch_limit_cooldown_active() {
-            return false;
-        }
-        match self.watch(path.as_path()) {
-            Ok(()) => true,
-            Err(error) => {
-                if self.kind == OsWatcherKind::Native && is_max_files_watch_error(&error) {
-                    state.start_native_watch_limit_cooldown(path.as_path());
-                }
-                log::error!(
-                    "failed to restore watch for {path:?}; retaining its covering watch: {error:#}"
-                );
-                false
-            }
-        }
+        self.unwatch(path.as_path()).log_err();
     }
 
     fn watch(&self, path: &Path) -> anyhow::Result<()> {
@@ -1463,7 +1260,7 @@ fn dispatch(
         // Invalidate before callbacks can trigger a scan.
         if !kind.is_recursive() && event.need_rescan() {
             // Overflow may have dropped removal events.
-            for path_state in state.paths.entries.values_mut() {
+            for path_state in state.paths.0.values_mut() {
                 path_state.stale = true;
             }
         } else if !kind.is_recursive()
@@ -1483,7 +1280,7 @@ fn dispatch(
                         continue;
                     }
                     // Descendant watches follow the directory without their own rename events.
-                    for (key, path_state) in &mut state.paths.entries {
+                    for (key, path_state) in &mut state.paths.0 {
                         let descendant = match (key, &event_key) {
                             (WatchKey::Exact(key), WatchKey::Exact(event_key)) => {
                                 key.starts_with(event_key)
@@ -1636,10 +1433,7 @@ mod tests {
         watched_paths: HashSet<PathBuf>,
         watch_calls: Vec<PathBuf>,
         unwatch_calls: Vec<PathBuf>,
-        operations: Vec<(&'static str, PathBuf)>,
         fail_with_watch_limit: bool,
-        failed_paths: HashSet<PathBuf>,
-        failed_unwatch_paths: HashSet<PathBuf>,
     }
 
     struct SharedFakeWatchBackend(Arc<Mutex<FakeWatchBackend>>);
@@ -1649,12 +1443,8 @@ mod tests {
             let path = path.to_path_buf();
             let mut backend = self.0.lock();
             backend.watch_calls.push(path.clone());
-            backend.operations.push(("watch", path.clone()));
             if backend.fail_with_watch_limit {
                 return Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch));
-            }
-            if backend.failed_paths.contains(&path) {
-                return Err(notify::Error::generic("injected watch failure"));
             }
             backend.watched_paths.insert(path);
             Ok(())
@@ -1664,15 +1454,11 @@ mod tests {
             let path = path.to_path_buf();
             let mut backend = self.0.lock();
             backend.unwatch_calls.push(path.clone());
-            backend.operations.push(("unwatch", path.clone()));
-            if !backend.watched_paths.remove(&path) {
-                return Err(notify::Error::watch_not_found());
+            if backend.watched_paths.remove(&path) {
+                Ok(())
+            } else {
+                Err(notify::Error::generic("path was not watched"))
             }
-            // Like FSEvents failing to restart its stream after removing the path.
-            if backend.failed_unwatch_paths.contains(&path) {
-                return Err(notify::Error::generic("injected unwatch failure"));
-            }
-            Ok(())
         }
     }
 
@@ -1729,7 +1515,7 @@ mod tests {
     }
 
     #[test]
-    fn covered_child_registration_is_promoted_before_parent_is_unwatched() {
+    fn covered_child_registration_is_not_unwatched_after_parent_is_removed() {
         let backend = Arc::new(Mutex::new(FakeWatchBackend::default()));
         let watcher = test_os_watcher(OsWatcherKind::Poll, Some(backend.clone()));
         let parent = Arc::<Path>::from(Path::new("/repo"));
@@ -1745,221 +1531,11 @@ mod tests {
             .expect("child watch registered");
 
         watcher.remove(parent_registration);
-        assert_eq!(
-            backend.lock().watched_paths,
-            HashSet::from([child.to_path_buf()])
-        );
-        assert_eq!(
-            backend.lock().operations,
-            [
-                ("watch", parent.to_path_buf()),
-                ("watch", child.to_path_buf()),
-                ("unwatch", parent.to_path_buf()),
-            ]
-        );
         watcher.remove(child_registration);
 
         let backend = backend.lock();
-        assert_eq!(
-            backend.watch_calls,
-            &[parent.to_path_buf(), child.to_path_buf()]
-        );
-        assert_eq!(
-            backend.unwatch_calls,
-            &[parent.to_path_buf(), child.to_path_buf()]
-        );
-        assert!(backend.watched_paths.is_empty());
-        assert!(watcher.state.lock().paths.entries.is_empty());
-    }
-
-    #[test]
-    fn promoted_ancestor_covers_deeper_subscribers() {
-        let backend = Arc::new(Mutex::new(FakeWatchBackend::default()));
-        let watcher = test_os_watcher(OsWatcherKind::Poll, Some(backend.clone()));
-        let root = watcher
-            .add(Path::new("/repo").into(), true, |_| {})
-            .expect("watch root")
-            .expect("registered root");
-        // Several deeper subscribers make an unordered promotion unlikely to
-        // reach the shallowest one first by chance.
-        let deep = (0..8)
-            .map(|index| {
-                watcher
-                    .add(
-                        PathBuf::from(format!("/repo/child/deep{index}")).into(),
-                        true,
-                        |_| {},
-                    )
-                    .expect("watch deep")
-                    .expect("registered deep")
-            })
-            .collect::<Vec<_>>();
-        let child = watcher
-            .add(Path::new("/repo/child").into(), true, |_| {})
-            .expect("watch child")
-            .expect("registered child");
-        watcher.remove(root);
-        assert_eq!(
-            backend.lock().watched_paths,
-            HashSet::from([PathBuf::from("/repo/child")])
-        );
-        assert_eq!(backend.lock().watch_calls.len(), 2);
-        watcher.remove(child);
-        assert_eq!(backend.lock().watched_paths.len(), deep.len());
-        for deep in deep {
-            watcher.remove(deep);
-        }
-        assert!(backend.lock().watched_paths.is_empty());
-        assert!(watcher.state.lock().paths.entries.is_empty());
-    }
-
-    #[test]
-    fn failed_promotion_retains_coverage_without_retaining_removed_callback() {
-        let backend = Arc::new(Mutex::new(FakeWatchBackend::default()));
-        let watcher = test_os_watcher(OsWatcherKind::Poll, Some(backend.clone()));
-        let (parent_fired, parent_callback) = fired_count();
-        let (child_fired, child_callback) = fired_count();
-        let parent = watcher
-            .add(Path::new("/repo").into(), false, parent_callback)
-            .expect("watch parent")
-            .expect("registered parent");
-        let child = watcher
-            .add(Path::new("/repo/child").into(), false, child_callback)
-            .expect("watch child")
-            .expect("registered child");
-        backend
-            .lock()
-            .failed_paths
-            .insert(PathBuf::from("/repo/child"));
-
-        watcher.remove(parent);
-        assert_eq!(
-            backend.lock().watched_paths,
-            HashSet::from([PathBuf::from("/repo")])
-        );
-        watcher.dispatch(Ok(modify_event("/repo/child/file")));
-        assert_eq!(*parent_fired.lock(), 0);
-        assert_eq!(*child_fired.lock(), 1);
-
-        watcher.remove(child);
-        assert!(backend.lock().watched_paths.is_empty());
-        assert!(watcher.state.lock().paths.entries.is_empty());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn native_child_delivery_survives_parent_removal() {
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let root = directory.path().canonicalize().expect("canonical root");
-        let child = root.join("child");
-        std::fs::create_dir(&child).expect("create child");
-        let executor = BackgroundExecutor::new(Arc::new(gpui::TestDispatcher::new(0)));
-        let watcher = OsWatcher::new(OsWatcherKind::Native, executor.clone());
-        let parent = watcher
-            .add(root.as_path().into(), false, |_| {})
-            .expect("watch parent")
-            .expect("registered parent");
-        let (sender, receiver) = std::sync::mpsc::channel();
-        watcher
-            .add(child.as_path().into(), false, move |event| {
-                sender.send(event.clone()).expect("receiver alive");
-            })
-            .expect("watch child")
-            .expect("registered child");
-        std::thread::sleep(Duration::from_millis(500));
-        for phase in ["before", "after"] {
-            if phase == "after" {
-                watcher.remove(parent);
-            }
-            let file = child.join(phase);
-            std::fs::write(&file, b"probe").expect("write probe");
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                executor.run_until_parked();
-                if receiver.try_iter().any(|event| event.paths.contains(&file)) {
-                    break;
-                }
-                assert!(Instant::now() < deadline, "missing {phase} event");
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-    }
-
-    #[test]
-    fn partial_promotion_releases_retained_parent_when_failed_subscriber_leaves() {
-        let backend = Arc::new(Mutex::new(FakeWatchBackend::default()));
-        let watcher = test_os_watcher(OsWatcherKind::Poll, Some(backend.clone()));
-        let registrations = [
-            "/repo",
-            "/repo/a",
-            "/repo/other/deep",
-            "/unrelated",
-            "/repo/other/deep/deeper",
-        ]
-        .map(|path| {
-            watcher
-                .add(Path::new(path).into(), false, |_| {})
-                .expect("watch")
-                .expect("registered")
-        });
-        backend
-            .lock()
-            .failed_paths
-            .insert(PathBuf::from("/repo/other/deep"));
-        watcher.remove(registrations[0]);
-        assert_eq!(
-            backend.lock().watched_paths,
-            HashSet::from([
-                PathBuf::from("/repo"),
-                PathBuf::from("/repo/a"),
-                PathBuf::from("/unrelated")
-            ])
-        );
-        // Only removing the registration that blocked promotion retries it.
-        let watch_calls = backend.lock().watch_calls.len();
-        watcher.remove(registrations[3]);
-        watcher.remove(registrations[1]);
-        watcher.remove(registrations[4]);
-        assert_eq!(backend.lock().watch_calls.len(), watch_calls);
-        assert_eq!(
-            backend.lock().watched_paths,
-            HashSet::from([PathBuf::from("/repo")])
-        );
-
-        watcher.remove(registrations[2]);
-        assert!(backend.lock().watched_paths.is_empty());
-        assert!(watcher.state.lock().paths.entries.is_empty());
-    }
-
-    #[test]
-    fn failed_unwatch_is_not_trusted_when_path_is_registered_again() {
-        for kind in [OsWatcherKind::Native, OsWatcherKind::Poll] {
-            let backend = Arc::new(Mutex::new(FakeWatchBackend::default()));
-            let watcher = test_os_watcher(kind, Some(backend.clone()));
-            let path = PathBuf::from("/repo");
-            backend.lock().failed_unwatch_paths.insert(path.clone());
-
-            let registration = watcher
-                .add(path.as_path().into(), false, |_| {})
-                .expect("watch")
-                .expect("registered");
-            watcher.remove(registration);
-            assert!(backend.lock().watched_paths.is_empty());
-            assert!(watcher.state.lock().paths.entries.is_empty());
-
-            let registration = watcher
-                .add(path.as_path().into(), false, |_| {})
-                .expect("watch again")
-                .expect("registered again");
-            assert_eq!(backend.lock().watch_calls, [path.clone(), path.clone()]);
-            assert_eq!(backend.lock().watched_paths, HashSet::from([path]));
-
-            // The backend already dropped this watch, as inotify does when a
-            // watched directory is deleted.
-            backend.lock().watched_paths.clear();
-            watcher.remove(registration);
-            assert!(watcher.state.lock().paths.entries.is_empty());
-        }
+        assert_eq!(backend.watch_calls, &[parent.to_path_buf()]);
+        assert_eq!(backend.unwatch_calls, &[parent.to_path_buf()]);
     }
 
     #[gpui::test]
@@ -2143,75 +1719,6 @@ mod tests {
         assert_eq!(got, vec!["/repo/a".to_owned(), "/repo/a/nested".to_owned()]);
     }
 
-    #[test]
-    fn ancestors_at_registered_depths() {
-        for (path, depths, expected) in [
-            (
-                "/repo/target/debug/build/output",
-                vec![2, 4],
-                vec!["/repo/target/debug", "/repo"],
-            ),
-            ("/repo/src", vec![1, 2, 3], vec!["/repo/src", "/repo", "/"]),
-            ("relative/path", vec![0, 1], vec!["relative", ""]),
-            ("/repo", vec![4], vec![]),
-            ("/repo", vec![], vec![]),
-        ] {
-            let depths = depths.into_iter().map(|depth| (depth, 1)).collect();
-            let actual = ancestors_at_depths(Path::new(path), &depths).collect::<Vec<_>>();
-            let expected = expected.into_iter().map(Path::new).collect::<Vec<_>>();
-            assert_eq!(actual, expected, "{path}");
-        }
-    }
-
-    #[test]
-    fn watch_path_depth_counts_follow_insert_and_remove() {
-        for case_insensitive in [false, true] {
-            let mut paths = WatchPaths::default();
-            let insert = |paths: &mut WatchPaths, path: &str| {
-                let path = SanitizedPath::new(Path::new(path));
-                let key = WatchKey::for_registration(path, case_insensitive);
-                paths.insert(
-                    key.clone(),
-                    PathRegistrationState {
-                        path: path.into(),
-                        watcher_ids: Vec::new(),
-                        coverage: Coverage::Watched {
-                            covered: BTreeSet::new(),
-                        },
-                        stale: false,
-                    },
-                );
-                key
-            };
-            let assert_depth_count = |paths: &WatchPaths, count| {
-                let (depths, unused_depths) = if case_insensitive {
-                    (&paths.folded_depths, &paths.exact_depths)
-                } else {
-                    (&paths.exact_depths, &paths.folded_depths)
-                };
-                let depth = Path::new("/repo/first").components().count();
-                assert_eq!(*depths, BTreeMap::from([(depth, count)]));
-                assert!(unused_depths.is_empty());
-            };
-
-            let first = insert(&mut paths, "/repo/first");
-            assert_depth_count(&paths, 1);
-            insert(&mut paths, "/repo/first");
-            assert_depth_count(&paths, 1);
-            let second = insert(&mut paths, "/repo/second");
-            assert_depth_count(&paths, 2);
-
-            assert!(paths.remove(&first).is_some());
-            assert_depth_count(&paths, 1);
-            assert!(paths.remove(&first).is_none());
-            assert_depth_count(&paths, 1);
-            assert!(paths.remove(&second).is_some());
-            assert!(paths.exact_depths.is_empty());
-            assert!(paths.folded_depths.is_empty());
-            assert!(paths.entries.is_empty());
-        }
-    }
-
     fn fired_count() -> (
         Arc<Mutex<usize>>,
         impl Fn(&notify::Event) + Send + Sync + 'static,
@@ -2222,73 +1729,6 @@ mod tests {
             move |_: &notify::Event| *fired.lock() += 1
         };
         (fired, cb)
-    }
-
-    #[test]
-    fn equivalent_path_spellings_share_watch_delivery_and_lifetime() {
-        for case_insensitive in [false, true] {
-            for spelling in ["/repo/project/", "/repo//project", "/repo/./project"] {
-                let backend = Arc::new(Mutex::new(FakeWatchBackend::default()));
-                let watcher = test_os_watcher(OsWatcherKind::Native, Some(backend.clone()));
-                let (first_fired, first_callback) = fired_count();
-                let first = watcher
-                    .add(Path::new(spelling).into(), case_insensitive, first_callback)
-                    .expect("add alternate spelling")
-                    .expect("registered alternate spelling");
-                watcher.dispatch(Ok(modify_event("/repo/project/file.txt")));
-                assert_eq!(
-                    *first_fired.lock(),
-                    1,
-                    "{spelling}, folded={case_insensitive}"
-                );
-
-                let (second_fired, second_callback) = fired_count();
-                let second = watcher
-                    .add(
-                        Path::new("/repo/project").into(),
-                        case_insensitive,
-                        second_callback,
-                    )
-                    .expect("add ordinary spelling")
-                    .expect("registered ordinary spelling");
-                assert_eq!(backend.lock().watch_calls.len(), 1);
-                watcher.dispatch(Ok(modify_event("/repo/project/file.txt")));
-                assert_eq!(*first_fired.lock(), 2);
-                assert_eq!(*second_fired.lock(), 1);
-
-                watcher.remove(first);
-                assert!(backend.lock().unwatch_calls.is_empty());
-                watcher.dispatch(Ok(modify_event("/repo/project/file.txt")));
-                assert_eq!(*first_fired.lock(), 2);
-                assert_eq!(*second_fired.lock(), 2);
-                watcher.remove(second);
-                assert_eq!(backend.lock().unwatch_calls.len(), 1);
-                assert!(backend.lock().watched_paths.is_empty());
-            }
-        }
-    }
-
-    #[test]
-    fn folded_keys_preserve_root_and_parent_component_identity() {
-        for path in ["/", "/repo/../project", "./project", "project"] {
-            let ordinary = Path::new(path);
-            let with_separator = PathBuf::from(format!("{path}/"));
-            assert_eq!(ordinary, with_separator);
-            assert_eq!(
-                WatchKey::folded(SanitizedPath::new(ordinary)),
-                WatchKey::folded(SanitizedPath::new(&with_separator)),
-            );
-        }
-        for (left, right) in [
-            ("/", ""),
-            ("/repo/../project", "/project"),
-            ("./project", "project"),
-        ] {
-            assert_ne!(
-                WatchKey::folded(SanitizedPath::new(Path::new(left))),
-                WatchKey::folded(SanitizedPath::new(Path::new(right))),
-            );
-        }
     }
 
     #[test]

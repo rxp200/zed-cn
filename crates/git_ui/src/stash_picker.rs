@@ -1,4 +1,3 @@
-use crate::git_timestamp::format_git_timestamp;
 use fuzzy::StringMatchCandidate;
 
 use git::stash::StashEntry;
@@ -9,16 +8,15 @@ use gpui::{
 };
 use picker::{Picker, PickerDelegate};
 use project::git_store::{Repository, RepositoryEvent};
-use settings::Settings;
 use std::sync::Arc;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, UtcOffset};
 use time_format;
 use ui::{HighlightedLabel, KeyBinding, ListItem, ListItemSpacing, Tooltip, prelude::*};
 use util::ResultExt;
 use workspace::notifications::DetachAndPromptErr;
 use workspace::{ModalView, Workspace};
 
-use crate::commit_view::{CommitView, CommitViewOptions};
+use crate::commit_view::CommitView;
 use crate::stash_picker;
 
 actions!(
@@ -231,6 +229,8 @@ impl Render for StashList {
 struct StashEntryMatch {
     entry: StashEntry,
     positions: Vec<usize>,
+    formatted_timestamp: String,
+    formatted_absolute_timestamp: String,
 }
 
 pub struct StashListDelegate {
@@ -242,6 +242,7 @@ pub struct StashListDelegate {
     last_query: String,
     modifiers: Modifiers,
     focus_handle: FocusHandle,
+    timezone: UtcOffset,
     show_footer: bool,
 }
 
@@ -252,6 +253,8 @@ impl StashListDelegate {
         _window: &mut Window,
         cx: &mut Context<StashList>,
     ) -> Self {
+        let timezone = UtcOffset::current_local_offset().unwrap_or(UtcOffset::UTC);
+
         Self {
             matches: vec![],
             repo,
@@ -261,12 +264,35 @@ impl StashListDelegate {
             last_query: Default::default(),
             modifiers: Default::default(),
             focus_handle: cx.focus_handle(),
+            timezone,
             show_footer: false,
         }
     }
 
     fn format_message(ix: usize, message: &String) -> String {
         format!("#{}: {}", ix, message)
+    }
+
+    fn format_timestamp(timestamp: i64, timezone: UtcOffset) -> String {
+        let timestamp =
+            OffsetDateTime::from_unix_timestamp(timestamp).unwrap_or(OffsetDateTime::now_utc());
+        time_format::format_localized_timestamp(
+            timestamp,
+            OffsetDateTime::now_utc(),
+            timezone,
+            time_format::TimestampFormat::Relative,
+        )
+    }
+
+    fn format_absolute_timestamp(timestamp: i64, timezone: UtcOffset) -> String {
+        let timestamp =
+            OffsetDateTime::from_unix_timestamp(timestamp).unwrap_or(OffsetDateTime::now_utc());
+        time_format::format_localized_timestamp(
+            timestamp,
+            OffsetDateTime::now_utc(),
+            timezone,
+            time_format::TimestampFormat::EnhancedAbsolute,
+        )
     }
 
     fn drop_stash_at(&self, ix: usize, window: &mut Window, cx: &mut Context<Picker<Self>>) {
@@ -301,10 +327,8 @@ impl StashListDelegate {
             stash_sha,
             repo.downgrade(),
             self.workspace.clone(),
-            CommitViewOptions {
-                stash: Some(stash_index),
-                ..Default::default()
-            },
+            Some(stash_index),
+            None,
             window,
             cx,
         );
@@ -381,13 +405,23 @@ impl PickerDelegate for StashListDelegate {
             return Task::ready(());
         };
 
+        let timezone = self.timezone;
+
         cx.spawn_in(window, async move |picker, cx| {
             let matches: Vec<StashEntryMatch> = if query.is_empty() {
                 all_stash_entries
                     .into_iter()
-                    .map(|entry| StashEntryMatch {
-                        entry,
-                        positions: Vec::new(),
+                    .map(|entry| {
+                        let formatted_timestamp = Self::format_timestamp(entry.timestamp, timezone);
+                        let formatted_absolute_timestamp =
+                            Self::format_absolute_timestamp(entry.timestamp, timezone);
+
+                        StashEntryMatch {
+                            entry,
+                            positions: Vec::new(),
+                            formatted_timestamp,
+                            formatted_absolute_timestamp,
+                        }
                     })
                     .collect()
             } else {
@@ -414,9 +448,15 @@ impl PickerDelegate for StashListDelegate {
                 .into_iter()
                 .map(|candidate| {
                     let entry = all_stash_entries[candidate.candidate_id].clone();
+                    let formatted_timestamp = Self::format_timestamp(entry.timestamp, timezone);
+                    let formatted_absolute_timestamp =
+                        Self::format_absolute_timestamp(entry.timestamp, timezone);
+
                     StashEntryMatch {
                         entry,
                         positions: candidate.positions,
+                        formatted_timestamp,
+                        formatted_absolute_timestamp,
                     }
                 })
                 .collect()
@@ -462,8 +502,6 @@ impl PickerDelegate for StashListDelegate {
         cx: &mut Context<Picker<Self>>,
     ) -> Option<Self::ListItem> {
         let entry_match = &self.matches[ix];
-        let timestamp = OffsetDateTime::from_unix_timestamp(entry_match.entry.timestamp)
-            .unwrap_or_else(|_| OffsetDateTime::now_utc());
 
         let stash_message =
             Self::format_message(entry_match.entry.index, &entry_match.entry.message);
@@ -489,16 +527,9 @@ impl PickerDelegate for StashListDelegate {
                     .size(LabelSize::Small),
             )
             .child(
-                Label::new(crate::git_timestamp::format_git_date(
-                    timestamp,
-                    project::project_settings::ProjectSettings::get_global(cx)
-                        .git
-                        .stash_picker
-                        .date_style,
-                    cx,
-                ))
-                .color(Color::Muted)
-                .size(LabelSize::Small),
+                Label::new(entry_match.formatted_timestamp.clone())
+                    .color(Color::Muted)
+                    .size(LabelSize::Small),
             );
 
         let view_button = {
@@ -506,7 +537,12 @@ impl PickerDelegate for StashListDelegate {
             IconButton::new(("view-stash", ix), IconName::Eye)
                 .icon_size(IconSize::Small)
                 .tooltip(move |_, cx| {
-                    Tooltip::for_action_in("View Stash", &ShowStashItem, &focus_handle, cx)
+                    Tooltip::for_action_in(
+                        i18n::t!("68c607917e2ddbc5"),
+                        &ShowStashItem,
+                        &focus_handle,
+                        cx,
+                    )
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.delegate.show_stash_at(ix, window, cx);
@@ -518,7 +554,12 @@ impl PickerDelegate for StashListDelegate {
             IconButton::new(("pop-stash", ix), IconName::MaximizeAlt)
                 .icon_size(IconSize::Small)
                 .tooltip(move |_, cx| {
-                    Tooltip::for_action_in("Pop Stash", &menu::SecondaryConfirm, &focus_handle, cx)
+                    Tooltip::for_action_in(
+                        i18n::t!("9e35d95a24b53c6e"),
+                        &menu::SecondaryConfirm,
+                        &focus_handle,
+                        cx,
+                    )
                 })
                 .on_click(|_, window, cx| {
                     window.dispatch_action(menu::SecondaryConfirm.boxed_clone(), cx);
@@ -530,7 +571,12 @@ impl PickerDelegate for StashListDelegate {
             IconButton::new(("drop-stash", ix), IconName::Trash)
                 .icon_size(IconSize::Small)
                 .tooltip(move |_, cx| {
-                    Tooltip::for_action_in("Drop Stash", &DropStashItem, &focus_handle, cx)
+                    Tooltip::for_action_in(
+                        i18n::t!("915b68364a1238bc"),
+                        &DropStashItem,
+                        &focus_handle,
+                        cx,
+                    )
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.delegate.drop_stash_at(ix, window, cx);
@@ -564,17 +610,16 @@ impl PickerDelegate for StashListDelegate {
                                         entry_match.entry.index,
                                         &entry_match.entry.message,
                                     );
-                                    Tooltip::element(move |_, cx| {
+                                    let absolute_timestamp =
+                                        entry_match.formatted_absolute_timestamp.clone();
+
+                                    Tooltip::element(move |_, _| {
                                         v_flex()
                                             .child(Label::new(stash_message.clone()))
                                             .child(
-                                                Label::new(format_git_timestamp(
-                                                    timestamp,
-                                                    time_format::TimestampFormat::EnhancedAbsolute,
-                                                    cx,
-                                                ))
-                                                .size(LabelSize::Small)
-                                                .color(Color::Muted),
+                                                Label::new(absolute_timestamp.clone())
+                                                    .size(LabelSize::Small)
+                                                    .color(Color::Muted),
                                             )
                                             .into_any_element()
                                     })
@@ -593,7 +638,7 @@ impl PickerDelegate for StashListDelegate {
     }
 
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
-        Some("No stashes found".into())
+        Some(i18n::t!("ad05e52048dfddd7").into())
     }
 
     fn render_footer(&self, _: &mut Window, cx: &mut Context<Picker<Self>>) -> Option<AnyElement> {
@@ -613,7 +658,7 @@ impl PickerDelegate for StashListDelegate {
                 .border_t_1()
                 .border_color(cx.theme().colors().border_variant)
                 .child(
-                    Button::new("drop-stash", "Drop")
+                    Button::new("drop-stash", i18n::t!("2f9daa828907b93f"))
                         .key_binding(
                             KeyBinding::for_action_in(
                                 &stash_picker::DropStashItem,
@@ -627,7 +672,7 @@ impl PickerDelegate for StashListDelegate {
                         }),
                 )
                 .child(
-                    Button::new("view-stash", "View")
+                    Button::new("view-stash", i18n::t!("db8db0530432bd15"))
                         .key_binding(
                             KeyBinding::for_action_in(
                                 &stash_picker::ShowStashItem,
@@ -643,7 +688,7 @@ impl PickerDelegate for StashListDelegate {
                         })),
                 )
                 .child(
-                    Button::new("pop-stash", "Pop")
+                    Button::new("pop-stash", i18n::t!("05cfd6ba003530c6"))
                         .key_binding(
                             KeyBinding::for_action_in(&menu::SecondaryConfirm, &focus_handle, cx)
                                 .map(|kb| kb.size(rems_from_px(12_f32))),
@@ -653,7 +698,7 @@ impl PickerDelegate for StashListDelegate {
                         }),
                 )
                 .child(
-                    Button::new("apply-stash", "Apply")
+                    Button::new("apply-stash", i18n::t!("63c73c4730f4473e"))
                         .key_binding(
                             KeyBinding::for_action_in(&menu::Confirm, &focus_handle, cx)
                                 .map(|kb| kb.size(rems_from_px(12_f32))),

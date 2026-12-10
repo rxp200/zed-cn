@@ -1,5 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
+// Modified by the Zed CN project, 2026. See MODIFICATIONS.md.
+
 use std::{
     cell::{Cell, RefCell},
     num::NonZeroIsize,
@@ -31,6 +33,14 @@ use windows::{
 use crate::direct_manipulation::DirectManipulationHandler;
 use crate::*;
 use gpui::*;
+
+fn request_frame(hwnd: HWND) {
+    unsafe {
+        RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE)
+            .ok()
+            .log_err();
+    }
+}
 
 pub(crate) struct WindowsWindow(pub Rc<WindowsWindowInner>);
 
@@ -90,7 +100,6 @@ pub struct WindowsWindowState {
     initial_placement: Cell<Option<WindowOpenStatus>>,
     hwnd: HWND,
     pub(crate) a11y: RefCell<Option<A11yState>>,
-    pub mouse_position: Cell<Point<Pixels>>,
 }
 
 pub(crate) struct WindowsWindowInner {
@@ -109,7 +118,6 @@ pub(crate) struct WindowsWindowInner {
     pub(crate) main_receiver: PriorityQueueReceiver<RunnableVariant>,
     pub(crate) platform_window_handle: HWND,
     pub(crate) parent_hwnd: Option<HWND>,
-    windows_build_number: u32,
 }
 
 impl WindowsWindowState {
@@ -193,7 +201,6 @@ impl WindowsWindowState {
             draw_coordinator,
             direct_manipulation,
             a11y: RefCell::new(None),
-            mouse_position: Cell::new(Point::default()),
         })
     }
 
@@ -261,7 +268,9 @@ impl WindowsWindowInner {
     /// has no notification for a window fully covered by other windows, so
     /// that case reports `Visible`.
     pub(crate) fn visibility(&self) -> WindowVisibility {
-        if is_window_presentable(self.hwnd) {
+        let is_visible =
+            unsafe { IsWindowVisible(self.hwnd).as_bool() && !IsIconic(self.hwnd).as_bool() };
+        if is_visible {
             WindowVisibility::Visible
         } else {
             WindowVisibility::Hidden
@@ -299,7 +308,6 @@ impl WindowsWindowInner {
             platform_window_handle: context.platform_window_handle,
             system_settings: WindowsSystemSettings::new(),
             parent_hwnd: context.parent_hwnd,
-            windows_build_number: context.windows_build_number,
         }))
     }
 
@@ -430,7 +438,6 @@ struct WindowCreateContext {
     platform_window_handle: HWND,
     appearance: WindowAppearance,
     disable_direct_composition: bool,
-    windows_build_number: u32,
     directx_devices: DirectXDevices,
     invalidate_devices: Arc<AtomicBool>,
     draw_coordinator: Rc<DrawCoordinator>,
@@ -459,7 +466,6 @@ impl WindowsWindow {
             main_receiver,
             platform_window_handle,
             disable_direct_composition,
-            windows_build_number,
             directx_devices,
             invalidate_devices,
             draw_coordinator,
@@ -545,7 +551,6 @@ impl WindowsWindow {
             platform_window_handle,
             appearance,
             disable_direct_composition,
-            windows_build_number,
             directx_devices,
             invalidate_devices,
             draw_coordinator,
@@ -577,9 +582,6 @@ impl WindowsWindow {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, true);
         configure_dwm_dark_mode(hwnd, appearance);
-        if params.kind == WindowKind::PopUp {
-            hide_dwm_border(hwnd, windows_build_number);
-        }
         this.state.border_offset.update(hwnd)?;
         let placement =
             retrieve_window_placement(hwnd, display, params.bounds, &this.state.border_offset)?;
@@ -924,27 +926,26 @@ impl PlatformWindow for WindowsWindow {
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         self.state.background_appearance.set(background_appearance);
         let hwnd = self.0.hwnd;
-        let build_number = self.0.windows_build_number;
 
         // using Dwm APIs for Mica and MicaAlt backdrops.
         // others follow the set_window_composition_attribute approach
         match background_appearance {
             WindowBackgroundAppearance::Opaque => {
-                set_window_composition_attribute(hwnd, build_number, None, 0);
+                set_window_composition_attribute(hwnd, None, 0);
             }
             WindowBackgroundAppearance::Transparent => {
-                set_window_composition_attribute(hwnd, build_number, None, 2);
+                set_window_composition_attribute(hwnd, None, 2);
             }
             WindowBackgroundAppearance::Blurred => {
-                set_window_composition_attribute(hwnd, build_number, Some((0, 0, 0, 0)), 4);
+                set_window_composition_attribute(hwnd, Some((0, 0, 0, 0)), 4);
             }
             WindowBackgroundAppearance::MicaBackdrop => {
                 // DWMSBT_MAINWINDOW => MicaBase
-                dwm_set_window_composition_attribute(hwnd, build_number, 2);
+                dwm_set_window_composition_attribute(hwnd, 2);
             }
             WindowBackgroundAppearance::MicaAltBackdrop => {
                 // DWMSBT_TABBEDWINDOW => MicaAlt
-                dwm_set_window_composition_attribute(hwnd, build_number, 4);
+                dwm_set_window_composition_attribute(hwnd, 4);
             }
         }
     }
@@ -977,8 +978,17 @@ impl PlatformWindow for WindowsWindow {
         self.state.is_fullscreen()
     }
 
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let hwnd = SafeHwnd::from(self.0.hwnd);
+        Some(Rc::new(move || request_frame(hwnd.as_raw())))
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.state.callbacks.request_frame.set(Some(callback));
+    }
+
+    fn schedule_frame(&self) {
+        request_frame(self.0.hwnd);
     }
 
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>) {
@@ -1050,7 +1060,7 @@ impl PlatformWindow for WindowsWindow {
             .log_err();
     }
 
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<image::RgbaImage> {
         self.state
             .renderer
@@ -1454,6 +1464,8 @@ unsafe extern "system" fn window_procedure(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let _wnd_proc_guard = WndProcGuard::enter();
+
     if msg == WM_NCCREATE {
         let window_params = unsafe { &*(lparam.0 as *const CREATESTRUCTW) };
         let window_creation_context = window_params.lpCreateParams as *mut WindowCreateContext;
@@ -1610,10 +1622,13 @@ fn retrieve_window_placement(
     Ok(placement)
 }
 
-fn dwm_set_window_composition_attribute(hwnd: HWND, windows_build_number: u32, backdrop_type: u32) {
+fn dwm_set_window_composition_attribute(hwnd: HWND, backdrop_type: u32) {
+    let mut version = unsafe { std::mem::zeroed() };
+    let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
+
     // DWMWA_SYSTEMBACKDROP_TYPE is available only on version 22621 or later
     // using SetWindowCompositionAttributeType as a fallback
-    if windows_build_number < 22621 {
+    if !status.is_ok() || version.dwBuildNumber < 22621 {
         return;
     }
 
@@ -1631,32 +1646,11 @@ fn dwm_set_window_composition_attribute(hwnd: HWND, windows_build_number: u32, b
     }
 }
 
-/// Pop-ups are created as overlapped windows, which Windows 11 outlines with its window border.
-fn hide_dwm_border(hwnd: HWND, windows_build_number: u32) {
-    // DWMWA_BORDER_COLOR is available only on Windows 11 (build 22000) or later
-    if windows_build_number < 22000 {
-        return;
-    }
+fn set_window_composition_attribute(hwnd: HWND, color: Option<Color>, state: u32) {
+    let mut version = unsafe { std::mem::zeroed() };
+    let status = unsafe { windows::Wdk::System::SystemServices::RtlGetVersion(&mut version) };
 
-    let color = DWMWA_COLOR_NONE;
-    unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_BORDER_COLOR,
-            &color as *const _ as *const _,
-            std::mem::size_of_val(&color) as u32,
-        )
-        .log_err();
-    }
-}
-
-fn set_window_composition_attribute(
-    hwnd: HWND,
-    windows_build_number: u32,
-    color: Option<Color>,
-    state: u32,
-) {
-    if windows_build_number < 17763 {
+    if !status.is_ok() || version.dwBuildNumber < 17763 {
         return;
     }
 
@@ -1708,26 +1702,6 @@ fn set_non_rude_hwnd(hwnd: HWND, non_rude: bool) {
     } else {
         unsafe { RemovePropW(hwnd, w!("NonRudeHWND")) }.log_err();
     }
-}
-
-/// Whether the window's contents can reach the screen: it's shown, not
-/// minimized, and not cloaked by DWM, which hides windows on other virtual
-/// desktops without changing their visible state.
-pub(crate) fn is_window_presentable(hwnd: HWND) -> bool {
-    unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !is_cloaked(hwnd) }
-}
-
-fn is_cloaked(hwnd: HWND) -> bool {
-    let mut cloaked = 0u32;
-    unsafe {
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            std::mem::size_of::<u32>() as u32,
-        )
-    }
-    .is_ok_and(|()| cloaked != 0)
 }
 
 #[cfg(test)]

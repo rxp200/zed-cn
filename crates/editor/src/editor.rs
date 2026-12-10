@@ -16,6 +16,8 @@ pub mod blink_manager;
 mod bracket_colorization;
 mod clangd_ext;
 pub mod code_context_menus;
+mod code_explanation_units;
+pub mod code_explanations;
 mod code_lens;
 mod debugger_hover;
 pub mod display_map;
@@ -31,6 +33,7 @@ mod git;
 mod highlight_matching_bracket;
 pub mod hover_links;
 pub mod hover_popover;
+pub mod hover_translation;
 mod indent_guides;
 mod inlays;
 mod inline_input;
@@ -48,6 +51,7 @@ mod selections_collection;
 pub mod semantic_tokens;
 mod split;
 pub mod split_editor_view;
+mod translation_cache;
 
 mod bookmarks;
 #[cfg(test)]
@@ -77,6 +81,9 @@ mod rewrap;
 mod selection;
 
 pub(crate) use actions::*;
+pub use actions::{
+    DeepExplainSelection, RunCode, RunFile, RunSelection, SendDeepExplanationFollowUp, StopCode,
+};
 pub use clipboard::ClipboardSelection;
 pub use code_actions::CodeActionProvider;
 use collections::TypeIdHashMap;
@@ -111,7 +118,7 @@ pub use element::{
     CursorLayout, EditorElement, HighlightedRange, HighlightedRangeLine, PointForPosition,
     file_status_label_color, render_breadcrumb_text,
 };
-pub use git::blame::{BlameRenderer, GitBlame, MAX_RELATIVE_TIMESTAMP};
+pub use git::blame::{BlameRenderer, GitBlame};
 pub use git::{
     DefaultDiffHunkRenderer, DiffHunkRenderer, HiddenDiffHunkRenderer,
     HiddenUnstagedDiffHunkRenderer, render_diff_hunk_controls, set_blame_renderer,
@@ -233,7 +240,8 @@ use project::{
 use rand::seq::SliceRandom;
 use regex::Regex;
 use rpc::{ErrorCode, ErrorExt, proto::PeerId};
-use scroll::{Autoscroll, ScrollAnchor, ScrollManager, SharedScrollAnchor};
+pub(crate) use scroll::Autoscroll;
+use scroll::{ScrollAnchor, ScrollManager, SharedScrollAnchor};
 use selections_collection::{MutableSelectionsCollection, SelectionsCollection};
 use serde::{Deserialize, Serialize};
 use settings::{
@@ -265,10 +273,7 @@ use theme::{
 use theme_settings::{ThemeSettings, observe_buffer_font_size_adjustment};
 use ui::{
     Avatar, ContextMenu, Disclosure, IconButtonShape, Indicator, Key, KeyBinding, Tooltip,
-    prelude::*,
-    scrollbars::ScrollbarAutoHide,
-    tooltip_container,
-    utils::{RetainedFocusExt as _, WithRemSize},
+    prelude::*, scrollbars::ScrollbarAutoHide, tooltip_container, utils::WithRemSize,
 };
 use ui_input::ErasedEditor;
 use util::{RangeExt, ResultExt, TryFutureExt, maybe, post_inc};
@@ -330,20 +335,24 @@ enum ReportEditorEvent {
 impl ReportEditorEvent {
     pub fn event_type(&self) -> &'static str {
         match self {
-            Self::Saved { .. } => "Editor Saved",
-            Self::EditorOpened => "Editor Opened",
-            Self::Closed => "Editor Closed",
+            Self::Saved { .. } => i18n::t!("5868f3b90522396b"),
+            Self::EditorOpened => i18n::t!("bb8f8a48dd750b44"),
+            Self::Closed => i18n::t!("07b1f4fd110411bd"),
         }
     }
 }
 
 pub enum ActiveDebugLine {}
+pub enum DebugStackFrameLine {}
 
 pub enum ConflictsOuter {}
 pub enum ConflictsOurs {}
 pub enum ConflictsTheirs {}
 pub enum ConflictsOursMarker {}
 pub enum ConflictsTheirsMarker {}
+
+pub struct HunkAddedColor;
+pub struct HunkRemovedColor;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum Navigated {
@@ -420,6 +429,8 @@ pub fn init(cx: &mut App) {
     });
     _ = multi_buffer::EXCERPT_CONTEXT_LINES.set(multibuffer_context_lines);
 }
+
+pub struct SearchWithinRange;
 
 trait InvalidationRegion {
     fn ranges(&self) -> &[Range<Anchor>];
@@ -523,7 +534,7 @@ impl EditorMode {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq)]
+#[derive(Copy, Clone, Debug)]
 pub enum SoftWrap {
     /// Prefer not to wrap at all.
     ///
@@ -924,16 +935,6 @@ struct GutterHoverButton {
     is_active: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum LspDataKind {
-    PullDiagnostics,
-    DocumentColors,
-    DocumentLinks,
-    FoldingRanges,
-    CodeLens,
-    DocumentSymbols,
-}
-
 enum CodeActionsForSelection {
     None,
     Fetching(Shared<Task<Option<ActionFetchReady>>>),
@@ -999,6 +1000,7 @@ pub struct Editor {
     autoclose_regions: Vec<AutocloseRegion>,
     snippet_stack: InvalidationStack<SnippetState>,
     select_syntax_node_history: SelectSyntaxNodeHistory,
+    bracket_selection_history: Vec<Vec<Selection<MultiBufferOffset>>>,
     ime_transaction: Option<TransactionId>,
     pub diagnostics_max_severity: DiagnosticSeverity,
     active_diagnostics: ActiveDiagnostic,
@@ -1044,6 +1046,7 @@ pub struct Editor {
     show_diff_review_button: bool,
     show_wrap_guides: Option<bool>,
     show_indent_guides: Option<bool>,
+    buffers_with_disabled_indent_guides: HashSet<BufferId>,
     highlight_order: usize,
     highlighted_rows: TypeIdHashMap<Vec<RowHighlight>>,
     background_highlights: HashMap<HighlightKey, BackgroundHighlight>,
@@ -1093,6 +1096,7 @@ pub struct Editor {
     leader_id: Option<CollaboratorId>,
     remote_id: Option<ViewId>,
     pub hover_state: HoverState,
+    pub(crate) explanations: code_explanations::ExplanationState,
     pending_mouse_down: Option<Rc<RefCell<Option<MouseDownEvent>>>>,
     prev_pressure_stage: Option<PressureStage>,
     gutter_hovered: bool,
@@ -1176,8 +1180,7 @@ pub struct Editor {
     /// Counter for generating unique comment IDs.
     next_review_comment_id: usize,
     hovered_diff_hunk_row: Option<DisplayRow>,
-    lsp_data_tasks: HashMap<BufferId, HashMap<LspDataKind, Shared<Task<()>>>>,
-    offscreen_lsp_data_tasks: HashMap<LspDataKind, (BufferId, Task<()>)>,
+    pull_diagnostics_task: Task<()>,
     in_project_search: bool,
     previous_search_ranges: Option<Arc<[Range<Anchor>]>>,
     breadcrumb_header: Option<String>,
@@ -1203,7 +1206,10 @@ pub struct Editor {
     colors: Option<LspColorData>,
     code_lens: Option<CodeLensState>,
     post_scroll_update: Task<()>,
+    refresh_colors_task: Task<()>,
+    refresh_code_lens_task: Task<()>,
     use_document_folding_ranges: bool,
+    refresh_folding_ranges_task: Task<()>,
     inlay_hints: Option<LspInlayHintData>,
     folding_newlines: Task<()>,
     select_next_options: Option<SelectSearchOptions>,
@@ -1214,8 +1220,10 @@ pub struct Editor {
     applicable_language_settings: HashMap<Option<LanguageName>, Arc<LanguageSettings>>,
     accent_data: Option<AccentData>,
     bracket_fetched_tree_sitter_chunks: HashMap<Range<text::Anchor>, HashSet<Range<BufferRow>>>,
+    bracket_guides: Vec<bracket_colorization::BracketGuide>,
     semantic_token_state: SemanticTokenState,
     pub(crate) refresh_matching_bracket_highlights_task: Task<()>,
+    refresh_document_symbols_task: Shared<Task<()>>,
     lsp_document_links: LspDocumentLinks,
     lsp_document_symbols: HashMap<BufferId, Vec<OutlineItem<text::Anchor>>>,
     refresh_outline_symbols_at_cursor_at_cursor_task: Task<()>,
@@ -1295,7 +1303,7 @@ pub struct NavigationOverlayLabel {
     pub scale_factor: f32,
 }
 
-#[derive(Default, Debug, Clone, Copy, PartialEq)]
+#[derive(Default, Debug, Clone, Copy)]
 pub struct GutterDimensions {
     pub left_padding: Pixels,
     pub right_padding: Pixels,
@@ -1720,8 +1728,8 @@ enum GutterButtonIntent {
 impl GutterButtonIntent {
     fn as_str(&self) -> &'static str {
         match self {
-            Self::SetBookmark => "Set Bookmark",
-            Self::SetBreakpoint => "Set Breakpoint",
+            Self::SetBookmark => i18n::t!("d6042b9049c7853b"),
+            Self::SetBreakpoint => i18n::t!("587c60ff7b52bd83"),
         }
     }
 
@@ -1912,8 +1920,11 @@ impl Editor {
         clone
             .scroll_manager
             .clone_state(&self.scroll_manager, &my_snapshot, &clone_snapshot, cx);
+        clone.explanations.diff_enabled = self.explanations.diff_enabled;
         clone.searchable = self.searchable;
         clone.read_only = self.read_only;
+        clone.buffers_with_disabled_indent_guides =
+            self.buffers_with_disabled_indent_guides.clone();
         clone.enable_mouse_wheel_zoom = self.enable_mouse_wheel_zoom;
         clone.enable_lsp_data = self.enable_lsp_data;
         clone.needs_initial_data_update = self.enable_lsp_data;
@@ -2328,11 +2339,7 @@ impl Editor {
 
         let inlay_hint_settings =
             inlay_hint_settings(selections.newest_anchor().head(), &buffer_snapshot, cx);
-        let focus_handle = if mode.is_single_line() {
-            cx.retained_focus_handle()
-        } else {
-            cx.focus_handle()
-        };
+        let focus_handle = cx.focus_handle();
         if !is_minimap {
             cx.on_focus(&focus_handle, window, Self::handle_focus)
                 .detach();
@@ -2387,6 +2394,7 @@ impl Editor {
             autoclose_regions: Vec::new(),
             snippet_stack: InvalidationStack::default(),
             select_syntax_node_history: SelectSyntaxNodeHistory::default(),
+            bracket_selection_history: Vec::new(),
             ime_transaction: None,
             active_diagnostics: ActiveDiagnostic::None,
             show_inline_diagnostics: ProjectSettings::get_global(cx).diagnostics.inline.enabled,
@@ -2431,6 +2439,7 @@ impl Editor {
             show_diff_review_button: false,
             show_wrap_guides: None,
             show_indent_guides,
+            buffers_with_disabled_indent_guides: HashSet::default(),
             highlight_order: 0,
             highlighted_rows: Default::default(),
             background_highlights: HashMap::default(),
@@ -2483,6 +2492,7 @@ impl Editor {
             leader_id: None,
             remote_id: None,
             hover_state: HoverState::default(),
+            explanations: code_explanations::ExplanationState::default(),
             pending_mouse_down: None,
             prev_pressure_stage: None,
             hovered_link_state: None,
@@ -2558,11 +2568,13 @@ impl Editor {
                 })
                 .unwrap_or_default(),
             runnables: RunnableData::new(),
-            lsp_data_tasks: HashMap::default(),
-            offscreen_lsp_data_tasks: HashMap::default(),
+            pull_diagnostics_task: Task::ready(()),
             colors: None,
             code_lens: None,
+            refresh_colors_task: Task::ready(()),
+            refresh_code_lens_task: Task::ready(()),
             use_document_folding_ranges: false,
+            refresh_folding_ranges_task: Task::ready(()),
             inlay_hints: None,
             next_color_inlay_id: 0,
             post_scroll_update: Task::ready(()),
@@ -2597,8 +2609,10 @@ impl Editor {
             semantic_token_state: SemanticTokenState::new(cx, full_mode),
             accent_data: None,
             bracket_fetched_tree_sitter_chunks: HashMap::default(),
+            bracket_guides: Vec::new(),
             number_deleted_lines: false,
             refresh_matching_bracket_highlights_task: Task::ready(()),
+            refresh_document_symbols_task: Task::ready(()).shared(),
             lsp_document_links: LspDocumentLinks::new(cx),
             lsp_document_symbols: HashMap::default(),
             refresh_outline_symbols_at_cursor_at_cursor_task: Task::ready(()),
@@ -2654,8 +2668,9 @@ impl Editor {
                                 new_anchor.offset,
                             );
                         });
+
+                        editor.update_data_on_scroll(true, window, cx);
                     }
-                    editor.update_data_on_scroll(true, window, cx);
                     editor.refresh_sticky_headers(&editor.snapshot(window, cx), cx);
                 }
                 EditorEvent::Edited { .. } => {
@@ -2991,7 +3006,7 @@ impl Editor {
         cx: &mut Context<Workspace>,
     ) {
         Self::new_in_workspace(workspace, window, cx).detach_and_prompt_err(
-            "Failed to create buffer",
+            i18n::t!("156d2f0095713ee8"),
             window,
             cx,
             |e, _, _| match e.error_code() {
@@ -3079,7 +3094,7 @@ impl Editor {
             })?;
             anyhow::Ok(())
         })
-        .detach_and_prompt_err("Failed to create buffer", window, cx, |e, _, _| {
+        .detach_and_prompt_err(i18n::t!("156d2f0095713ee8"), window, cx, |e, _, _| {
             match e.error_code() {
                 ErrorCode::RemoteUpgradeRequired => Some(format!(
                 "The remote instance of Zed does not support this yet. It must be upgraded to {}",
@@ -3842,6 +3857,7 @@ impl Editor {
                         |_, theme| theme.colors().editor_document_highlight_write_background,
                         cx,
                     );
+                    cx.notify();
                 })
                 .log_err();
             }
@@ -4369,9 +4385,9 @@ impl Editor {
             }))
             .tooltip(move |_window, cx| {
                 Tooltip::with_meta_in(
-                    "Remove Bookmark",
+                    i18n::t!("88f343822f860138"),
                     Some(&ToggleBookmark),
-                    SharedString::from("Right-click for more options"),
+                    SharedString::from(i18n::t!("cf35be2b6df8dc80")),
                     &focus_handle,
                     cx,
                 )
@@ -4456,47 +4472,47 @@ impl Editor {
             .map(|(anchor, bp)| (anchor, Arc::from(bp)));
 
         let log_breakpoint_msg = if breakpoint.as_ref().is_some_and(|bp| bp.1.message.is_some()) {
-            "Edit Log Breakpoint"
+            i18n::t!("ec4c4b2c5ecbc072")
         } else {
-            "Set Log Breakpoint"
+            i18n::t!("a7fca8b4a196198f")
         };
 
         let condition_breakpoint_msg = if breakpoint
             .as_ref()
             .is_some_and(|bp| bp.1.condition.is_some())
         {
-            "Edit Condition Breakpoint"
+            i18n::t!("48533ca8da794ce7")
         } else {
-            "Set Condition Breakpoint"
+            i18n::t!("2648de35fa820a99")
         };
 
         let hit_condition_breakpoint_msg = if breakpoint
             .as_ref()
             .is_some_and(|bp| bp.1.hit_condition.is_some())
         {
-            "Edit Hit Condition Breakpoint"
+            i18n::t!("a563db1ffb32fd7f")
         } else {
-            "Set Hit Condition Breakpoint"
+            i18n::t!("8dd2f9b014e5e147")
         };
 
         let set_breakpoint_msg = if breakpoint.as_ref().is_some() {
-            "Unset Breakpoint"
+            i18n::t!("deef0c54dcd07db9")
         } else {
-            "Set Breakpoint"
+            i18n::t!("587c60ff7b52bd83")
         };
 
         let git_blame_msg = if self.show_git_blame_gutter {
-            "Close Git Blame"
+            i18n::t!("df4ee7ba241de132")
         } else {
-            "Open Git Blame"
+            i18n::t!("18f9cac44671f3e3")
         };
 
         let bookmark = self.bookmark_at_row(row, &snapshot, cx);
 
         let set_bookmark_msg = if bookmark.as_ref().is_some() {
-            "Remove Bookmark"
+            i18n::t!("88f343822f860138")
         } else {
-            "Add Bookmark"
+            i18n::t!("a60529441b4397a7")
         };
         let has_bookmark = bookmark.as_ref().is_some();
 
@@ -4513,12 +4529,14 @@ impl Editor {
 
         let toggle_state_entry: Option<(&str, Box<dyn Action>)> =
             breakpoint.as_ref().map(|bp| match bp.1.state {
-                BreakpointState::Enabled => {
-                    ("Disable", crate::actions::DisableBreakpoint.boxed_clone())
-                }
-                BreakpointState::Disabled => {
-                    ("Enable", crate::actions::EnableBreakpoint.boxed_clone())
-                }
+                BreakpointState::Enabled => (
+                    i18n::t!("7df5c456c765e4c3"),
+                    crate::actions::DisableBreakpoint.boxed_clone(),
+                ),
+                BreakpointState::Disabled => (
+                    i18n::t!("f4f0ead1116b5b62"),
+                    crate::actions::EnableBreakpoint.boxed_clone(),
+                ),
             });
 
         let (anchor, breakpoint) =
@@ -4530,7 +4548,7 @@ impl Editor {
                 .when_some(
                     clear_runnable_task_status,
                     |this, (buffer_id, buffer_row)| {
-                        this.entry("Clear Run Status", None, {
+                        this.entry(i18n::t!("edbd68425a606cab"), None, {
                             let weak_editor = weak_editor.clone();
                             move |_window, cx| {
                                 weak_editor
@@ -4546,7 +4564,7 @@ impl Editor {
                 .when(run_to_cursor, |this| {
                     let weak_editor = weak_editor.clone();
                     this.entry(
-                        "Run to Cursor",
+                        i18n::t!("800844fdbd4f9fe3"),
                         Some(RunToCursor.boxed_clone()),
                         move |window, cx| {
                             weak_editor
@@ -4686,7 +4704,7 @@ impl Editor {
                 })
                 .when(has_bookmark, |this| {
                     this.entry(
-                        "Edit Bookmark",
+                        i18n::t!("2c1b74bf946a6c9a"),
                         Some(EditBookmark.boxed_clone()),
                         move |window, cx| {
                             weak_editor
@@ -4738,7 +4756,7 @@ impl Editor {
         let has_context_menu = self.has_mouse_context_menu();
 
         let meta = if is_rejected {
-            SharedString::from("No executable code is associated with this line.")
+            SharedString::from(i18n::t!("e95b1a8a52646860"))
         } else if !breakpoint.is_disabled() {
             SharedString::from(format!(
                 "{}-click to disable\nright-click for more options",
@@ -4878,7 +4896,10 @@ impl Editor {
         // Fill in the environmental variables from the tree-sitter captures
         let mut captured_task_variables = TaskVariables::default();
         for (capture_name, value) in tasks.extra_variables.clone() {
-            captured_task_variables.insert(task::VariableName::Custom(capture_name.into()), value);
+            captured_task_variables.insert(
+                task::VariableName::Custom(capture_name.into()),
+                value.clone(),
+            );
         }
         project.update(cx, |project, cx| {
             project.task_store().update(cx, |task_store, cx| {
@@ -5155,10 +5176,11 @@ impl Editor {
                         let autoclose_enabled =
                             self.use_autoclose && snapshot_settings.use_autoclose;
                         if autoclose_enabled {
-                            let anchor = snapshot.anchor_after(selection_head);
+                            let start = snapshot.anchor_after(selection_head);
+                            let end = snapshot.anchor_after(selection_head);
                             self.autoclose_regions.push(AutocloseRegion {
                                 selection_id: selection.id,
-                                range: anchor..anchor,
+                                range: start..end,
                                 pair,
                             });
                         }
@@ -5977,7 +5999,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.manipulate_immutable_lines(window, cx, |lines| {
-            lines.sort_by_cached_key(|&line| line.chars().count())
+            lines.sort_by_key(|&line| line.chars().count())
         })
     }
 
@@ -5988,7 +6010,7 @@ impl Editor {
         cx: &mut Context<Self>,
     ) {
         self.manipulate_immutable_lines(window, cx, |lines| {
-            lines.sort_by_cached_key(|line| line.to_lowercase())
+            lines.sort_by_key(|line| line.to_lowercase())
         })
     }
 
@@ -6281,7 +6303,7 @@ impl Editor {
             BreakpointPromptEditAction::Condition => {
                 "Condition when a breakpoint is hit. Expressions within {} are interpolated."
             }
-            BreakpointPromptEditAction::HitCondition => "How many breakpoint hits to ignore",
+            BreakpointPromptEditAction::HitCondition => i18n::t!("61a4d840cb6d2792"),
         };
 
         let breakpoint = breakpoint.clone();
@@ -8989,6 +9011,17 @@ impl Editor {
         self.buffer.read(cx).read(cx).is_empty()
     }
 
+    pub fn text_option(&self, cx: &App) -> Option<String> {
+        let text = self.text(cx);
+        let text = text.trim();
+
+        if text.is_empty() {
+            return None;
+        }
+
+        Some(text.to_string())
+    }
+
     pub fn set_text(
         &mut self,
         text: impl Into<Arc<str>>,
@@ -10110,6 +10143,9 @@ impl Editor {
                 edited_buffer,
                 source,
             } => {
+                if self.explanations.version.is_some() {
+                    code_explanations::code_edited(self, cx);
+                }
                 self.scrollbar_marker_state.dirty = true;
                 self.active_indent_guides_state.dirty = true;
                 self.fit_gutter_line_number_width(false, cx);
@@ -10170,7 +10206,6 @@ impl Editor {
                 }
                 self.refresh_document_highlights(cx);
                 let buffer_id = buffer.read(cx).remote_id();
-                self.remove_invalid_lsp_data(&[buffer_id], false, cx);
                 if self.buffer.read(cx).diff_for(buffer_id).is_none()
                     && let Some(project) = self.project.clone()
                 {
@@ -10194,7 +10229,6 @@ impl Editor {
                 });
             }
             multi_buffer::Event::BuffersRemoved { removed_buffer_ids } => {
-                self.remove_invalid_lsp_data(removed_buffer_ids, true, cx);
                 if let Some(inlay_hints) = &mut self.inlay_hints {
                     inlay_hints.remove_inlay_chunk_data(removed_buffer_ids);
                 }
@@ -10375,6 +10409,9 @@ impl Editor {
     }
 
     fn settings_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.explanations.version.is_some() {
+            code_explanations::clear(self, cx);
+        }
         jsx_tag_auto_close::refresh_enabled_in_any_buffer(self, &self.buffer.clone(), cx);
         let new_language_settings = self.fetch_applicable_language_settings(cx);
         let language_settings_changed = new_language_settings != self.applicable_language_settings;
@@ -10496,7 +10533,7 @@ impl Editor {
                     self.refresh_document_links(None, cx);
                 } else {
                     self.lsp_document_links.per_buffer.clear();
-                    self.clear_lsp_data_tasks(LspDataKind::DocumentLinks);
+                    self.lsp_document_links.refresh_task = Task::ready(());
                 }
             }
 
@@ -11067,6 +11104,7 @@ impl Editor {
     }
 
     pub fn handle_blur(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        code_explanations::request_refresh(self);
         self.cursor_animations.clear();
         self.blink_manager.update(cx, BlinkManager::disable);
         self.buffer
@@ -11252,6 +11290,10 @@ impl Editor {
             em_advance,
             line_height,
         }
+    }
+
+    pub fn wait_for_diff_to_load(&self) -> Option<Shared<Task<()>>> {
+        self.load_diff_task.clone()
     }
 
     fn read_metadata_from_db(
@@ -11445,110 +11487,6 @@ impl Editor {
         self.refresh_folding_ranges(for_buffer, window, cx);
         self.refresh_code_lenses(for_buffer, window, cx);
         self.refresh_document_symbols(for_buffer, cx);
-    }
-
-    fn lsp_data_buffers(
-        &self,
-        for_buffer: Option<BufferId>,
-        cx: &mut Context<Self>,
-    ) -> Vec<Entity<Buffer>> {
-        self.visible_buffers(cx)
-            .into_iter()
-            .filter(|buffer| self.is_lsp_relevant(buffer.read(cx).file(), cx))
-            .chain(for_buffer.and_then(|buffer_id| self.buffer.read(cx).buffer(buffer_id)))
-            .filter(|buffer| {
-                let buffer_id = buffer.read(cx).remote_id();
-                for_buffer.is_none_or(|for_buffer| for_buffer == buffer_id)
-                    && self.registered_buffers.contains_key(&buffer_id)
-            })
-            .unique_by(|buffer| buffer.read(cx).remote_id())
-            .collect()
-    }
-
-    fn is_buffer_visible(&self, buffer_id: BufferId, cx: &mut Context<Self>) -> bool {
-        self.buffer.read(cx).is_singleton()
-            || self
-                .visible_buffers(cx)
-                .iter()
-                .any(|buffer| buffer.read(cx).remote_id() == buffer_id)
-    }
-
-    fn spawn_lsp_data_tasks(
-        &mut self,
-        kind: LspDataKind,
-        for_buffer: Option<BufferId>,
-        buffers: Vec<Entity<Buffer>>,
-        cx: &mut Context<Self>,
-        spawn: impl Fn(Entity<Buffer>, &mut Context<Self>) -> Task<()>,
-    ) {
-        let Some(buffer_id) = for_buffer else {
-            self.clear_lsp_data_tasks(kind);
-            for buffer in buffers {
-                let buffer_id = buffer.read(cx).remote_id();
-                let task = spawn(buffer, cx).shared();
-                self.insert_lsp_data_task(kind, buffer_id, task);
-            }
-            return;
-        };
-
-        if let Some(tasks) = self.lsp_data_tasks.get_mut(&buffer_id) {
-            tasks.remove(&kind);
-        }
-        if self
-            .offscreen_lsp_data_tasks
-            .get(&kind)
-            .is_some_and(|(task_buffer_id, _)| *task_buffer_id == buffer_id)
-        {
-            self.offscreen_lsp_data_tasks.remove(&kind);
-        }
-        let is_visible = self.is_buffer_visible(buffer_id, cx);
-        for buffer in buffers {
-            let task = spawn(buffer, cx);
-            if is_visible {
-                self.insert_lsp_data_task(kind, buffer_id, task.shared());
-            } else {
-                self.offscreen_lsp_data_tasks
-                    .insert(kind, (buffer_id, task));
-            }
-        }
-    }
-
-    fn insert_lsp_data_task(
-        &mut self,
-        kind: LspDataKind,
-        buffer_id: BufferId,
-        task: Shared<Task<()>>,
-    ) {
-        self.lsp_data_tasks
-            .entry(buffer_id)
-            .or_default()
-            .insert(kind, task);
-    }
-
-    fn clear_lsp_data_tasks(&mut self, kind: LspDataKind) {
-        for tasks in self.lsp_data_tasks.values_mut() {
-            tasks.remove(&kind);
-        }
-        self.offscreen_lsp_data_tasks.remove(&kind);
-    }
-
-    fn remove_invalid_lsp_data(
-        &mut self,
-        buffer_ids: &[BufferId],
-        buffers_removed: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let snapshot = self.buffer.read(cx).snapshot(cx);
-        for buffer_id in buffer_ids {
-            if snapshot.buffer_for_id(*buffer_id).is_none() {
-                self.lsp_data_tasks.remove(buffer_id);
-                self.offscreen_lsp_data_tasks
-                    .retain(|_, (task_buffer_id, _)| task_buffer_id != buffer_id);
-            }
-        }
-        self.remove_invalid_code_lenses(buffer_ids, buffers_removed, &snapshot, cx);
-        self.remove_invalid_inline_diagnostics(buffer_ids, buffers_removed, &snapshot, cx);
-        self.remove_invalid_document_colors(buffer_ids, buffers_removed, &snapshot, cx);
     }
 
     fn is_eligible_for_language_detection(buffer: &Buffer) -> bool {
@@ -12554,10 +12492,11 @@ impl EditorSnapshot {
                 self.git_blame_gutter_max_author_length
                     .map(|max_author_length| {
                         let renderer = cx.global::<GlobalBlameRenderer>().0.clone();
+                        const MAX_RELATIVE_TIMESTAMP: &str = "2 years, 11 months ago";
 
                         let max_char_count = max_author_length.min(renderer.max_author_length())
                             + ::git::SHORT_SHA_LENGTH
-                            + renderer.max_timestamp_width(cx);
+                            + MAX_RELATIVE_TIMESTAMP.len();
 
                         ch_advance * max_char_count
                             + renderer.blame_entry_non_text_width(window, cx)
@@ -12809,7 +12748,15 @@ impl Focusable for Editor {
 }
 
 impl Render for Editor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if code_explanations::CodeExplanationSettings::get_global(cx).enabled
+            || self.explanations.version.is_some()
+            || self.explanations.diff_enabled
+        {
+            cx.defer_in(window, |editor, window, cx| {
+                code_explanations::schedule(editor, window, cx);
+            });
+        }
         EditorElement::new(&cx.entity(), self.create_style(cx))
     }
 }
@@ -13359,7 +13306,12 @@ impl PromptEditor {
             .icon_color(Color::Muted)
             .shape(IconButtonShape::Square)
             .tooltip(move |_window, cx| {
-                Tooltip::for_action_in("Cancel", &menu::Cancel, &focus_handle, cx)
+                Tooltip::for_action_in(
+                    i18n::t!("2cd0f3be8738a86c"),
+                    &menu::Cancel,
+                    &focus_handle,
+                    cx,
+                )
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.cancel(&menu::Cancel, window, cx);
@@ -13372,7 +13324,12 @@ impl PromptEditor {
             .icon_color(Color::Muted)
             .shape(IconButtonShape::Square)
             .tooltip(move |_window, cx| {
-                Tooltip::for_action_in("Confirm", &menu::Confirm, &focus_handle, cx)
+                Tooltip::for_action_in(
+                    i18n::t!("36f33adaf0942634"),
+                    &menu::Confirm,
+                    &focus_handle,
+                    cx,
+                )
             })
             .on_click(cx.listener(|this, _, window, cx| {
                 this.confirm(&menu::Confirm, window, cx);

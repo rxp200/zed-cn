@@ -43,6 +43,10 @@ pub fn init(cx: &mut App) {
 }
 
 pub trait ToastView: ManagedView {
+    fn dismiss_duration(&self) -> Duration {
+        DEFAULT_TOAST_DURATION
+    }
+
     fn action(&self) -> Option<ToastAction>;
 
     fn auto_dismiss(&self) -> bool {
@@ -136,6 +140,7 @@ impl ToastLayer {
     {
         let action = new_toast.read(cx).action();
         let auto_dismiss = new_toast.read(cx).auto_dismiss();
+        let dismiss_duration = new_toast.read(cx).dismiss_duration();
         let focus_handle = cx.focus_handle();
 
         self.active_toast = Some(ActiveToast {
@@ -149,7 +154,7 @@ impl ToastLayer {
         });
 
         if auto_dismiss {
-            self.start_dismiss_timer(DEFAULT_TOAST_DURATION, cx);
+            self.start_dismiss_timer(dismiss_duration, cx);
         }
 
         cx.notify();
@@ -158,6 +163,18 @@ impl ToastLayer {
     pub fn hide_toast(&mut self, cx: &mut Context<Self>) {
         self.active_toast.take();
         cx.notify();
+    }
+
+    pub fn active_toast<V>(&self) -> Option<Entity<V>>
+    where
+        V: 'static,
+    {
+        let active_toast = self.active_toast.as_ref()?;
+        active_toast.toast.view().downcast::<V>().ok()
+    }
+
+    pub fn has_active_toast(&self) -> bool {
+        self.active_toast.is_some()
     }
 
     fn pause_dismiss_timer(&mut self) {
@@ -201,6 +218,7 @@ impl ToastLayer {
             return;
         };
         self.start_dismiss_timer(duration, cx);
+        cx.notify();
     }
 
     /// Clears the dismiss timer if one exists

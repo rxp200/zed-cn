@@ -28,6 +28,8 @@ use tree_sitter::{
 };
 
 pub const MAX_BYTES_TO_QUERY: usize = 16 * 1024;
+pub const FOREGROUND_QUERY_TIMEOUT: Duration = Duration::from_millis(8);
+const BACKGROUND_PARSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct SyntaxMap {
     snapshot: SyntaxSnapshot,
@@ -176,6 +178,8 @@ struct SyntaxMapCapturesLayer<'a> {
     next_capture: Option<QueryCapture<'a>>,
     grammar_index: usize,
     _query_cursor: QueryCursorHandle,
+    _progress_callback:
+        Option<Box<Box<dyn FnMut(&tree_sitter::QueryCursorState) -> ControlFlow<()> + 'static>>>,
 }
 
 struct SyntaxMapMatchesLayer<'a> {
@@ -548,8 +552,21 @@ impl SyntaxSnapshot {
         registry: Option<Arc<LanguageRegistry>>,
         root_language: Arc<Language>,
     ) {
-        self.reparse_(text, file, registry, root_language, None)
-            .ok();
+        if self
+            .reparse_(
+                text,
+                file,
+                registry,
+                root_language,
+                Some(BACKGROUND_PARSE_TIMEOUT),
+            )
+            .is_err()
+        {
+            log::warn!(
+                "Tree-sitter parsing exceeded {:?}; retaining the previous syntax tree",
+                BACKGROUND_PARSE_TIMEOUT
+            );
+        }
     }
 
     #[ztracing::instrument(skip_all)]
@@ -955,7 +972,8 @@ impl SyntaxSnapshot {
                             &expanded_ranges,
                             &mut injection_groups,
                             &mut queue,
-                        );
+                            budget,
+                        )?;
                     }
 
                     // Layers built from more than one included range don't cover their
@@ -1059,6 +1077,29 @@ impl SyntaxSnapshot {
         }
     }
 
+    pub fn single_tree_captures<'a>(
+        range: Range<usize>,
+        text: &'a Rope,
+        tree: &'a tree_sitter::Tree,
+        language: &'a Arc<Language>,
+        query: fn(&Grammar) -> Option<&Query>,
+    ) -> SyntaxMapCaptures<'a> {
+        SyntaxMapCaptures::new(
+            range,
+            text,
+            [SyntaxLayer {
+                language,
+                tree,
+                included_sub_ranges: None,
+                depth: 0,
+                offset: (0, tree_sitter::Point::new(0, 0)),
+            }]
+            .into_iter(),
+            query,
+            None,
+        )
+    }
+
     pub fn captures<'a>(
         &'a self,
         range: Range<usize>,
@@ -1070,6 +1111,23 @@ impl SyntaxSnapshot {
             buffer.as_rope(),
             self.layers_for_range(range, buffer, true),
             query,
+            None,
+        )
+    }
+
+    pub fn captures_with_timeout<'a>(
+        &'a self,
+        range: Range<usize>,
+        buffer: &'a BufferSnapshot,
+        query: fn(&Grammar) -> Option<&Query>,
+        timeout: Duration,
+    ) -> SyntaxMapCaptures<'a> {
+        SyntaxMapCaptures::new(
+            range.clone(),
+            buffer.as_rope(),
+            self.layers_for_range(range, buffer, true),
+            query,
+            Some(timeout),
         )
     }
 
@@ -1206,7 +1264,9 @@ impl<'a> SyntaxMapCaptures<'a> {
         text: &'a Rope,
         layers: impl Iterator<Item = SyntaxLayer<'a>>,
         query: fn(&Grammar) -> Option<&Query>,
+        timeout: Option<Duration>,
     ) -> Self {
+        let deadline = timeout.map(|timeout| Instant::now() + timeout);
         let mut result = Self {
             layers: Vec::new(),
             grammars: Vec::new(),
@@ -1232,7 +1292,46 @@ impl<'a> SyntaxMapCaptures<'a> {
             };
 
             cursor.set_byte_range(range.clone());
-            let captures = cursor.captures(query, layer.node(), TextProvider(text));
+            let captures = if let Some(deadline) = deadline {
+                let progress_callback: Box<
+                    dyn FnMut(&tree_sitter::QueryCursorState) -> ControlFlow<()> + 'static,
+                > = Box::new(move |_: &tree_sitter::QueryCursorState| {
+                    if Instant::now() >= deadline {
+                        ControlFlow::Break(())
+                    } else {
+                        ControlFlow::Continue(())
+                    }
+                });
+                let mut progress_callback = Box::new(progress_callback);
+                let progress_callback_ref = unsafe {
+                    std::mem::transmute::<
+                        &mut Box<
+                            dyn FnMut(&tree_sitter::QueryCursorState) -> ControlFlow<()> + 'static,
+                        >,
+                        &'static mut Box<
+                            dyn FnMut(&tree_sitter::QueryCursorState) -> ControlFlow<()> + 'static,
+                        >,
+                    >(progress_callback.as_mut())
+                };
+                let captures = cursor.captures_with_options(
+                    query,
+                    layer.node(),
+                    TextProvider(text),
+                    tree_sitter::QueryCursorOptions::new().progress_callback(progress_callback_ref),
+                );
+                let captures = unsafe {
+                    std::mem::transmute::<
+                        QueryCaptures<'_, '_, '_, TextProvider<'_>, &'_ [u8]>,
+                        QueryCaptures<'a, 'a, 'static, TextProvider<'a>, &'a [u8]>,
+                    >(captures)
+                };
+                (captures, Some(progress_callback))
+            } else {
+                (
+                    cursor.captures(query, layer.node(), TextProvider(text)),
+                    None,
+                )
+            };
             let grammar_index = result
                 .grammars
                 .iter()
@@ -1245,8 +1344,9 @@ impl<'a> SyntaxMapCaptures<'a> {
                 depth: layer.depth,
                 grammar_index,
                 next_capture: None,
-                captures,
+                captures: captures.0,
                 _query_cursor: query_cursor,
+                _progress_callback: captures.1,
             };
 
             layer.advance();
@@ -1473,7 +1573,7 @@ impl<'a> SyntaxMapMatches<'a> {
 
 impl SyntaxMapCapturesLayer<'_> {
     fn advance(&mut self) {
-        self.next_capture = self.captures.next().map(|(mat, ix)| mat.captures()[*ix]);
+        self.next_capture = self.captures.next().map(|(mat, ix)| mat.captures[*ix]);
     }
 
     fn sort_key(&self) -> (usize, Reverse<usize>, usize) {
@@ -1494,7 +1594,7 @@ impl SyntaxMapMatchesLayer<'_> {
                     continue;
                 }
                 self.next_captures.clear();
-                self.next_captures.extend_from_slice(mat.captures());
+                self.next_captures.extend_from_slice(mat.captures);
                 self.next_pattern_index = mat.pattern_index;
                 self.has_next = true;
                 return;
@@ -1553,7 +1653,7 @@ fn has_parent(args: &[QueryPredicateArg], mat: &QueryMatch) -> bool {
         return false;
     };
 
-    let Some(capture) = mat.captures().iter().find(|c| c.index == *capture_ix) else {
+    let Some(capture) = mat.captures.iter().find(|c| c.index == *capture_ix) else {
         return false;
     };
 
@@ -1671,7 +1771,8 @@ fn get_injections(
     changed_ranges: &[Range<usize>],
     injection_groups: &mut HashMap<InjectionGroupKey, (Arc<Language>, Vec<tree_sitter::Range>)>,
     queue: &mut BinaryHeap<ParseStep>,
-) {
+    budget: &mut Option<Duration>,
+) -> Result<(), ParseTimeout> {
     let mut query_cursor = QueryCursorHandle::new();
     let mut prev_match = None;
 
@@ -1692,9 +1793,23 @@ fn get_injections(
         }
     }
 
+    let started_at = Instant::now();
+    let deadline = budget.map(|budget| started_at + budget);
     for query_range in changed_ranges {
         query_cursor.set_byte_range(query_range.start.saturating_sub(1)..query_range.end + 1);
-        let mut matches = query_cursor.matches(&config.query, node, TextProvider(text.as_rope()));
+        let mut progress_callback = move |_: &tree_sitter::QueryCursorState| {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        };
+        let mut matches = query_cursor.matches_with_options(
+            &config.query,
+            node,
+            TextProvider(text.as_rope()),
+            tree_sitter::QueryCursorOptions::new().progress_callback(&mut progress_callback),
+        );
         while let Some(mat) = matches.next() {
             let content_ranges = mat
                 .nodes_for_capture_index(config.content_capture_ix)
@@ -1795,6 +1910,13 @@ fn get_injections(
         }
     }
 
+    if let Some(budget) = budget {
+        *budget = budget.saturating_sub(started_at.elapsed());
+        if budget.is_zero() {
+            return Err(ParseTimeout);
+        }
+    }
+
     for (group_key, (language, mut included_ranges)) in injection_groups.drain() {
         included_ranges.sort_unstable_by(|a, b| {
             Ord::cmp(&a.start_byte, &b.start_byte).then_with(|| Ord::cmp(&a.end_byte, &b.end_byte))
@@ -1825,6 +1947,7 @@ fn get_injections(
             mode,
         })
     }
+    Ok(())
 }
 
 /// Updates the given list of included `ranges`, removing any ranges that intersect
@@ -2009,7 +2132,7 @@ impl<'a> SyntaxLayer<'a> {
         let mut smallest_match: Option<(u32, Range<usize>)> = None;
         let mut matches = query_cursor.matches(&config.query, self.node(), text);
         while let Some(mat) = matches.next() {
-            for capture in mat.captures() {
+            for capture in mat.captures {
                 let Some(override_entry) = config.values.get(&capture.index) else {
                     continue;
                 };
@@ -2288,7 +2411,6 @@ impl Drop for QueryCursorHandle {
         cursor.set_point_range(Point::zero().to_ts_point()..Point::MAX.to_ts_point());
         cursor.set_containing_byte_range(0..usize::MAX);
         cursor.set_containing_point_range(Point::zero().to_ts_point()..Point::MAX.to_ts_point());
-        cursor.set_max_start_depth(None);
         QUERY_CURSORS.lock().push(cursor)
     }
 }

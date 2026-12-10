@@ -27,7 +27,10 @@ actions!(
 
 fn should_replay(action: &dyn Action) -> bool {
     // skip so that we don't leave the character palette open
-    !editor::actions::ShowCharacterPalette.partial_eq(action)
+    if editor::actions::ShowCharacterPalette.partial_eq(action) {
+        return false;
+    }
+    true
 }
 
 fn repeatable_insert(action: &ReplayableAction) -> Option<Box<dyn Action>> {

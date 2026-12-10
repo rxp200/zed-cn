@@ -38,8 +38,8 @@ use crate::kernels::{
 use crate::notebook::MovementDirection;
 use crate::repl_store::ReplStore;
 
-use jupyter_protocol::{ExecuteRequest, JupyterMessage, JupyterMessageContent};
 use picker::Picker;
+use runtimelib::{ExecuteRequest, JupyterMessage, JupyterMessageContent};
 use ui::PopoverMenuHandle;
 use zed_actions::editor::{MoveDown, MoveUp};
 use zed_actions::notebook::{
@@ -61,7 +61,10 @@ enum SelectionMode {
     SelectAndMove,
 }
 
+pub(crate) const MAX_TEXT_BLOCK_WIDTH: f32 = 9999.0;
+pub(crate) const SMALL_SPACING_SIZE: f32 = 8.0;
 pub(crate) const MEDIUM_SPACING_SIZE: f32 = 12.0;
+pub(crate) const LARGE_SPACING_SIZE: f32 = 16.0;
 pub(crate) const GUTTER_WIDTH: f32 = 19.0;
 pub(crate) const CODE_BLOCK_INSET: f32 = MEDIUM_SPACING_SIZE;
 pub(crate) const CONTROL_SIZE: f32 = 20.0;
@@ -562,7 +565,7 @@ impl NotebookEditor {
         cx: &mut Context<Self>,
     ) {
         if let Kernel::RunningKernel(kernel) = &self.kernel {
-            let interrupt_request = jupyter_protocol::InterruptRequest {};
+            let interrupt_request = runtimelib::InterruptRequest {};
             let message: JupyterMessage = interrupt_request.into();
             kernel.request_tx().try_send(message).ok();
             cx.notify();
@@ -1109,7 +1112,7 @@ impl NotebookEditor {
                                     cx,
                                 )
                                 .tooltip(move |window, cx| {
-                                    Tooltip::for_action("Execute all cells", &RunAll, cx)
+                                    Tooltip::for_action(i18n::t!("c1f47937411efcd2"), &RunAll, cx)
                                 })
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(RunAll), cx);
@@ -1124,7 +1127,11 @@ impl NotebookEditor {
                                 )
                                 .disabled(!has_outputs)
                                 .tooltip(move |window, cx| {
-                                    Tooltip::for_action("Clear all outputs", &ClearOutputs, cx)
+                                    Tooltip::for_action(
+                                        i18n::t!("7ad74053c1153253"),
+                                        &ClearOutputs,
+                                        cx,
+                                    )
                                 })
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(ClearOutputs), cx);
@@ -1141,7 +1148,11 @@ impl NotebookEditor {
                                     cx,
                                 )
                                 .tooltip(move |window, cx| {
-                                    Tooltip::for_action("Move cell up", &MoveCellUp, cx)
+                                    Tooltip::for_action(
+                                        i18n::t!("66b1db9a187bceb0"),
+                                        &MoveCellUp,
+                                        cx,
+                                    )
                                 })
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(MoveCellUp), cx);
@@ -1155,7 +1166,11 @@ impl NotebookEditor {
                                     cx,
                                 )
                                 .tooltip(move |window, cx| {
-                                    Tooltip::for_action("Move cell down", &MoveCellDown, cx)
+                                    Tooltip::for_action(
+                                        i18n::t!("4f096f314c545575"),
+                                        &MoveCellDown,
+                                        cx,
+                                    )
                                 })
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(MoveCellDown), cx);
@@ -1172,7 +1187,11 @@ impl NotebookEditor {
                                     cx,
                                 )
                                 .tooltip(move |window, cx| {
-                                    Tooltip::for_action("Add markdown block", &AddMarkdownBlock, cx)
+                                    Tooltip::for_action(
+                                        i18n::t!("90a2326011108635"),
+                                        &AddMarkdownBlock,
+                                        cx,
+                                    )
                                 })
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(AddMarkdownBlock), cx);
@@ -1186,7 +1205,11 @@ impl NotebookEditor {
                                     cx,
                                 )
                                 .tooltip(move |window, cx| {
-                                    Tooltip::for_action("Add code block", &AddCodeBlock, cx)
+                                    Tooltip::for_action(
+                                        i18n::t!("a8f278ddda96152f"),
+                                        &AddCodeBlock,
+                                        cx,
+                                    )
                                 })
                                 .on_click(|_, window, cx| {
                                     window.dispatch_action(Box::new(AddCodeBlock), cx);
@@ -1203,7 +1226,7 @@ impl NotebookEditor {
                             )
                             .disabled(self.cell_order.is_empty())
                             .tooltip(move |window, cx| {
-                                Tooltip::for_action("Delete cell", &DeleteCell, cx)
+                                Tooltip::for_action(i18n::t!("9497f22c89ec7cf3"), &DeleteCell, cx)
                             })
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(DeleteCell), cx);
@@ -1217,7 +1240,9 @@ impl NotebookEditor {
                     .items_center()
                     .child(
                         Self::render_notebook_control("more-menu", IconName::Ellipsis, window, cx)
-                            .tooltip(move |window, cx| (Tooltip::text("More options"))(window, cx)),
+                            .tooltip(move |window, cx| {
+                                (Tooltip::text(i18n::t!("c611656faf0c67ab")))(window, cx)
+                            }),
                     )
                     .child(Self::button_group(window, cx).child({
                         let kernel_status = self.kernel.status();
@@ -1338,7 +1363,11 @@ impl NotebookEditor {
                         IconButton::new("restart-kernel", IconName::RotateCw)
                             .icon_size(IconSize::Small)
                             .tooltip(|window, cx| {
-                                Tooltip::for_action("Restart Kernel", &RestartKernel, cx)
+                                Tooltip::for_action(
+                                    i18n::t!("e1268a81b080ed5a"),
+                                    &RestartKernel,
+                                    cx,
+                                )
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.restart_kernel(&RestartKernel, window, cx);
@@ -1349,7 +1378,11 @@ impl NotebookEditor {
                             .icon_size(IconSize::Small)
                             .disabled(!matches!(kernel_status, KernelStatus::Busy))
                             .tooltip(|window, cx| {
-                                Tooltip::for_action("Interrupt Kernel", &InterruptKernel, cx)
+                                Tooltip::for_action(
+                                    i18n::t!("49a4e9080e8786ba"),
+                                    &InterruptKernel,
+                                    cx,
+                                )
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.interrupt_kernel(&InterruptKernel, window, cx);
@@ -1376,12 +1409,12 @@ impl NotebookEditor {
             .items_center()
             .justify_center()
             .gap_3()
-            .child(Label::new("This notebook is empty.").color(Color::Muted))
+            .child(Label::new(i18n::t!("2636ea4a01f66abd")).color(Color::Muted))
             .child(
                 h_flex()
                     .gap_2()
                     .child(
-                        Button::new("empty-state-add-code", "Add code cell")
+                        Button::new("empty-state-add-code", i18n::t!("48bf5a0be20d7480"))
                             .start_icon(Icon::new(IconName::Code))
                             .key_binding(KeyBinding::for_action_in(
                                 &AddCodeBlock,
@@ -1393,7 +1426,7 @@ impl NotebookEditor {
                             ),
                     )
                     .child(
-                        Button::new("empty-state-add-markdown", "Add markdown cell")
+                        Button::new("empty-state-add-markdown", i18n::t!("719d350f09c674aa"))
                             .style(ButtonStyle::Subtle)
                             .start_icon(Icon::new(IconName::FileMarkdown))
                             .key_binding(KeyBinding::for_action_in(
@@ -1695,7 +1728,19 @@ impl project::ProjectItem for NotebookItem {
                         }
                     };
 
-                    upgrade_notebook(notebook)?
+                    match notebook {
+                        nbformat::Notebook::V4(notebook) => notebook,
+                        // 4.1 - 4.4 are converted to 4.5
+                        nbformat::Notebook::Legacy(legacy_notebook) => {
+                            // TODO: Decide if we want to mutate the notebook by including Cell IDs
+                            // and any other conversions
+
+                            nbformat::upgrade_legacy_notebook(legacy_notebook)?
+                        }
+                        nbformat::Notebook::V3(v3_notebook) => {
+                            nbformat::upgrade_v3_notebook(v3_notebook)?
+                        }
+                    }
                 };
 
                 let id = project
@@ -1941,9 +1986,19 @@ impl Item for NotebookEditor {
             }
             let file_content = serde_json::to_string(&json)?;
 
-            let notebook = nbformat::parse_notebook(&file_content)
-                .context("Failed to parse notebook")
-                .and_then(upgrade_notebook)?;
+            let notebook = nbformat::parse_notebook(&file_content);
+            let notebook = match notebook {
+                Ok(nbformat::Notebook::V4(notebook)) => notebook,
+                Ok(nbformat::Notebook::Legacy(legacy_notebook)) => {
+                    nbformat::upgrade_legacy_notebook(legacy_notebook)?
+                }
+                Ok(nbformat::Notebook::V3(v3_notebook)) => {
+                    nbformat::upgrade_v3_notebook(v3_notebook)?
+                }
+                Err(e) => {
+                    anyhow::bail!("Failed to parse notebook: {:?}", e);
+                }
+            };
 
             this.update_in(cx, |this, window, cx| {
                 let mut cell_order = vec![];
@@ -2028,19 +2083,6 @@ impl KernelSession for NotebookEditor {
     }
 }
 
-fn upgrade_notebook(notebook: nbformat::Notebook) -> anyhow::Result<nbformat::v4::Notebook> {
-    match notebook {
-        nbformat::Notebook::V4(notebook) => Ok(notebook),
-        nbformat::Notebook::V4QuirksMode(notebook) => {
-            log::warn!("Repairing notebook cell IDs: {:?}", notebook.quirks());
-            Ok(notebook.repair())
-        }
-        nbformat::Notebook::Legacy(notebook) => nbformat::upgrade_legacy_notebook(notebook),
-        nbformat::Notebook::V3(notebook) => nbformat::upgrade_v3_notebook(notebook),
-        _ => anyhow::bail!("Unsupported notebook format"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2075,39 +2117,6 @@ mod tests {
             }
         ]
     }"#;
-
-    #[test]
-    fn test_upgrade_notebook_repairs_missing_cell_ids() -> anyhow::Result<()> {
-        let mut value: serde_json::Value = serde_json::from_str(NOTEBOOK_WITH_ONE_CODE_CELL)?;
-        value["cells"][0]
-            .as_object_mut()
-            .context("cell is not an object")?
-            .remove("id");
-        let notebook = nbformat::parse_notebook(&serde_json::to_string(&value)?)?;
-        assert!(matches!(notebook, nbformat::Notebook::V4QuirksMode(_)));
-        let repaired = upgrade_notebook(notebook)?;
-        let serialized = nbformat::serialize_notebook(&nbformat::Notebook::V4(repaired))?;
-        assert!(matches!(
-            nbformat::parse_notebook(&serialized)?,
-            nbformat::Notebook::V4(_)
-        ));
-        let saved: serde_json::Value = serde_json::from_str(&serialized)?;
-        assert_eq!(saved["cells"][0]["source"], value["cells"][0]["source"]);
-        assert!(
-            saved["cells"][0]["id"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty())
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_upgrade_notebook_preserves_cell_ids() -> anyhow::Result<()> {
-        let notebook = upgrade_notebook(nbformat::parse_notebook(NOTEBOOK_WITH_ONE_CODE_CELL)?)?;
-        let value = serde_json::to_value(notebook)?;
-        assert_eq!(value["cells"][0]["id"], "cell-one");
-        Ok(())
-    }
 
     /// When the configured interpreter doesn't exist (e.g. Python isn't installed),
     /// running a cell must not leave it stuck in the executing state. It should

@@ -11,8 +11,8 @@ use language_model::{
     LanguageModelId, LanguageModelName, LanguageModelProvider, LanguageModelProviderId,
     LanguageModelProviderName, LanguageModelProviderState, LanguageModelRequest,
     LanguageModelToolChoice, LanguageModelToolChoiceSupport, LanguageModelToolResultContent,
-    MessageContent, ModelRateLimiters, PromptCompactionStrategy, ProviderSettingsView, RateLimiter,
-    Role, SubPageProviderSettings, env_var, unavailable_error,
+    MessageContent, ModelRateLimiters, ProviderSettingsView, RateLimiter, Role,
+    SubPageProviderSettings, env_var, unavailable_error,
 };
 use llama_cpp::{
     LLAMA_CPP_API_URL, ModelEntry, Props, get_models, get_props, stream_chat_completion,
@@ -133,7 +133,7 @@ impl State {
                     log::warn!("failed to load llama.cpp API key: {error}");
                 }
             }
-            let fetch_models_task = this.update(cx, |this, cx| this.start_fetch_models(cx))?;
+            let fetch_models_task = this.update(cx, |this, cx| this.fetch_models(cx))?;
             match fetch_models_task.await {
                 Ok(()) => Ok(()),
                 Err(err) => {
@@ -267,12 +267,6 @@ impl State {
 
         self.model_event_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                if this
-                    .update(cx, |_, cx| crate::ai_disabled(cx))
-                    .unwrap_or(true)
-                {
-                    return;
-                }
                 match stream_model_events(
                     http_client.as_ref(),
                     &api_url,
@@ -333,19 +327,15 @@ impl State {
                 cx.background_executor()
                     .timer(MODEL_EVENT_RECONNECT_INTERVAL)
                     .await;
+                if this.update(cx, |_, _| ()).is_err() {
+                    return;
+                }
             }
         }));
     }
 
-    fn start_fetch_models(&mut self, cx: &mut Context<Self>) -> Task<Result<()>> {
-        if crate::ai_disabled(cx) {
-            self.fetch_model_task = None;
-            self.model_event_task = None;
-            return Task::ready(Ok(()));
-        }
-
+    fn restart_fetch_models_task(&mut self, cx: &mut Context<Self>) {
         let fetch_task = self.fetch_models(cx);
-        let (result_tx, result_rx) = futures::channel::oneshot::channel();
         let task = cx.spawn(async move |this, cx| {
             let result = fetch_task.await;
             this.update(cx, |this, _cx| {
@@ -353,19 +343,9 @@ impl State {
                     result.as_ref().err().map(|error| format!("{error:#}"));
             })
             .ok();
-            if let Err(result) = result_tx.send(result) {
-                result.log_err();
-            }
+            result.log_err();
         });
         self.fetch_model_task.replace(task);
-
-        cx.spawn(async move |_this, _cx| result_rx.await.unwrap_or(Ok(())))
-    }
-
-    fn restart_fetch_models_task(&mut self, cx: &mut Context<Self>) {
-        let result = self.start_fetch_models(cx);
-        cx.spawn(async move |_this, _cx| result.await.log_err())
-            .detach();
     }
 }
 
@@ -451,11 +431,13 @@ fn model_from_entry(entry: &ModelEntry, props: Option<&Props>) -> llama_cpp::Mod
         .or_else(|| entry.meta.as_ref().and_then(|meta| meta.n_ctx))
         .or_else(|| entry.meta.as_ref().and_then(|meta| meta.n_ctx_train))
         .unwrap_or(ASSUMED_UNLOADED_CONTEXT);
-    // Trust `/props` when present. Without it, assume tools for an unloaded model
-    // (re-discovery corrects on load) but not for a loaded model whose probe failed.
+    // Trust `/props` when present. If the server doesn't expose `/props` (e.g.
+    // LM Studio or other OpenAI-compatible servers), assume the loaded model
+    // supports tools; modern local instruct models commonly do, and users can
+    // override in settings if needed.
     let supports_tools = match props {
         Some(props) => props.supports_tools(),
-        None => !entry.is_loaded(),
+        None => true,
     };
     let supports_images = props.is_some_and(Props::supports_images) || entry.supports_images_hint();
     let supports_thinking = props.is_some_and(Props::supports_thinking);
@@ -473,7 +455,7 @@ fn model_from_entry(entry: &ModelEntry, props: Option<&Props>) -> llama_cpp::Mod
 /// Friendly display name from a model id, which is often a `.gguf` file path.
 fn display_name_for(id: &str) -> String {
     let base = id.rsplit(['/', '\\']).next().unwrap_or(id);
-    base.trim_suffix(".gguf").to_string()
+    base.strip_suffix(".gguf").unwrap_or(base).to_string()
 }
 
 fn telemetry_id_for(id: &str) -> String {
@@ -496,7 +478,6 @@ impl LlamaCppLanguageModelProvider {
             state: cx.new(|cx| {
                 cx.observe_global::<SettingsStore>({
                     let mut last_settings = LlamaCppLanguageModelProvider::settings(cx).clone();
-                    let mut last_disable_ai = crate::ai_disabled(cx);
                     move |this: &mut State, cx| {
                         let current_settings = LlamaCppLanguageModelProvider::settings(cx);
                         let settings_changed = current_settings != &last_settings;
@@ -520,11 +501,6 @@ impl LlamaCppLanguageModelProvider {
                                 this.authenticate(cx).detach();
                             }
                             cx.notify();
-                        }
-                        let disable_ai = crate::ai_disabled(cx);
-                        if disable_ai != last_disable_ai {
-                            last_disable_ai = disable_ai;
-                            this.restart_fetch_models_task(cx);
                         }
                     }
                 })
@@ -596,7 +572,6 @@ impl LlamaCppLanguageModelProvider {
             None => LanguageModelName::from(display_name.to_string()),
         };
         LanguageModel {
-            prompt_compaction_strategy: PromptCompactionStrategy::PreserveRequestPrefix,
             supports_tools: capabilities.supports_tools,
             tool_choice_support: LanguageModelToolChoiceSupport {
                 auto: capabilities.supports_tools,
@@ -718,11 +693,6 @@ impl LanguageModelProvider for LlamaCppLanguageModelProvider {
         self.state.update(cx, |state, cx| state.authenticate(cx))
     }
 
-    fn refresh_models(&self, cx: &mut App) {
-        self.state
-            .update(cx, |state, cx| state.restart_fetch_models_task(cx));
-    }
-
     fn settings_view(&self, _cx: &mut App) -> Option<ProviderSettingsView> {
         let state = self.state.clone();
         Some(ProviderSettingsView::SubPage(
@@ -730,9 +700,7 @@ impl LanguageModelProvider for LlamaCppLanguageModelProvider {
                 cx.new(|cx| ConfigurationView::new(state.clone(), window, cx))
                     .into()
             })
-            .description(InlineDescription::Text(
-                "Run local models on your machine with LlamaCpp.".into(),
-            )),
+            .description(InlineDescription::Text(i18n::t!("09dec7e412665a55").into())),
         ))
     }
 }
@@ -802,7 +770,7 @@ fn build_llama_cpp_request(
                     }
                 }
                 MessageContent::RedactedThinking(_) => {}
-                MessageContent::Compaction(_) | MessageContent::ReasoningEffort { .. } => {}
+                MessageContent::Compaction(_) => {}
                 MessageContent::Image(image) => {
                     if supports_images {
                         add_message_content_part(
@@ -1046,16 +1014,18 @@ struct ConfigurationView {
 
 impl ConfigurationView {
     pub fn new(state: Entity<State>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let api_key_editor = cx.new(|cx| InputField::new(window, cx, "sk-...").label("API key"));
+        let api_key_editor =
+            cx.new(|cx| InputField::new(window, cx, "sk-...").label(i18n::t!("5f600b307b4eb0fb")));
 
         let api_url_editor = cx.new(|cx| {
-            let input = InputField::new(window, cx, LLAMA_CPP_API_URL).label("API URL");
+            let input =
+                InputField::new(window, cx, LLAMA_CPP_API_URL).label(i18n::t!("d94c3fb876621695"));
             input.set_text(&LlamaCppLanguageModelProvider::api_url(cx), window, cx);
             input
         });
 
         let context_window_editor = cx.new(|cx| {
-            let input = InputField::new(window, cx, "8192").label("Context Window");
+            let input = InputField::new(window, cx, "8192").label(i18n::t!("bb074b86a98f6911"));
             if let Some(context_window) = LlamaCppLanguageModelProvider::settings(cx).context_window
             {
                 input.set_text(&context_window.to_string(), window, cx);
@@ -1212,51 +1182,37 @@ impl ConfigurationView {
     fn render_instructions(cx: &App) -> Div {
         v_flex()
             .gap_2()
-            .child(
-                Label::new(
-                    "Run open models locally with llama.cpp's built-in server, or connect to a \
-                remote llama.cpp server.",
-                )
-                .color(Color::Muted),
-            )
-            .child(Label::new("To use a local llama.cpp server:").color(Color::Muted))
+            .child(Label::new(i18n::t!("602bb4f8f76c0513")).color(Color::Muted))
+            .child(Label::new(i18n::t!("0471c2503b1e6408")).color(Color::Muted))
             .child(
                 List::new()
                     .child(
                         ListBulletItem::new("")
-                            .child(Label::new("Install llama.cpp from").color(Color::Muted))
+                            .child(Label::new(i18n::t!("bc2bf4fd78ff5bcd")).color(Color::Muted))
                             .child(ButtonLink::new("llama.app", LLAMA_CPP_DOWNLOAD_URL)),
                     )
                     .child(
                         ListBulletItem::new("")
-                            .child(
-                                Label::new("Start the server in router mode:").color(Color::Muted),
-                            )
+                            .child(Label::new(i18n::t!("cba6b30aa5b8137e")).color(Color::Muted))
                             .child(Label::new("llama serve").inline_code(cx)),
                     )
                     .child(
-                        ListBulletItem::new(
-                            "Click 'Connect' below to start using llama.cpp in Zed",
-                        )
-                        .label_color(Color::Muted),
+                        ListBulletItem::new(i18n::t!("e1db7668b222221c")).label_color(Color::Muted),
                     ),
             )
-            .child(
-                Label::new(
-                    "Alternatively, you can connect to a remote llama.cpp server by specifying its \
-                URL and API key (set with --api-key, may not be required):",
-                )
-                .color(Color::Muted),
-            )
+            .child(Label::new(i18n::t!("872234ffa83fb755")).color(Color::Muted))
     }
 
     fn render_api_key_editor(&self, cx: &Context<Self>) -> impl IntoElement {
         let state = self.state.read(cx);
         let env_var_set = state.api_key_state.is_from_env_var();
         let configured_card_label = if env_var_set {
-            format!("API key set in {API_KEY_ENV_VAR_NAME} environment variable.")
+            i18n::t!(
+                "7038424f663d69bc",
+                API_KEY_ENV_VAR_NAME = API_KEY_ENV_VAR_NAME
+            )
         } else {
-            "API key configured".to_string()
+            i18n::t!("d95b24a24825e6c7").to_string()
         };
 
         let api_key_control = if !state.api_key_state.has_key() {
@@ -1266,8 +1222,9 @@ impl ConfigurationView {
                 .disabled(env_var_set)
                 .on_click(cx.listener(|this, _, window, cx| this.reset_api_key(window, cx)))
                 .when(env_var_set, |this| {
-                    this.tooltip_label(format!(
-                        "To reset your API key, unset the {API_KEY_ENV_VAR_NAME} environment variable."
+                    this.tooltip_label(i18n::t!(
+                        "d402e5e520ed1b1e",
+                        API_KEY_ENV_VAR_NAME = API_KEY_ENV_VAR_NAME
                     ))
                 })
                 .into_any_element()
@@ -1279,8 +1236,9 @@ impl ConfigurationView {
             .gap_1p5()
             .mb_2()
             .child(
-                Label::new(format!(
-                    "You can also set the {API_KEY_ENV_VAR_NAME} environment variable and restart Zed."
+                Label::new(i18n::t!(
+                    "db72caa0fa37b7f9",
+                    API_KEY_ENV_VAR_NAME = API_KEY_ENV_VAR_NAME
                 ))
                 .size(LabelSize::Small)
                 .color(Color::Muted),
@@ -1303,13 +1261,13 @@ impl ConfigurationView {
                     h_flex()
                         .gap_1()
                         .child(Icon::new(IconName::Check).color(Color::Success))
-                        .child(Label::new(format!(
-                            "Context Window: {}",
+                        .child(Label::new(i18n::t_args!(
+                            "6fb140917bbb261d",
                             settings.context_window.unwrap_or_default()
                         ))),
                 )
                 .child(
-                    Button::new("reset-context-window", "Reset")
+                    Button::new("reset-context-window", i18n::t!("cb5d682bac3d1a2d"))
                         .style(ButtonStyle::Outlined)
                         .label_size(LabelSize::Small)
                         .start_icon(Icon::new(IconName::Undo).size(IconSize::Small))
@@ -1329,7 +1287,7 @@ impl ConfigurationView {
                 .child(self.context_window_editor.clone())
                 .gap_1p5()
                 .child(
-                    Label::new("Default: Discovered from the server")
+                    Label::new(i18n::t!("a9ef8718851db7b7"))
                         .size(LabelSize::Small)
                         .color(Color::Muted),
                 )
@@ -1355,7 +1313,7 @@ impl ConfigurationView {
                         .child(Label::new(api_url)),
                 )
                 .child(
-                    Button::new("reset-api-url", "Reset API URL")
+                    Button::new("reset-api-url", i18n::t!("0bcccd1233b1d3fb"))
                         .style(ButtonStyle::Outlined)
                         .label_size(LabelSize::Small)
                         .start_icon(Icon::new(IconName::Undo).size(IconSize::Small))
@@ -1400,20 +1358,22 @@ impl Render for ConfigurationView {
                             .map(|this| {
                                 if is_authenticated {
                                     this.child(
-                                        Button::new("llama-cpp-webui", "Open WebUI")
-                                            .style(ButtonStyle::OutlinedGhost)
-                                            .size(ButtonSize::Medium)
-                                            .end_icon(
-                                                Icon::new(IconName::ArrowUpRight)
-                                                    .size(IconSize::XSmall)
-                                                    .color(Color::Muted),
-                                            )
-                                            .on_click(move |_, _, cx| {
-                                                let url =
-                                                    LlamaCppLanguageModelProvider::api_url(cx);
-                                                cx.open_url(&url);
-                                            })
-                                            .into_any_element(),
+                                        Button::new(
+                                            "llama-cpp-webui",
+                                            i18n::t!("040a6d234b9df79c"),
+                                        )
+                                        .style(ButtonStyle::OutlinedGhost)
+                                        .size(ButtonSize::Medium)
+                                        .end_icon(
+                                            Icon::new(IconName::ArrowUpRight)
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            let url = LlamaCppLanguageModelProvider::api_url(cx);
+                                            cx.open_url(&url);
+                                        })
+                                        .into_any_element(),
                                     )
                                     .child(
                                         Button::new("llama-cpp-site", "llama.cpp")
@@ -1431,23 +1391,26 @@ impl Render for ConfigurationView {
                                     )
                                 } else {
                                     this.child(
-                                        Button::new("download_llama_cpp_button", "Get llama.cpp")
-                                            .style(ButtonStyle::OutlinedGhost)
-                                            .size(ButtonSize::Medium)
-                                            .end_icon(
-                                                Icon::new(IconName::ArrowUpRight)
-                                                    .size(IconSize::XSmall)
-                                                    .color(Color::Muted),
-                                            )
-                                            .on_click(move |_, _, cx| {
-                                                cx.open_url(LLAMA_CPP_DOWNLOAD_URL)
-                                            })
-                                            .into_any_element(),
+                                        Button::new(
+                                            "download_llama_cpp_button",
+                                            i18n::t!("fc8b1685156b74ce"),
+                                        )
+                                        .style(ButtonStyle::OutlinedGhost)
+                                        .size(ButtonSize::Medium)
+                                        .end_icon(
+                                            Icon::new(IconName::ArrowUpRight)
+                                                .size(IconSize::XSmall)
+                                                .color(Color::Muted),
+                                        )
+                                        .on_click(move |_, _, cx| {
+                                            cx.open_url(LLAMA_CPP_DOWNLOAD_URL)
+                                        })
+                                        .into_any_element(),
                                     )
                                 }
                             })
                             .child(
-                                Button::new("view-models", "Browse GGUF Models")
+                                Button::new("view-models", i18n::t!("6af4e565938d7bed"))
                                     .style(ButtonStyle::OutlinedGhost)
                                     .size(ButtonSize::Medium)
                                     .end_icon(
@@ -1467,12 +1430,12 @@ impl Render for ConfigurationView {
                                         h_flex()
                                             .gap_1()
                                             .child(Icon::new(IconName::Check).color(Color::Success))
-                                            .child(Label::new("Connected")),
+                                            .child(Label::new(i18n::t!("5be0323e8adcaeae"))),
                                     )
                                     .child(
                                         IconButton::new("refresh-models", IconName::RotateCcw)
                                             .icon_size(IconSize::Small)
-                                            .tooltip(Tooltip::text("Refresh Models"))
+                                            .tooltip(Tooltip::text(i18n::t!("a76952e53abfc0d9")))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.state.update(cx, |state, _| {
                                                     state.fetched_models.clear();
@@ -1483,7 +1446,7 @@ impl Render for ConfigurationView {
                             )
                         } else {
                             this.child(
-                                Button::new("retry_llama_cpp_models", "Connect")
+                                Button::new("retry_llama_cpp_models", i18n::t!("a5574109f0208e89"))
                                     .style(ButtonStyle::Outlined)
                                     .size(ButtonSize::Medium)
                                     .start_icon(
@@ -1502,12 +1465,46 @@ impl Render for ConfigurationView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use credentials_provider::test_support::FakeCredentialsProvider;
     use gpui::TestAppContext;
     use http_client::FakeHttpClient;
-    use language_model::{LanguageModelRegistry, LanguageModelToolUse};
+    use language_model::LanguageModelToolUse;
     use parking_lot::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FakeCredentialsProvider {
+        api_key: Vec<u8>,
+    }
+
+    impl CredentialsProvider for FakeCredentialsProvider {
+        fn read_credentials<'a>(
+            &'a self,
+            _url: &'a str,
+            _cx: &'a AsyncApp,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Option<(String, Vec<u8>)>>> + 'a>,
+        > {
+            let api_key = self.api_key.clone();
+            Box::pin(async move { Ok(Some(("Bearer".to_string(), api_key))) })
+        }
+
+        fn write_credentials<'a>(
+            &'a self,
+            _url: &'a str,
+            _username: &'a str,
+            _password: &'a [u8],
+            _cx: &'a AsyncApp,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn delete_credentials<'a>(
+            &'a self,
+            _url: &'a str,
+            _cx: &'a AsyncApp,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
 
     fn entry(id: &str, n_ctx: Option<u64>, n_ctx_train: Option<u64>) -> ModelEntry {
         ModelEntry {
@@ -1559,7 +1556,9 @@ mod tests {
         assert!(model.supports_thinking);
 
         // Unprobed: falls back to the listing's runtime context, then trained
-        // context. Tools are assumed supported until the model loads.
+        // context. Tools are assumed supported when the server does not expose
+        // `/props` (e.g. LM Studio or other OpenAI-compatible servers), since modern
+        // local instruct models commonly support tools.
         let model = model_from_entry(&entry("m", Some(4096), Some(131072)), None);
         assert_eq!(model.max_tokens, 4096);
         assert!(model.supports_tools);
@@ -1590,6 +1589,29 @@ mod tests {
         assert!(model.supports_images);
         // Unprobed router models optimistically advertise tools until loaded.
         assert!(model.supports_tools);
+    }
+
+    #[test]
+    fn loaded_router_entry_without_props_advertises_tools() {
+        let router_entry = ModelEntry {
+            id: "qwen2.5-coder".to_string(),
+            meta: Some(llama_cpp::ModelMeta {
+                n_ctx: Some(32768),
+                n_ctx_train: Some(131072),
+            }),
+            architecture: Some(llama_cpp::Architecture {
+                input_modalities: vec!["text".to_string()],
+            }),
+            status: Some(llama_cpp::ModelStatus {
+                value: "loaded".to_string(),
+            }),
+        };
+        let model = model_from_entry(&router_entry, None);
+        // Servers that don't expose `/props` (e.g. LM Studio) still get tool
+        // support advertised for loaded models, since modern local instruct
+        // models commonly support tools and users can override in settings.
+        assert!(model.supports_tools);
+        assert!(!model.supports_images);
     }
 
     #[test]
@@ -1814,7 +1836,9 @@ mod tests {
         let provider = cx.update(|cx| {
             LlamaCppLanguageModelProvider::new(
                 FakeHttpClient::with_404_response(),
-                Arc::new(FakeCredentialsProvider::default()),
+                Arc::new(FakeCredentialsProvider {
+                    api_key: Vec::new(),
+                }),
                 cx,
             )
         });
@@ -1878,315 +1902,6 @@ mod tests {
     }
 
     #[gpui::test]
-    fn registry_refreshes_models_while_credentials_are_pending(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let settings_store = SettingsStore::test(cx);
-            cx.set_global(settings_store);
-        });
-        let request_count = AtomicUsize::new(0);
-        let http_client = FakeHttpClient::create(move |request| {
-            let first_request = request_count.fetch_add(1, Ordering::SeqCst) == 0;
-            async move {
-                let (status, body) = match request.uri().path() {
-                    "/v1/models" if first_request => (503, "not ready"),
-                    "/v1/models" => (200, r#"{"data":[{"id":"refreshed-model"}]}"#),
-                    "/props" => (200, "{}"),
-                    path => anyhow::bail!("unexpected request: {path}"),
-                };
-                Ok(http_client::Response::builder()
-                    .status(status)
-                    .body(http_client::AsyncBody::from(body))?)
-            }
-        });
-        let credentials = Arc::new(FakeCredentialsProvider::default());
-        let pending_credentials = credentials.defer_read(LLAMA_CPP_API_URL);
-        let provider = cx.update(|cx| {
-            let provider = Arc::new(LlamaCppLanguageModelProvider::new(
-                http_client,
-                credentials.clone(),
-                cx,
-            ));
-            provider.state.update(cx, |state, cx| {
-                state.api_key_state = ApiKeyState::new(
-                    LlamaCppLanguageModelProvider::api_url(cx),
-                    EnvVar {
-                        name: SharedString::from(API_KEY_ENV_VAR_NAME),
-                        value: None,
-                    },
-                );
-            });
-            provider
-        });
-        cx.run_until_parked();
-        let registry = cx.new(|_| LanguageModelRegistry::default());
-        registry.update(cx, |registry, cx| {
-            registry.register_provider(provider.clone(), cx);
-            registry.authenticate_providers(cx);
-        });
-        cx.run_until_parked();
-        assert!(cx.update(|cx| provider.provided_models(cx).is_empty()));
-        credentials.assert_reads(&[LLAMA_CPP_API_URL]);
-
-        registry.update(cx, |registry, cx| registry.authenticate_providers(cx));
-        cx.run_until_parked();
-        assert_eq!(
-            cx.update(|cx| provider
-                .provided_models(cx)
-                .into_iter()
-                .map(|model| model.id.0.to_string())
-                .collect::<Vec<_>>()),
-            ["refreshed-model"]
-        );
-        credentials.assert_reads(&[LLAMA_CPP_API_URL]);
-        assert!(!pending_credentials.is_canceled());
-        let provider_id = provider.id();
-        drop(provider);
-        registry.update(cx, |registry, cx| {
-            registry.unregister_provider(provider_id, cx)
-        });
-        cx.run_until_parked();
-        cx.update(|_| ());
-        cx.run_until_parked();
-        assert!(pending_credentials.is_canceled());
-    }
-
-    #[gpui::test]
-    async fn does_not_fetch_models_when_ai_is_disabled(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let mut store = SettingsStore::test(cx);
-            store.update_user_settings(cx, |settings| {
-                settings.project.disable_ai = Some(true.into());
-            });
-            cx.set_global(store);
-        });
-
-        let request_count = Arc::new(AtomicUsize::new(0));
-        let (release_first_fetch, first_fetch_released) = futures::channel::oneshot::channel();
-        let first_fetch_released = Arc::new(Mutex::new(Some(first_fetch_released)));
-        let http_client = FakeHttpClient::create({
-            let request_count = request_count.clone();
-            move |request| {
-                request_count.fetch_add(1, Ordering::SeqCst);
-                let first_fetch_released = first_fetch_released.clone();
-                async move {
-                    let first_fetch_released = first_fetch_released.lock().take();
-                    if let Some(first_fetch_released) = first_fetch_released {
-                        first_fetch_released.await.ok();
-                    }
-                    let (status, body) = match request.uri().path() {
-                        "/v1/models" => (200, r#"{"data":[{"id":"test-model"}]}"#),
-                        "/props" => (200, "{}"),
-                        path => anyhow::bail!("unexpected request: {path}"),
-                    };
-                    Ok(http_client::Response::builder()
-                        .status(status)
-                        .body(http_client::AsyncBody::from(body))?)
-                }
-            }
-        });
-        let provider = cx.update(|cx| {
-            LlamaCppLanguageModelProvider::new(
-                http_client,
-                Arc::new(FakeCredentialsProvider::default()),
-                cx,
-            )
-        });
-        cx.run_until_parked();
-        assert_eq!(request_count.load(Ordering::SeqCst), 0);
-
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings.project.disable_ai = Some(false.into());
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(request_count.load(Ordering::SeqCst), 1);
-        assert!(cx.update(|cx| provider.provided_models(cx)).is_empty());
-
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings.project.disable_ai = Some(true.into());
-            });
-        });
-        cx.run_until_parked();
-        release_first_fetch.send(()).ok();
-        cx.run_until_parked();
-        assert_eq!(request_count.load(Ordering::SeqCst), 1);
-        assert!(cx.update(|cx| provider.provided_models(cx)).is_empty());
-
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings.project.disable_ai = Some(false.into());
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(request_count.load(Ordering::SeqCst), 3);
-        assert_eq!(
-            cx.update(|cx| provider
-                .provided_models(cx)
-                .into_iter()
-                .map(|model| model.id.0.to_string())
-                .collect::<Vec<_>>()),
-            ["test-model"]
-        );
-    }
-
-    #[gpui::test]
-    async fn disables_model_event_stream_when_ai_is_disabled(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let store = SettingsStore::test(cx);
-            cx.set_global(store);
-        });
-
-        let model_event_request_count = Arc::new(AtomicUsize::new(0));
-        let (release_event_stream, event_stream_released) = futures::channel::oneshot::channel();
-        let event_stream_released = Arc::new(Mutex::new(Some(event_stream_released)));
-        let http_client = FakeHttpClient::create({
-            let model_event_request_count = model_event_request_count.clone();
-            move |request| {
-                let model_event_request_count = model_event_request_count.clone();
-                let event_stream_released = event_stream_released.clone();
-                async move {
-                    if request.uri().path() == "/models/sse" {
-                        model_event_request_count.fetch_add(1, Ordering::SeqCst);
-                        let event_stream_released = event_stream_released.lock().take();
-                        if let Some(event_stream_released) = event_stream_released {
-                            event_stream_released.await.ok();
-                        }
-                    }
-                    let (status, body) = match request.uri().path() {
-                        "/v1/models" => (
-                            200,
-                            r#"{"data":[{"id":"test-model","status":{"value":"loaded"}}]}"#,
-                        ),
-                        "/props" => (200, "{}"),
-                        "/models/sse" => (200, ""),
-                        path => anyhow::bail!("unexpected request: {path}"),
-                    };
-                    Ok(http_client::Response::builder()
-                        .status(status)
-                        .body(http_client::AsyncBody::from(body))?)
-                }
-            }
-        });
-        let provider = cx.update(|cx| {
-            LlamaCppLanguageModelProvider::new(
-                http_client,
-                Arc::new(FakeCredentialsProvider::default()),
-                cx,
-            )
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            cx.update(|cx| provider
-                .provided_models(cx)
-                .into_iter()
-                .map(|model| model.id.0.to_string())
-                .collect::<Vec<_>>()),
-            ["test-model"]
-        );
-        assert_eq!(model_event_request_count.load(Ordering::SeqCst), 1);
-
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings.project.disable_ai = Some(true.into());
-            });
-        });
-        cx.run_until_parked();
-        release_event_stream.send(()).ok();
-        cx.run_until_parked();
-        assert_eq!(model_event_request_count.load(Ordering::SeqCst), 1);
-
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings.project.disable_ai = Some(false.into());
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(model_event_request_count.load(Ordering::SeqCst), 2);
-    }
-
-    #[gpui::test]
-    async fn authenticate_does_not_fetch_models_when_ai_is_disabled(cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            let mut store = SettingsStore::test(cx);
-            store.update_user_settings(cx, |settings| {
-                settings.project.disable_ai = Some(true.into());
-            });
-            cx.set_global(store);
-        });
-
-        let request_count = Arc::new(AtomicUsize::new(0));
-        let (release_fetch, fetch_released) = futures::channel::oneshot::channel();
-        let fetch_released = Arc::new(Mutex::new(Some(fetch_released)));
-        let http_client = FakeHttpClient::create({
-            let request_count = request_count.clone();
-            move |request| {
-                request_count.fetch_add(1, Ordering::SeqCst);
-                let fetch_released = fetch_released.clone();
-                async move {
-                    let fetch_released = fetch_released.lock().take();
-                    if let Some(fetch_released) = fetch_released {
-                        fetch_released.await.ok();
-                    }
-                    let (status, body) = match request.uri().path() {
-                        "/v1/models" => (200, r#"{"data":[{"id":"test-model"}]}"#),
-                        "/props" => (200, "{}"),
-                        path => anyhow::bail!("unexpected request: {path}"),
-                    };
-                    Ok(http_client::Response::builder()
-                        .status(status)
-                        .body(http_client::AsyncBody::from(body))?)
-                }
-            }
-        });
-        let credentials_provider = Arc::new(FakeCredentialsProvider::default());
-        credentials_provider
-            .state
-            .lock()
-            .keys
-            .insert(LLAMA_CPP_API_URL.to_string(), b"loaded-key".to_vec());
-        let provider = cx
-            .update(|cx| LlamaCppLanguageModelProvider::new(http_client, credentials_provider, cx));
-        cx.run_until_parked();
-        assert_eq!(request_count.load(Ordering::SeqCst), 0);
-
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings
-                    .language_models
-                    .get_or_insert_default()
-                    .llama_cpp
-                    .get_or_insert_default()
-                    .api_url = Some("http://localhost:9999".to_string());
-            });
-        });
-        cx.run_until_parked();
-        cx.update(|cx| provider.authenticate(cx)).await.ok();
-        cx.run_until_parked();
-        assert_eq!(request_count.load(Ordering::SeqCst), 0);
-
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings.project.disable_ai = Some(false.into());
-            });
-        });
-        cx.run_until_parked();
-        assert_eq!(request_count.load(Ordering::SeqCst), 1);
-
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings.project.disable_ai = Some(true.into());
-            });
-        });
-        cx.run_until_parked();
-        release_fetch.send(()).ok();
-        cx.run_until_parked();
-        assert_eq!(request_count.load(Ordering::SeqCst), 1);
-        assert!(cx.update(|cx| provider.provided_models(cx)).is_empty());
-    }
-
-    #[gpui::test]
     async fn authenticate_fetches_models_after_loading_api_key(cx: &mut TestAppContext) {
         cx.update(|cx| {
             let settings_store = SettingsStore::test(cx);
@@ -2237,12 +1952,9 @@ mod tests {
                 }
             }
         });
-        let credentials_provider = Arc::new(FakeCredentialsProvider::default());
-        credentials_provider
-            .state
-            .lock()
-            .keys
-            .insert(LLAMA_CPP_API_URL.to_string(), b"loaded-key".to_vec());
+        let credentials_provider = Arc::new(FakeCredentialsProvider {
+            api_key: b"loaded-key".to_vec(),
+        });
         let provider = cx
             .update(|cx| LlamaCppLanguageModelProvider::new(http_client, credentials_provider, cx));
 
@@ -2271,7 +1983,9 @@ mod tests {
                 .status(500)
                 .body(http_client::AsyncBody::from("server error"))?)
         });
-        let credentials_provider = Arc::new(FakeCredentialsProvider::default());
+        let credentials_provider = Arc::new(FakeCredentialsProvider {
+            api_key: b"test-key".to_vec(),
+        });
         let provider = cx
             .update(|cx| LlamaCppLanguageModelProvider::new(http_client, credentials_provider, cx));
         cx.run_until_parked();

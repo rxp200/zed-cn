@@ -138,6 +138,12 @@ pub struct Transaction {
     pub start: clock::Global,
 }
 
+impl Transaction {
+    pub fn merge_in(&mut self, other: Transaction) {
+        self.edit_ids.extend(other.edit_ids);
+    }
+}
+
 impl HistoryEntry {
     pub fn transaction_id(&self) -> TransactionId {
         self.transaction.id
@@ -1290,6 +1296,10 @@ impl Buffer {
                 Operation::Undo(undo) => &undo.version,
             })
         }
+    }
+
+    pub fn has_deferred_ops(&self) -> bool {
+        !self.deferred_ops.is_empty()
     }
 
     pub fn peek_undo_stack(&self) -> Option<&HistoryEntry> {
@@ -2528,13 +2538,7 @@ impl BufferSnapshot {
     where
         D: TextDimension,
     {
-        if anchor.is_min() {
-            D::zero(())
-        } else if anchor.is_max() {
-            D::from_text_summary(&self.visible_text.summary())
-        } else {
-            self.text_summary_for_range(0..self.offset_for_anchor(anchor))
-        }
+        self.text_summary_for_range(0..self.offset_for_anchor(anchor))
     }
 
     pub fn offset_for_anchor(&self, anchor: &Anchor) -> usize {

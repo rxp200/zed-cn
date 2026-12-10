@@ -1,18 +1,21 @@
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 use gpui::{AnyElement, AnyView, ClickEvent, MouseButton, MouseDownEvent, Role};
 
-use crate::{Disclosure, prelude::*};
+use crate::{Disclosure, HighlightedLabel, prelude::*};
 
 #[derive(IntoElement, RegisterComponent)]
 pub struct TreeViewItem {
     id: ElementId,
     group_name: Option<SharedString>,
     label: SharedString,
+    icon: Option<IconName>,
+    highlight_ranges: Vec<Range<usize>>,
     expanded: bool,
     selected: bool,
     disabled: bool,
     focused: bool,
+    default_expanded: bool,
     root_item: bool,
     tooltip: Option<Box<dyn Fn(&mut Window, &mut App) -> AnyView + 'static>>,
     on_click: Option<Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>>,
@@ -29,10 +32,13 @@ impl TreeViewItem {
             id: id.into(),
             group_name: None,
             label: label.into(),
+            icon: None,
+            highlight_ranges: Vec::new(),
             expanded: false,
             selected: false,
             disabled: false,
             focused: false,
+            default_expanded: false,
             root_item: false,
             tooltip: None,
             on_click: None,
@@ -42,6 +48,16 @@ impl TreeViewItem {
             tab_index: None,
             focus_handle: None,
         }
+    }
+
+    pub fn icon(mut self, icon: IconName) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn highlight_ranges(mut self, highlight_ranges: Vec<Range<usize>>) -> Self {
+        self.highlight_ranges = highlight_ranges;
+        self
     }
 
     pub fn group_name(mut self, group_name: impl Into<SharedString>) -> Self {
@@ -82,6 +98,11 @@ impl TreeViewItem {
 
     pub fn expanded(mut self, toggle: bool) -> Self {
         self.expanded = toggle;
+        self
+    }
+
+    pub fn default_expanded(mut self, default_expanded: bool) -> Self {
+        self.default_expanded = default_expanded;
         self
     }
 
@@ -181,6 +202,11 @@ impl RenderOnce for TreeViewItem {
                     .hover(|s| s.bg(cx.theme().colors().element_hover))
                     .map(|this| {
                         let label = self.label;
+                        let highlight_ranges = self.highlight_ranges;
+                        let render_label = || {
+                            HighlightedLabel::from_ranges(label.clone(), highlight_ranges.clone())
+                                .when(!self.selected, |this| this.color(Color::Muted))
+                        };
 
                         if self.root_item {
                             this.child(
@@ -191,20 +217,25 @@ impl RenderOnce for TreeViewItem {
                                     .opened_icon(IconName::ChevronDown)
                                     .closed_icon(IconName::ChevronRight),
                             )
-                            .child(
-                                Label::new(label)
-                                    .when(!self.selected, |this| this.color(Color::Muted)),
-                            )
+                            .when_some(self.icon, |this, icon| {
+                                this.child(
+                                    Icon::new(icon)
+                                        .size(IconSize::Small)
+                                        .color(if self.selected {
+                                            Color::Accent
+                                        } else {
+                                            Color::Muted
+                                        }),
+                                )
+                            })
+                            .child(render_label())
                         } else {
                             this.child(indentation_line).child(
                                 h_flex()
                                     .id("nested_inner_tree_view_item")
                                     .w_full()
                                     .flex_grow_1()
-                                    .child(
-                                        Label::new(label)
-                                            .when(!self.selected, |this| this.color(Color::Muted)),
-                                    ),
+                                    .child(render_label()),
                             )
                         }
                     })

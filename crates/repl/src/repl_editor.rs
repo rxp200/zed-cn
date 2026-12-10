@@ -43,6 +43,7 @@ pub fn assign_kernelspec(
         session.update(cx, |session, cx| {
             session.clear_outputs(cx);
             session.shutdown(window, cx);
+            cx.notify();
         });
     }
 
@@ -240,7 +241,7 @@ pub fn run(
         let kernel_specification = store
             .read(cx)
             .active_kernelspec(project_path.worktree_id, Some(language.clone()), cx)
-            .with_context(|| format!("No kernel found for language: {}", language.name()))?;
+            .with_context(|| i18n::t_args!("d450bfd4483ca632", language.name()))?;
 
         let fs = store.read(cx).fs().clone();
 
@@ -410,6 +411,7 @@ pub fn shutdown(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut App) {
 
     session.update(cx, |session, cx| {
         session.shutdown(window, cx);
+        cx.notify();
     });
 }
 
@@ -430,6 +432,7 @@ pub fn restart(editor: WeakEntity<Editor>, window: &mut Window, cx: &mut App) {
 
     session.update(cx, |session, cx| {
         session.restart(window, cx);
+        cx.notify();
     });
 }
 

@@ -28,7 +28,6 @@ pub(crate) const WM_GPUI_FORCE_UPDATE_WINDOW: u32 = WM_USER + 5;
 pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_USER + 6;
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
 pub(crate) const WM_GPUI_DISPLAYS_CHANGED: u32 = WM_USER + 10;
-pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_USER + 11;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -158,7 +157,6 @@ impl WindowsWindowInner {
             WM_SHOWWINDOW => self.handle_window_visibility_changed(handle, wparam),
             DM_POINTERHITTEST => self.handle_dm_pointer_hit_test(wparam),
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
-            WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
             WM_GPUI_CURSOR_STYLE_CHANGED
             | WM_GPUI_FORCE_UPDATE_WINDOW
             | WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
@@ -353,10 +351,10 @@ impl WindowsWindowInner {
         self.start_tracking_mouse(handle, TME_LEAVE);
         self.restore_cursor_after_hide();
 
-        let x = lparam.signed_loword() as f32;
-        let y = lparam.signed_hiword() as f32;
+        let Some(mut func) = self.state.callbacks.input.take() else {
+            return Some(1);
+        };
         let scale_factor = self.state.scale_factor.get();
-        let new_position = logical_point(x, y, scale_factor);
 
         let pressed_button = match MODIFIERKEYS_FLAGS(wparam.loword() as u32) {
             flags if flags.contains(MK_LBUTTON) => Some(MouseButton::Left),
@@ -370,27 +368,16 @@ impl WindowsWindowInner {
             }
             _ => None,
         };
-
-        // Suppress synthetic WM_MOUSEMOVE events that Windows fires when a window
-        // repaints under the cursor (e.g. command palette opening). These are not
-        // real mouse movements and should not move the editor cursor or clobber
-        // selections. A real move always has a different position OR a button held.
-        if pressed_button.is_none() && new_position == self.state.mouse_position.get() {
-            return Some(1);
-        }
-        self.state.mouse_position.set(new_position);
-
-        let Some(mut func) = self.state.callbacks.input.take() else {
-            return Some(1);
-        };
-
+        let x = lparam.signed_loword() as f32;
+        let y = lparam.signed_hiword() as f32;
         let input = PlatformInput::MouseMove(MouseMoveEvent {
-            position: new_position,
+            position: logical_point(x, y, scale_factor),
             pressed_button,
             modifiers: current_modifiers(),
         });
         let handled = !func(input).propagate;
         self.state.callbacks.input.set(Some(func));
+
         if handled { Some(0) } else { Some(1) }
     }
 
@@ -1288,17 +1275,6 @@ impl WindowsWindowInner {
             self.draw_window(handle, false);
         }
         None
-    }
-
-    /// The vsync thread saw the window become presentable or stop being so.
-    /// Cloaking, e.g. switching virtual desktops, sends the window no message
-    /// of its own.
-    fn handle_presentability_changed(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
-        if wparam.0 != self.validation_number {
-            return None;
-        }
-        self.report_visibility();
-        Some(0)
     }
 
     // The window procedure can run while GPUI is updating this window (e.g.

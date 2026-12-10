@@ -185,6 +185,7 @@ impl VsCodeSettings {
             agent_servers: None,
             audio: None,
             auto_update: None,
+            update_channel: None,
             base_keymap: Some(BaseKeymapContent::VSCode),
             calls: None,
             collaboration_panel: None,
@@ -203,7 +204,6 @@ impl VsCodeSettings {
             file_finder: None,
             git: self.git_settings_content(),
             git_panel: self.git_panel_settings_content(),
-            git_graph: None,
             global_lsp_settings: skip_default(GlobalLspSettingsContent {
                 semantic_token_rules: self.semantic_token_rules(),
                 ..GlobalLspSettingsContent::default()
@@ -213,6 +213,7 @@ impl VsCodeSettings {
             image_viewer: None,
             markdown_preview: None,
             journal: None,
+            language: None,
             language_models: None,
             line_indicator_format: None,
             log: None,
@@ -240,6 +241,8 @@ impl VsCodeSettings {
             terminal: self.terminal_settings_content(),
             theme: Box::new(self.theme_settings_content()),
             title_bar: None,
+            hover_translation: None,
+            code_explanations: None,
             vim: None,
             vim_mode: None,
             workspace: self.workspace_settings_content(),
@@ -345,6 +348,18 @@ impl VsCodeSettings {
             completion_menu_item_kind: None,
             diff_view_style: None,
             minimum_split_diff_width: None,
+            rainbow_brackets: skip_default(RainbowBracketsSettingsContent {
+                color_mode: self
+                    .read_bool("editor.bracketPairColorization.independentColorPoolPerBracketType")
+                    .map(|independent| {
+                        if independent {
+                            BracketColorMode::Independent
+                        } else {
+                            BracketColorMode::Consecutive
+                        }
+                    }),
+                ..Default::default()
+            }),
         }
     }
 
@@ -894,6 +909,7 @@ impl VsCodeSettings {
             auto_open: None,
             diagnostic_badges: None,
             git_status_indicator: None,
+            git_branch_name: None,
         };
 
         if let (Some(false), Some(false)) = (
@@ -983,6 +999,7 @@ impl VsCodeSettings {
             scroll_multiplier: None,
             toolbar: None,
             show_count_badge: None,
+            notify_on_long_task_finish: None,
             flexible: None,
         })
     }

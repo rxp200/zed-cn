@@ -3,14 +3,10 @@
 /// We neead to find a way to test Windows-Non-Windows interactions.
 use crate::headless_project::HeadlessProject;
 use agent::{
-    AgentTool, CopyPathTool, CopyPathToolInput, CreateDirectoryTool, DeletePathTool,
-    DeletePathToolInput, ListDirectoryTool, ListDirectoryToolInput, MovePathTool,
-    MovePathToolInput, NativeAgent, NativeAgentConnection, ReadFileTool, ReadFileToolInput,
-    SkillTool, SkillToolInput, SkillToolOutput, Templates, ThreadStore, ToolCallEventStream,
-    ToolCallEventStreamReceiver, ToolInput, WriteFileTool, WriteFileToolInput,
+    AgentTool, NativeAgent, NativeAgentConnection, ReadFileTool, ReadFileToolInput, SkillTool,
+    SkillToolInput, SkillToolOutput, Templates, ThreadStore, ToolCallEventStream, ToolInput,
     skill_body_resolver_for_project, skills_resolver_for_project,
 };
-use agent_skills::SkillIndex;
 use client::{Client, UserStore};
 use clock::FakeSystemClock;
 use collections::{HashMap, HashSet};
@@ -66,8 +62,7 @@ use remote::{MOCK_STDIO_FRAME_HEX, command::RemoteCommand};
 use rpc::{ErrorCode, ErrorExt as _, proto};
 use serde_json::json;
 use settings::{
-    LocalSettingsKind, LocalSettingsPath, Settings, SettingsLocation, SettingsStore, SplicingVec,
-    WorktreeId, initial_server_settings_content,
+    Settings, SettingsLocation, SettingsStore, SplicingVec, initial_server_settings_content,
 };
 use smol::stream::StreamExt;
 use std::{
@@ -87,200 +82,6 @@ use util::{
     paths::{PathMatcher, PathStyle},
     rel_path::rel_path,
 };
-
-#[gpui::test]
-async fn test_remote_auto_fetch(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
-    use project::{
-        project_settings::ProjectSettings,
-        trusted_worktrees::{self, PathTrust, TrustedWorktrees},
-    };
-    use std::time::Duration;
-
-    cx.update(|cx| {
-        let mut store = SettingsStore::test(cx);
-        store
-            .set_user_settings(
-                r#"{"git":{"auto_fetch":{"enabled":true,"interval_secs":15}}}"#,
-                cx,
-            )
-            .expect("valid client settings");
-        cx.set_global(store);
-    });
-    server_cx.update(|cx| {
-        trusted_worktrees::init(Default::default(), cx);
-    });
-    let fs = FakeFs::new(server_cx.executor());
-    let dot_git = Path::new(path!("/project/.git"));
-    fs.insert_tree(
-        path!("/project"),
-        json!({".git": {}, "README.md": "project"}),
-    )
-    .await;
-    fs.insert_branches(dot_git, &["main", "origin/main"]);
-    fs.set_remote_for_repo(dot_git, "origin", "https://example.com/repo.git");
-    let fetches = fs
-        .with_git_state(dot_git, false, |state| state.fetches.clone())
-        .expect("repository exists");
-    let (project, headless) = init_test(&fs, cx, server_cx).await;
-    server_cx.update(|cx| {
-        SettingsStore::update_global(cx, |store, cx| {
-            store
-                .set_server_settings(r#"{"git":{"auto_fetch":{"interval_secs":45}}}"#, cx)
-                .expect("valid server settings");
-        });
-    });
-    project
-        .update(cx, |project, cx| {
-            project.find_or_create_worktree(path!("/project"), true, cx)
-        })
-        .await
-        .expect("open remote project");
-    cx.run_until_parked();
-    server_cx.update(|cx| {
-        let settings = ProjectSettings::get_global(cx).git.auto_fetch;
-        assert!(
-            settings.enabled,
-            "forward existing user settings on connection"
-        );
-        assert_eq!(settings.interval_secs, 45);
-    });
-    server_cx.executor().advance_clock(Duration::from_secs(45));
-    cx.run_until_parked();
-    assert_eq!(
-        fetches.lock().len(),
-        0,
-        "untrusted repositories must not fetch"
-    );
-
-    let (worktree_store, worktree_id) = headless.read_with(server_cx, |headless, cx| {
-        let store = headless.worktree_store.clone();
-        let id = store
-            .read(cx)
-            .worktrees()
-            .next()
-            .expect("host worktree exists")
-            .read(cx)
-            .id();
-        (store, id)
-    });
-    let trusted =
-        server_cx.update(|cx| TrustedWorktrees::try_get_global(cx).expect("trust store exists"));
-    trusted.update(server_cx, |trusted, cx| {
-        trusted.trust(
-            &worktree_store,
-            [PathTrust::Worktree(worktree_id)].into_iter().collect(),
-            cx,
-        );
-    });
-    cx.run_until_parked();
-    let repository = project
-        .read_with(cx, |project, cx| project.active_repository(cx))
-        .expect("client repository exists");
-    // Leave the client unaware of the new branch until fetch emits a Git event.
-    fs.with_git_state(dot_git, false, |state| {
-        state.branches.insert("fetched-branch".into());
-    })
-    .expect("repository exists");
-    cx.run_until_parked();
-    assert!(!repository.read_with(cx, |repository, _| {
-        repository
-            .branch_list
-            .iter()
-            .any(|branch| branch.name() == "fetched-branch")
-    }));
-    server_cx.executor().advance_clock(Duration::from_secs(15));
-    cx.run_until_parked();
-    assert_eq!(
-        fetches.lock().len(),
-        0,
-        "server interval overrides client interval"
-    );
-    server_cx.executor().advance_clock(Duration::from_secs(30));
-    cx.run_until_parked();
-    assert_eq!(fetches.lock().len(), 1);
-    assert!(repository.read_with(cx, |repository, _| {
-        repository
-            .branch_list
-            .iter()
-            .any(|branch| branch.name() == "fetched-branch")
-    }));
-
-    cx.update(|cx| {
-        SettingsStore::update_global(cx, |store, cx| {
-            store
-                .set_user_settings(
-                    r#"{"git":{"auto_fetch":{"enabled":false,"interval_secs":15}}}"#,
-                    cx,
-                )
-                .expect("disable auto-fetch on client");
-        });
-    });
-    cx.run_until_parked();
-    server_cx.executor().advance_clock(Duration::from_secs(60));
-    cx.run_until_parked();
-    assert_eq!(fetches.lock().len(), 1);
-
-    server_cx.update(|cx| {
-        SettingsStore::update_global(cx, |store, cx| {
-            store
-                .set_server_settings(
-                    r#"{"git":{"auto_fetch":{"enabled":true,"interval_secs":30}}}"#,
-                    cx,
-                )
-                .expect("enable server override");
-        });
-    });
-    cx.run_until_parked();
-    server_cx.executor().advance_clock(Duration::from_secs(30));
-    cx.run_until_parked();
-    assert_eq!(fetches.lock().len(), 2);
-
-    server_cx.update(|cx| {
-        SettingsStore::update_global(cx, |store, cx| {
-            store
-                .set_server_settings("{}", cx)
-                .expect("clear server override");
-        });
-    });
-    cx.run_until_parked();
-    server_cx.executor().advance_clock(Duration::from_secs(60));
-    cx.run_until_parked();
-    assert_eq!(
-        fetches.lock().len(),
-        2,
-        "fall back to disabled client setting"
-    );
-    cx.update(|cx| {
-        SettingsStore::update_global(cx, |store, cx| {
-            store
-                .set_user_settings(
-                    r#"{"git":{"auto_fetch":{"enabled":true,"interval_secs":15}}}"#,
-                    cx,
-                )
-                .expect("enable auto-fetch on client");
-        });
-    });
-    cx.run_until_parked();
-    server_cx.executor().advance_clock(Duration::from_secs(15));
-    cx.run_until_parked();
-    assert_eq!(fetches.lock().len(), 3);
-
-    trusted.update(server_cx, |trusted, cx| {
-        trusted.restrict(
-            worktree_store.downgrade(),
-            [PathTrust::Worktree(worktree_id)].into_iter().collect(),
-            cx,
-        );
-    });
-    cx.run_until_parked();
-    server_cx.executor().advance_clock(Duration::from_secs(45));
-    cx.run_until_parked();
-    assert_eq!(
-        fetches.lock().len(),
-        3,
-        "revoking trust stops subsequent fetches"
-    );
-}
 
 #[gpui::test]
 async fn test_basic_remote_editing(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
@@ -558,6 +359,13 @@ async fn test_remote_telemetry_event_forwarding(
         })
         .detach();
 
+    // Forwarding is opt-in; do not rely on the application's privacy defaults.
+    cx.update_global(|settings_store: &mut SettingsStore, cx| {
+        settings_store.set_user_settings(r#"{"telemetry":{"metrics":true}}"#, cx)
+    })
+    .expect("enable metrics for forwarding test");
+    cx.run_until_parked();
+
     // The remote server forwards a bare `FlexibleEvent` as JSON; mirror that
     // here by sending the proto message the forwarding task would send.
     let event_json = json!({
@@ -672,6 +480,539 @@ impl gpui::Render for RemoteImageTestView {
 }
 
 #[gpui::test]
+async fn test_remote_document_loading(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/code"), json!({"project": {}})).await;
+    let bytes = vec![37; project::DOCUMENT_CHUNK_SIZE + 17];
+    // A DWG container: the server only validates the extension and transfers
+    // the bytes, the client decodes them.
+    let dwg = b"AC1032".to_vec();
+    for name in [
+        "book.epub",
+        "document.pdf",
+        "sheet.xlsx",
+        "empty.ods",
+        "plan.dwg",
+    ] {
+        fs.insert_file(
+            &format!("/code/project/{name}"),
+            match name {
+                "empty.ods" => Vec::new(),
+                "plan.dwg" => dwg.clone(),
+                _ => bytes.clone(),
+            },
+        )
+        .await;
+    }
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .expect("open remote worktree");
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    assert!(
+        worktree
+            .update(cx, |worktree, cx| worktree
+                .load_binary_file(rel_path("book.epub"), cx))
+            .await
+            .is_err(),
+        "the old document loading path cannot read remote files"
+    );
+    let client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let first = client
+        .request(proto::ReadDocumentChunk {
+            worktree_id: worktree_id.to_proto(),
+            path: "book.epub".into(),
+            offset: 0,
+            expected_size: 0,
+            expected_mtime: None,
+        })
+        .await
+        .expect("first chunk");
+    let old_mtime = first.file.expect("file metadata").mtime;
+    fs.insert_file("/code/project/book.epub", vec![38; 5]).await;
+    assert!(
+        client
+            .request(proto::ReadDocumentChunk {
+                worktree_id: worktree_id.to_proto(),
+                path: "book.epub".into(),
+                offset: project::DOCUMENT_CHUNK_SIZE as u64,
+                expected_size: first.total_size,
+                expected_mtime: old_mtime,
+            })
+            .await
+            .is_err(),
+        "changed files must not produce mixed snapshots"
+    );
+    fs.insert_file("/code/project/book.epub", bytes.clone())
+        .await;
+    for invalid_path in ["../book.epub", "/code/project/book.epub", "unsupported.txt"] {
+        assert!(
+            client
+                .request(proto::ReadDocumentChunk {
+                    worktree_id: worktree_id.to_proto(),
+                    path: invalid_path.into(),
+                    offset: 0,
+                    expected_size: 0,
+                    expected_mtime: None,
+                })
+                .await
+                .is_err()
+        );
+    }
+    for name in [
+        "book.epub",
+        "document.pdf",
+        "sheet.xlsx",
+        "empty.ods",
+        "plan.dwg",
+    ] {
+        let progress = Rc::new(RefCell::new(Vec::new()));
+        let loaded = project
+            .update(cx, |project, cx| {
+                let progress = progress.clone();
+                project.load_document_file(
+                    ProjectPath {
+                        worktree_id,
+                        path: rel_path(name).into(),
+                    },
+                    Some(Box::new(move |_, transferred, total| {
+                        progress.borrow_mut().push((transferred, total));
+                    })),
+                    cx,
+                )
+            })
+            .expect("remote document support")
+            .await
+            .expect("load remote document");
+        assert!(!loaded.file.is_local);
+        assert_eq!(
+            loaded.content,
+            match name {
+                "empty.ods" => Vec::new(),
+                "plan.dwg" => dwg.clone(),
+                _ => bytes.clone(),
+            }
+        );
+        assert_eq!(loaded.file.path.as_unix_str(), name);
+        let progress = progress.borrow();
+        assert!(!progress.is_empty(), "{name} must report transfer progress");
+        assert!(
+            progress.windows(2).all(|pair| pair[0].0 <= pair[1].0),
+            "{name} progress must not go backwards: {progress:?}"
+        );
+        let (transferred, total) = *progress.last().expect("progress");
+        assert_eq!(transferred, loaded.content.len() as u64, "{name}");
+        assert_eq!(transferred, total, "{name}");
+    }
+    for name in ["missing.epub", "unsupported.txt"] {
+        let load = project.update(cx, |project, cx| {
+            project.load_document_file(
+                ProjectPath {
+                    worktree_id,
+                    path: rel_path(name).into(),
+                },
+                None,
+                cx,
+            )
+        });
+        // Unsupported extensions are rejected before a tab is opened; files
+        // that vanish are only detected once the transfer starts.
+        if let Ok(load) = load {
+            assert!(load.await.is_err(), "{name} must fail to load");
+        }
+    }
+}
+
+#[gpui::test]
+async fn test_create_remote_directory_creates_missing_paths(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({ "project": { "README.md": "# project" } }),
+    )
+    .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+
+    assert!(
+        project.read_with(cx, |project, cx| project
+            .supports_create_remote_directory(cx)),
+        "a matching server advertises the capability"
+    );
+
+    let target = path!("/code/new-project/nested");
+    let created = project
+        .update(cx, |project, cx| {
+            project.create_remote_directory(target.to_string(), cx)
+        })
+        .await
+        .expect("create a missing remote directory");
+    assert_eq!(created, target);
+    assert!(
+        fs.is_dir(Path::new(target)).await,
+        "the server creates missing parent directories"
+    );
+
+    // Re-creating the same directory is not an error, so a retried confirmation
+    // cannot fail just because the first one already succeeded.
+    let created_again = project
+        .update(cx, |project, cx| {
+            project.create_remote_directory(target.to_string(), cx)
+        })
+        .await
+        .expect("creating an existing directory is idempotent");
+    assert_eq!(created_again, target);
+
+    let relative = project
+        .update(cx, |project, cx| {
+            project.create_remote_directory("relative/path".to_string(), cx)
+        })
+        .await
+        .expect_err("relative paths are refused by the server");
+    assert!(
+        relative.to_string().contains("absolute"),
+        "unexpected error: {relative:#}"
+    );
+
+    headless
+        .update(server_cx, |headless, _| {
+            headless.session.send(proto::RemoteStarted {
+                capabilities: Vec::new(),
+            })
+        })
+        .expect("advertise an older server");
+    cx.run_until_parked();
+    assert!(
+        !project.read_with(cx, |project, cx| project
+            .supports_create_remote_directory(cx)),
+        "an official or older server must not be treated as capable"
+    );
+    let unsupported_target = path!("/code/unsupported");
+    project
+        .update(cx, |project, cx| {
+            project.create_remote_directory(unsupported_target.to_string(), cx)
+        })
+        .await
+        .expect_err("creating a remote directory requires the capability");
+    assert!(
+        !fs.is_dir(Path::new(unsupported_target)).await,
+        "no request may reach a server without the capability"
+    );
+}
+
+#[gpui::test]
+async fn test_remote_model_loading(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/code"), json!({"project": {}})).await;
+    let mut bytes = b"solid test\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid test\n".to_vec();
+    bytes.resize(project::DOCUMENT_CHUNK_SIZE + 17, b' ');
+    fs.insert_file("/code/project/model.STL", bytes.clone())
+        .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .expect("remote worktree");
+    let path = ProjectPath {
+        worktree_id: worktree.read_with(cx, |worktree, _| worktree.id()),
+        path: rel_path("model.STL").into(),
+    };
+    let loaded = project
+        .update(cx, |project, cx| {
+            project.load_document_file(path.clone(), None, cx)
+        })
+        .expect("model transfer support")
+        .await
+        .expect("load multi-chunk remote STL");
+    assert_eq!(loaded.content, bytes);
+    assert!(!loaded.file.is_local);
+    assert_eq!(loaded.file.path.as_unix_str(), "model.STL");
+
+    for capabilities in [
+        vec![remote::remote_client::DOCUMENT_CHUNKS_CAPABILITY.to_owned()],
+        Vec::new(),
+    ] {
+        headless
+            .update(server_cx, |headless, _| {
+                headless.session.send(proto::RemoteStarted { capabilities })
+            })
+            .expect("advertise an older server");
+        cx.run_until_parked();
+        let error = project
+            .update(cx, |project, cx| {
+                project.load_document_file(path.clone(), None, cx)
+            })
+            .expect_err("document support alone must not enable models");
+        assert_eq!(error.to_string(), i18n::t!("3eb2f17c6a2710fa"));
+    }
+    headless
+        .update(server_cx, |headless, _| {
+            headless.session.send(proto::RemoteStarted {
+                capabilities: vec![remote::remote_client::MODEL_CHUNKS_CAPABILITY.to_owned()],
+            })
+        })
+        .expect("restore model capability");
+    cx.run_until_parked();
+    fs.remove_file(
+        Path::new(path!("/code/project/model.STL")),
+        Default::default(),
+    )
+    .await
+    .expect("remove model");
+    assert!(
+        project
+            .update(cx, |project, cx| {
+                project.load_document_file(path, None, cx)
+            })
+            .expect("document support")
+            .await
+            .is_err()
+    );
+}
+
+#[gpui::test]
+async fn test_remote_cad_loading(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/code"), json!({"project": {}})).await;
+    let mut bytes = b"0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n11\n10.0\n21\n5.0\n0\nENDSEC\n0\nEOF\n".to_vec();
+    bytes.resize(project::DOCUMENT_CHUNK_SIZE + 17, b' ');
+    fs.insert_file("/code/project/plan.DXF", bytes.clone())
+        .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .expect("remote worktree");
+    let path = ProjectPath {
+        worktree_id: worktree.read_with(cx, |worktree, _| worktree.id()),
+        path: rel_path("plan.DXF").into(),
+    };
+    let loaded = project
+        .update(cx, |project, cx| {
+            project.load_document_file(path.clone(), None, cx)
+        })
+        .expect("drawing transfer support")
+        .await
+        .expect("load multi-chunk remote DXF");
+    assert_eq!(loaded.content, bytes);
+    assert!(!loaded.file.is_local);
+    assert_eq!(loaded.file.path.as_unix_str(), "plan.DXF");
+
+    for capabilities in [
+        vec![remote::remote_client::DOCUMENT_CHUNKS_CAPABILITY.to_owned()],
+        vec![remote::remote_client::MODEL_CHUNKS_CAPABILITY.to_owned()],
+        Vec::new(),
+    ] {
+        headless
+            .update(server_cx, |headless, _| {
+                headless.session.send(proto::RemoteStarted { capabilities })
+            })
+            .expect("advertise an older server");
+        cx.run_until_parked();
+        let error = project
+            .update(cx, |project, cx| {
+                project.load_document_file(path.clone(), None, cx)
+            })
+            .expect_err("other capabilities must not enable drawings");
+        assert_eq!(error.to_string(), i18n::t!("86eb01ea60817189"));
+    }
+    headless
+        .update(server_cx, |headless, _| {
+            headless.session.send(proto::RemoteStarted {
+                capabilities: vec![remote::remote_client::CAD_DOCUMENTS_CAPABILITY.to_owned()],
+            })
+        })
+        .expect("restore CAD capability");
+    cx.run_until_parked();
+    assert!(
+        project
+            .update(cx, |project, cx| {
+                project.load_document_file(path, None, cx)
+            })
+            .expect("drawing support")
+            .await
+            .is_ok()
+    );
+}
+
+#[gpui::test]
+async fn test_remote_epub_entries(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    use std::io::{Cursor, Write as _};
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/code"), json!({"project": {}})).await;
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    archive
+        .start_file("chapter.xhtml", zip::write::FileOptions::default())
+        .expect("entry");
+    archive
+        .write_all(&vec![b'x'; project::epub::EPUB_CHUNK_SIZE + 7])
+        .expect("write");
+    fs.insert_file(
+        "/code/project/book.epub",
+        archive.finish().expect("ZIP").into_inner(),
+    )
+    .await;
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .expect("worktree");
+    let path = ProjectPath {
+        worktree_id: worktree.read_with(cx, |worktree, _| worktree.id()),
+        path: rel_path("book.epub").into(),
+    };
+    let first = project
+        .update(cx, |project, cx| {
+            project.read_epub_entry(path.clone(), "chapter.xhtml".into(), 0, None, cx)
+        })
+        .await
+        .expect("first chunk");
+    assert_eq!(first.content.len(), project::epub::EPUB_CHUNK_SIZE);
+    let snapshot = (
+        first.total_size,
+        first.file.expect("metadata").mtime.expect("mtime"),
+    );
+    let last = project
+        .update(cx, |project, cx| {
+            project.read_epub_entry(
+                path.clone(),
+                "chapter.xhtml".into(),
+                project::epub::EPUB_CHUNK_SIZE as u64,
+                Some(snapshot),
+                cx,
+            )
+        })
+        .await
+        .expect("last chunk");
+    assert_eq!(last.content, vec![b'x'; 7]);
+    fs.insert_file("/code/project/book.epub", b"changed".to_vec())
+        .await;
+    assert!(
+        project
+            .update(cx, |project, cx| project.read_epub_entry(
+                path.clone(),
+                "chapter.xhtml".into(),
+                0,
+                Some(snapshot),
+                cx
+            ))
+            .await
+            .is_err()
+    );
+}
+
+#[gpui::test]
+async fn test_remote_office_entries(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    use std::io::{Cursor, Write as _};
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(path!("/code"), json!({"project": {}})).await;
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    archive
+        .start_file("word/document.xml", zip::write::FileOptions::default())
+        .expect("entry");
+    archive
+        .write_all(&vec![b'x'; project::epub::OFFICE_CHUNK_SIZE + 7])
+        .expect("write");
+    fs.insert_file(
+        "/code/project/report.docx",
+        archive.finish().expect("ZIP").into_inner(),
+    )
+    .await;
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project"), true, cx)
+        })
+        .await
+        .expect("worktree");
+    let path = ProjectPath {
+        worktree_id: worktree.read_with(cx, |worktree, _| worktree.id()),
+        path: rel_path("report.docx").into(),
+    };
+    let first = project
+        .update(cx, |project, cx| {
+            project.read_office_entry(path.clone(), "word/document.xml".into(), 0, None, cx)
+        })
+        .await
+        .expect("first office chunk");
+    assert_eq!(first.content.len(), project::epub::OFFICE_CHUNK_SIZE);
+    let snapshot = (
+        first.total_size,
+        first.file.expect("metadata").mtime.expect("mtime"),
+    );
+    let last = project
+        .update(cx, |project, cx| {
+            project.read_office_entry(
+                path.clone(),
+                "word/document.xml".into(),
+                project::epub::OFFICE_CHUNK_SIZE as u64,
+                Some(snapshot),
+                cx,
+            )
+        })
+        .await
+        .expect("last office chunk");
+    assert_eq!(last.content, vec![b'x'; 7]);
+
+    // A server that only knows EPUB archives must be refused before any
+    // request reaches it, and the office capability alone restores access.
+    headless
+        .update(server_cx, |headless, _| {
+            headless.session.send(proto::RemoteStarted {
+                capabilities: vec![remote::remote_client::EPUB_ENTRIES_CAPABILITY.to_owned()],
+            })
+        })
+        .expect("advertise an EPUB-only server");
+    cx.run_until_parked();
+    let error = project
+        .update(cx, |project, cx| {
+            project.read_office_entry(path.clone(), "word/document.xml".into(), 0, None, cx)
+        })
+        .await
+        .expect_err("EPUB support alone must not enable office documents");
+    assert_eq!(error.to_string(), i18n::t!("05720b24baa5d61e"));
+    headless
+        .update(server_cx, |headless, _| {
+            headless.session.send(proto::RemoteStarted {
+                capabilities: vec![remote::remote_client::OFFICE_ENTRIES_CAPABILITY.to_owned()],
+            })
+        })
+        .expect("restore office capability");
+    cx.run_until_parked();
+    fs.insert_file("/code/project/report.docx", b"changed".to_vec())
+        .await;
+    assert!(
+        project
+            .update(cx, |project, cx| project.read_office_entry(
+                path.clone(),
+                "word/document.xml".into(),
+                0,
+                Some(snapshot),
+                cx
+            ))
+            .await
+            .is_err()
+    );
+}
+
+#[gpui::test]
 async fn test_remote_project_image_source(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     let fs = FakeFs::new(server_cx.executor());
     fs.insert_tree(
@@ -679,11 +1020,7 @@ async fn test_remote_project_image_source(cx: &mut TestAppContext, server_cx: &m
         json!({
             "project": {
                 "docs": {
-                    "image.ppm": "P3\n1 1\n255\n255 0 0\n",
-                    "image.svg": r#"<?xml version="1.0"?>
-                        <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1">
-                            <rect width="1" height="1" fill="red"/>
-                        </svg>"#
+                    "image.ppm": "P3\n1 1\n255\n255 0 0\n"
                 }
             }
         }),
@@ -698,47 +1035,48 @@ async fn test_remote_project_image_source(cx: &mut TestAppContext, server_cx: &m
         .await
         .expect("remote worktree should open");
     let worktree_id = worktree.read_with(cx, |worktree, _cx| worktree.id());
-    for image_path in ["docs/image.ppm", "docs/image.svg"] {
-        let source = image_store::project_image_source(
-            project.downgrade(),
-            ProjectPath {
-                worktree_id,
-                path: rel_path(image_path).into(),
-            },
-        );
-        let ImageSource::Custom(load_image) = source else {
-            panic!("expected a project-backed image source");
-        };
-        let loaded_bytes = Arc::new(std::sync::Mutex::new(None));
-        let observed_source = ImageSource::from({
-            let loaded_bytes = loaded_bytes.clone();
-            move |window: &mut gpui::Window, cx: &mut gpui::App| {
-                let result = load_image(window, cx);
-                if let Some(Ok(image)) = &result {
-                    *loaded_bytes.lock().expect("loaded image mutex poisoned") =
-                        image.as_bytes(0).map(ToOwned::to_owned);
-                }
-                result
+    let source = image_store::project_image_source(
+        project.downgrade(),
+        ProjectPath {
+            worktree_id,
+            path: rel_path("docs/image.ppm").into(),
+        },
+    );
+    let ImageSource::Custom(load_image) = source else {
+        panic!("expected a project-backed image source");
+    };
+    let loaded_bytes = Arc::new(std::sync::Mutex::new(None));
+    let observed_source = ImageSource::from({
+        let loaded_bytes = loaded_bytes.clone();
+        move |window: &mut gpui::Window, cx: &mut gpui::App| {
+            let result = load_image(window, cx);
+            if let Some(Ok(image)) = &result {
+                *loaded_bytes.lock().expect("loaded image mutex poisoned") =
+                    image.as_bytes(0).map(ToOwned::to_owned);
             }
-        });
+            result
+        }
+    });
 
-        let (view, cx) = cx.add_window_view(|_window, _cx| RemoteImageTestView {
-            source: observed_source,
-        });
-        cx.draw(Default::default(), size(px(10.), px(10.)), {
-            let view = view.clone();
-            move |_, _| view.into_any_element()
-        });
-        cx.run_until_parked();
-        cx.draw(Default::default(), size(px(10.), px(10.)), move |_, _| {
-            view.into_any_element()
-        });
+    let (view, cx) = cx.add_window_view(|_window, _cx| RemoteImageTestView {
+        source: observed_source,
+    });
+    cx.draw(Default::default(), size(px(10.), px(10.)), {
+        let view = view.clone();
+        move |_, _| view.into_any_element()
+    });
+    cx.run_until_parked();
+    cx.draw(Default::default(), size(px(10.), px(10.)), move |_, _| {
+        view.into_any_element()
+    });
 
-        let loaded_bytes = loaded_bytes.lock().expect("loaded image mutex poisoned");
-        let bytes = loaded_bytes.as_ref().expect("remote image should render");
-        let pixel_count = if image_path.ends_with(".ppm") { 1 } else { 4 };
-        assert_eq!(bytes, &[0, 0, 255, 255].repeat(pixel_count), "{image_path}");
-    }
+    assert_eq!(
+        loaded_bytes
+            .lock()
+            .expect("loaded image mutex poisoned")
+            .as_deref(),
+        Some([0, 0, 255, 255].as_slice())
+    );
 }
 
 #[gpui::test]
@@ -1436,133 +1774,6 @@ async fn test_remote_settings(cx: &mut TestAppContext, server_cx: &mut TestAppCo
             LanguageSettings::for_buffer(buffer.read(cx), cx).language_servers,
             [ConfiguredLanguageServer::new("override-rust-analyzer")]
         )
-    });
-}
-
-#[gpui::test]
-async fn test_remote_local_settings_survive_new_worktree(
-    cx: &mut TestAppContext,
-    server_cx: &mut TestAppContext,
-) {
-    let fs = FakeFs::new(server_cx.executor());
-    fs.insert_tree(
-        path!("/code"),
-        json!({
-            "project1": {
-                ".editorconfig": "root = true\n[*]\nindent_style = tab\ntab_width = 2\n",
-                ".zed": {
-                    "settings.json": r#"{"preferred_line_length": 42}"#
-                },
-                "src": {
-                    "lib.rs": "fn one() -> usize {\n\t1\n}\n"
-                }
-            },
-            "outside.rs": "fn two() -> usize { 2 }",
-        }),
-    )
-    .await;
-
-    let (project, headless) = init_test(&fs, cx, server_cx).await;
-    cx.update_global(|store: &mut SettingsStore, cx| {
-        for worktree_id in [1, 2] {
-            store
-                .set_local_settings(
-                    WorktreeId::from_usize(worktree_id),
-                    LocalSettingsPath::InWorktree(Arc::from(rel_path("src"))),
-                    LocalSettingsKind::Settings,
-                    Some(r#"{"preferred_line_length": 7}"#),
-                    cx,
-                )
-                .unwrap();
-        }
-    });
-
-    let (worktree, _) = project
-        .update(cx, |project, cx| {
-            project.find_or_create_worktree(path!("/code/project1"), true, cx)
-        })
-        .await
-        .unwrap();
-    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
-    assert_eq!(worktree_id, WorktreeId::from_usize(1));
-    let buffer = project
-        .update(cx, |project, cx| {
-            project.open_buffer((worktree_id, rel_path("src/lib.rs")), cx)
-        })
-        .await
-        .unwrap();
-    cx.run_until_parked();
-
-    let buffer_settings = |cx: &TestAppContext| {
-        cx.read(|cx| {
-            let settings = LanguageSettings::for_buffer(buffer.read(cx), cx);
-            (
-                settings.tab_size.get(),
-                settings.hard_tabs,
-                settings.preferred_line_length,
-            )
-        })
-    };
-    assert_eq!(buffer_settings(cx), (2, true, 42));
-
-    let server_worktree_store =
-        headless.read_with(server_cx, |headless, _| headless.worktree_store.clone());
-    let (outside_worktree, _) = server_worktree_store
-        .update(server_cx, |worktree_store, cx| {
-            worktree_store.find_or_create_worktree(path!("/code/outside.rs"), false, cx)
-        })
-        .await
-        .unwrap();
-    cx.run_until_parked();
-    let outside_worktree_id = outside_worktree.read_with(server_cx, |worktree, _| worktree.id());
-    assert_eq!(outside_worktree_id, WorktreeId::from_usize(2));
-
-    assert_eq!(
-        cx.read(|cx| {
-            cx.global::<SettingsStore>()
-                .local_settings(outside_worktree_id)
-                .count()
-        }),
-        0
-    );
-    assert_eq!(buffer_settings(cx), (2, true, 42));
-}
-
-#[gpui::test]
-async fn test_remote_lsp_data_dropped_with_buffer(
-    cx: &mut TestAppContext,
-    server_cx: &mut TestAppContext,
-) {
-    let fs = FakeFs::new(server_cx.executor());
-    fs.insert_tree(path!("/code"), json!({ "lib.rs": "fn one() {}" }))
-        .await;
-    let (project, _headless) = init_test(&fs, cx, server_cx).await;
-    let (worktree, _) = project
-        .update(cx, |project, cx| {
-            project.find_or_create_worktree(path!("/code"), true, cx)
-        })
-        .await
-        .unwrap();
-    cx.executor().run_until_parked();
-    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
-    let buffer = project
-        .update(cx, |project, cx| {
-            project.open_buffer((worktree_id, rel_path("lib.rs")), cx)
-        })
-        .await
-        .unwrap();
-    let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
-    let lsp_store = project.read_with(cx, |project, _| project.lsp_store());
-    lsp_store.update(cx, |lsp_store, cx| {
-        lsp_store.latest_lsp_data(&buffer, cx);
-        assert!(lsp_store.current_lsp_data(buffer_id).is_some());
-    });
-
-    drop(buffer);
-    cx.update(|_| {});
-    cx.executor().run_until_parked();
-    lsp_store.update(cx, |lsp_store, _| {
-        assert!(lsp_store.current_lsp_data(buffer_id).is_none());
     });
 }
 
@@ -4133,6 +4344,20 @@ async fn test_reconnect(cx: &mut TestAppContext, server_cx: &mut TestAppContext)
     });
 
     let client = cx.read(|cx| project.read(cx).remote_client().unwrap());
+    let reconnect_status_seen = Arc::new(AtomicBool::new(false));
+    let _status_subscription = cx.update(|cx| {
+        let reconnect_status_seen = reconnect_status_seen.clone();
+        cx.observe(&client, move |client, cx| {
+            let client = client.read(cx);
+            if client.connection_state() == remote::ConnectionState::Reconnecting
+                && client
+                    .reconnect_status()
+                    .is_some_and(|status| !status.is_empty())
+            {
+                reconnect_status_seen.store(true, Ordering::SeqCst);
+            }
+        })
+    });
     let reconnected = Arc::new(AtomicBool::new(false));
     let _subscription = cx.update(|cx| {
         let reconnected = reconnected.clone();
@@ -4163,6 +4388,8 @@ async fn test_reconnect(cx: &mut TestAppContext, server_cx: &mut TestAppContext)
         reconnected.load(Ordering::SeqCst),
         "a successful reconnect should emit RemoteClientEvent::Reconnected"
     );
+    assert!(reconnect_status_seen.load(Ordering::SeqCst));
+    client.read_with(cx, |client, _| assert!(!client.was_manual_reconnect()));
 }
 
 #[gpui::test]
@@ -4488,15 +4715,23 @@ async fn test_copy_file_into_remote_project(
         )
         .await;
 
+    let transferred_entries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observer = transferred_entries.clone();
     worktree
         .update(cx, |worktree, cx| {
-            worktree.copy_external_entries(
+            worktree.copy_external_entries_with_progress(
                 rel_path("src").into(),
                 vec![
                     Path::new(path!("/local-code/dir1/file1")).into(),
                     Path::new(path!("/local-code/dir1/dir2")).into(),
                 ],
                 local_fs.clone(),
+                worktree::RemoteUploadOptions::default(),
+                Some(Arc::new(move |event| {
+                    if matches!(event, worktree::FileTransferProgress::Finished) {
+                        observer.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                })),
                 cx,
             )
         })
@@ -4522,6 +4757,10 @@ async fn test_copy_file_into_remote_project(
         ]
     );
     assert_eq!(
+        transferred_entries.load(std::sync::atomic::Ordering::SeqCst),
+        6
+    );
+    assert_eq!(
         remote_fs
             .load(path!("/code/project1/src/file1").as_ref())
             .await
@@ -4541,6 +4780,718 @@ async fn test_copy_file_into_remote_project(
             .await
             .unwrap(),
         ""
+    );
+}
+
+#[gpui::test]
+async fn test_chunked_upload_writes_large_file_into_remote_project(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let remote_fs = FakeFs::new(server_cx.executor());
+    remote_fs
+        .insert_tree(
+            path!("/code"),
+            json!({
+                "project1": {
+                    ".git": {},
+                },
+            }),
+        )
+        .await;
+
+    let (project, _) = init_test(&remote_fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    assert!(
+        project.read_with(cx, |project, cx| project
+            .supports_remote_chunked_uploads(cx)),
+        "the mock server advertises the chunked upload capability"
+    );
+
+    let expected_content = "0123456789abcdef".repeat(96 * 1024);
+    let local_fs = project
+        .read_with(cx, |project, _| project.fs().clone())
+        .as_fake();
+    local_fs
+        .insert_tree(
+            path!("/local-code"),
+            json!({
+                "large.bin": expected_content,
+            }),
+        )
+        .await;
+
+    // The source file is larger than one idle-sized chunk, so this upload
+    // cannot complete with a single chunk request.
+    let copied_entries = worktree
+        .update(cx, |worktree, cx| {
+            worktree.copy_external_entries_with_progress(
+                rel_path("").into(),
+                vec![Path::new(path!("/local-code/large.bin")).into()],
+                local_fs.clone(),
+                worktree::RemoteUploadOptions {
+                    chunked_uploads: true,
+                },
+                None,
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(copied_entries.len(), 1);
+    assert_eq!(
+        remote_fs
+            .load(path!("/code/project1/large.bin").as_ref())
+            .await
+            .unwrap(),
+        "0123456789abcdef".repeat(96 * 1024)
+    );
+}
+
+#[gpui::test]
+async fn test_chunked_upload_abort_discards_the_staged_file(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let remote_fs = FakeFs::new(server_cx.executor());
+    remote_fs
+        .insert_tree(
+            path!("/code"),
+            json!({
+                "project1": {
+                    ".git": {},
+                },
+            }),
+        )
+        .await;
+
+    let (project, _) = init_test(&remote_fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id().to_proto());
+    let project_id = proto::REMOTE_SERVER_PROJECT_ID;
+    let upload_id = 0xfeed_beefu64;
+
+    client
+        .request(proto::BeginProjectEntryUpload {
+            project_id,
+            worktree_id,
+            path: "partial.bin".into(),
+            total_size: 8,
+            upload_id,
+        })
+        .await
+        .unwrap();
+    client
+        .request(proto::WriteProjectEntryChunk {
+            project_id,
+            worktree_id,
+            upload_id,
+            offset: 0,
+            content: b"1234".to_vec(),
+        })
+        .await
+        .unwrap();
+    client
+        .request(proto::AbortProjectEntryUpload {
+            project_id,
+            worktree_id,
+            upload_id,
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    server_cx.run_until_parked();
+
+    assert!(
+        !remote_fs
+            .is_file(path!("/code/project1/partial.bin").as_ref())
+            .await,
+        "an aborted upload must not publish a partial entry"
+    );
+    assert!(
+        !remote_fs
+            .paths(true)
+            .iter()
+            .any(|path| path.to_string_lossy().contains("zed-upload-")),
+        "an aborted upload must remove its staged file"
+    );
+
+    let error = client
+        .request(proto::WriteProjectEntryChunk {
+            project_id,
+            worktree_id,
+            upload_id,
+            offset: 4,
+            content: b"5678".to_vec(),
+        })
+        .await
+        .expect_err("a chunk after abort is rejected");
+    assert!(format!("{error}").contains("unknown entry upload"));
+}
+
+#[gpui::test]
+async fn test_chunked_upload_rejects_invalid_chunks(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let remote_fs = FakeFs::new(server_cx.executor());
+    remote_fs
+        .insert_tree(
+            path!("/code"),
+            json!({
+                "project1": {
+                    ".git": {},
+                },
+            }),
+        )
+        .await;
+
+    let (project, _) = init_test(&remote_fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id().to_proto());
+    let project_id = proto::REMOTE_SERVER_PROJECT_ID;
+
+    let oversized = client
+        .request(proto::BeginProjectEntryUpload {
+            project_id,
+            worktree_id,
+            path: "too-large.bin".into(),
+            total_size: 5 * 1024 * 1024 * 1024,
+            upload_id: 1,
+        })
+        .await
+        .expect_err("entries larger than the cap are rejected");
+    assert!(format!("{oversized}").contains("too large"));
+
+    let upload_id = 0x1234_5678u64;
+    client
+        .request(proto::BeginProjectEntryUpload {
+            project_id,
+            worktree_id,
+            path: "validated.bin".into(),
+            total_size: 8,
+            upload_id,
+        })
+        .await
+        .unwrap();
+
+    let oversized_chunk = client
+        .request(proto::WriteProjectEntryChunk {
+            project_id,
+            worktree_id,
+            upload_id,
+            offset: 0,
+            content: vec![0; 8 * 1024 * 1024 + 1],
+        })
+        .await
+        .expect_err("a chunk larger than the chunk cap is rejected");
+    assert!(format!("{oversized_chunk}").contains("too large"));
+
+    let skipped = client
+        .request(proto::WriteProjectEntryChunk {
+            project_id,
+            worktree_id,
+            upload_id,
+            offset: 4,
+            content: b"5678".to_vec(),
+        })
+        .await
+        .expect_err("a chunk that skips ahead is rejected");
+    assert!(format!("{skipped}").contains("out of order"));
+
+    let exceeding = client
+        .request(proto::WriteProjectEntryChunk {
+            project_id,
+            worktree_id,
+            upload_id,
+            offset: 0,
+            content: b"123456789".to_vec(),
+        })
+        .await
+        .expect_err("a chunk larger than the declared size is rejected");
+    assert!(format!("{exceeding}").contains("exceeds"));
+
+    let empty = client
+        .request(proto::WriteProjectEntryChunk {
+            project_id,
+            worktree_id,
+            upload_id,
+            offset: 0,
+            content: Vec::new(),
+        })
+        .await
+        .expect_err("an empty chunk is rejected");
+    assert!(format!("{empty}").contains("empty"));
+
+    let incomplete = client
+        .request(proto::FinishProjectEntryUpload {
+            project_id,
+            worktree_id,
+            upload_id,
+        })
+        .await
+        .expect_err("finishing before all bytes arrived is rejected");
+    assert!(format!("{incomplete}").contains("before all bytes arrived"));
+
+    assert!(
+        !remote_fs
+            .is_file(path!("/code/project1/validated.bin").as_ref())
+            .await,
+        "a rejected upload must not publish an entry"
+    );
+    assert!(
+        client
+            .request(proto::AbortProjectEntryUpload {
+                project_id,
+                worktree_id,
+                upload_id,
+            })
+            .await
+            .is_ok()
+    );
+}
+
+#[gpui::test]
+async fn test_chunked_download_streams_large_remote_file(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    // The destination is a real local file, so the blocking thread pool wakes
+    // this task from another thread.
+    cx.executor().allow_parking();
+    let remote_fs = FakeFs::new(server_cx.executor());
+    remote_fs
+        .insert_tree(
+            path!("/code"),
+            json!({
+                "project1": {
+                    ".git": {},
+                },
+            }),
+        )
+        .await;
+
+    let (project, _) = init_test(&remote_fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    assert!(
+        project.read_with(cx, |project, cx| project
+            .supports_remote_chunked_downloads(cx)),
+        "the mock server advertises the chunked download capability"
+    );
+
+    // Larger than one idle-sized chunk, so the download cannot complete with a
+    // single request.
+    let expected_content = "0123456789abcdef".repeat(96 * 1024);
+    remote_fs
+        .insert_file(
+            path!("/code/project1/large.bin"),
+            expected_content.clone().into_bytes(),
+        )
+        .await;
+
+    let destination_dir = tempfile::tempdir().expect("temporary directory");
+    let destination = destination_dir.path().join("nested/large.bin");
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let download = project.update(cx, |project, cx| {
+        project.download_file(
+            worktree_id,
+            rel_path("large.bin").into(),
+            destination.clone(),
+            cx,
+        )
+    });
+    download.await.expect("chunked download");
+    cx.run_until_parked();
+
+    assert_eq!(
+        std::fs::read(&destination).expect("downloaded file"),
+        expected_content.as_bytes()
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(destination.parent().unwrap())
+        .expect("destination directory")
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .contains("zed-download-")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "the staging file must be renamed away, found {leftovers:?}"
+    );
+}
+
+#[gpui::test]
+async fn test_chunked_download_rejects_invalid_requests(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let remote_fs = FakeFs::new(server_cx.executor());
+    remote_fs
+        .insert_tree(
+            path!("/code"),
+            json!({
+                "project1": {
+                    ".git": {},
+                    "subdir": {},
+                },
+            }),
+        )
+        .await;
+
+    let (project, _) = init_test(&remote_fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id().to_proto());
+    remote_fs
+        .insert_file(path!("/code/project1/data.bin"), b"0123456789".to_vec())
+        .await;
+
+    let chunk = |path: &str, offset: u64, max_bytes: u32| proto::DownloadFileChunk {
+        worktree_id,
+        path: path.to_owned(),
+        offset,
+        expected_size: 0,
+        expected_mtime: None,
+        max_bytes,
+    };
+
+    assert!(
+        client.request(chunk("subdir", 0, 0)).await.is_err(),
+        "directories cannot be downloaded"
+    );
+    assert!(
+        client.request(chunk("missing.bin", 0, 0)).await.is_err(),
+        "missing files are rejected"
+    );
+    assert!(
+        client.request(chunk("data.bin", 11, 0)).await.is_err(),
+        "an offset past the end of the file is rejected"
+    );
+
+    let limited = client
+        .request(chunk("data.bin", 0, 4))
+        .await
+        .expect("bounded chunk");
+    assert_eq!(limited.content, b"0123");
+    assert_eq!(limited.total_size, 10);
+
+    let first = client
+        .request(chunk("data.bin", 0, 0))
+        .await
+        .expect("whole file");
+    assert_eq!(first.content, b"0123456789");
+    assert_eq!(first.total_size, 10);
+    let mtime = first.file.as_ref().expect("file metadata").mtime;
+
+    remote_fs
+        .insert_file(path!("/code/project1/data.bin"), b"changed".to_vec())
+        .await;
+    let mut changed = chunk("data.bin", 1, 0);
+    changed.expected_size = 10;
+    changed.expected_mtime = mtime;
+    assert!(
+        client.request(changed).await.is_err(),
+        "a file that changed mid-download must not produce a mixed snapshot"
+    );
+}
+
+#[gpui::test]
+async fn test_worktree_file_listing_includes_ignored_directories(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let remote_fs = FakeFs::new(server_cx.executor());
+    remote_fs
+        .insert_tree(
+            path!("/code"),
+            json!({
+                "project1": {
+                    ".git": { "objects": {} },
+                    ".gitignore": "ignored_dir\n*.log\n",
+                    "src": { "main.rs": "fn main() {}" },
+                    "ignored_dir": { "nested": { "data.bin": "ignored" } },
+                    "debug.log": "ignored file",
+                },
+            }),
+        )
+        .await;
+
+    let (project, _) = init_test(&remote_fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    assert!(
+        project.read_with(cx, |project, cx| project
+            .supports_remote_worktree_file_listing(cx)),
+        "the mock server advertises the file listing capability"
+    );
+    assert!(
+        worktree.read_with(cx, |worktree, _| worktree
+            .entry_for_path(rel_path("ignored_dir/nested/data.bin"))
+            .is_none()),
+        "the worktree snapshot must not contain files from an ignored directory"
+    );
+
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let mut paths = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = project
+            .update(cx, |project, cx| {
+                project.list_remote_worktree_files(
+                    worktree_id,
+                    rel_path("").into(),
+                    cursor.clone(),
+                    cx,
+                )
+            })
+            .await
+            .expect("list page");
+        paths.extend(page.paths.iter().map(|path| path.as_unix_str().to_owned()));
+        match page.next_cursor {
+            Some(next_cursor) => cursor = Some(next_cursor),
+            None => break,
+        }
+    }
+
+    assert_eq!(
+        paths,
+        vec![
+            ".gitignore".to_owned(),
+            "debug.log".to_owned(),
+            "ignored_dir/nested/data.bin".to_owned(),
+            "src/main.rs".to_owned(),
+        ],
+        "ignored directories are listed, ignored files are kept and .git is skipped"
+    );
+}
+
+#[gpui::test]
+async fn test_worktree_file_listing_pages_and_validates_requests(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let remote_fs = FakeFs::new(server_cx.executor());
+    remote_fs
+        .insert_tree(
+            path!("/code"),
+            json!({
+                "project1": {
+                    ".git": {},
+                    "a.txt": "a",
+                    "dir": { "b.txt": "b", "c.txt": "c" },
+                },
+            }),
+        )
+        .await;
+
+    let (project, _) = init_test(&remote_fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let client = project.read_with(cx, |project, cx| {
+        project
+            .remote_client()
+            .expect("remote client")
+            .read(cx)
+            .proto_client()
+    });
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id().to_proto());
+    let list = |path: &str, cursor: &str, max_files: u32| proto::ListWorktreeFiles {
+        worktree_id,
+        path: path.to_owned(),
+        cursor: cursor.to_owned(),
+        max_files,
+    };
+
+    let first = client.request(list("", "", 2)).await.expect("first page");
+    assert_eq!(
+        first.paths,
+        vec!["a.txt".to_owned(), "dir/b.txt".to_owned()]
+    );
+    assert_eq!(first.next_cursor, "dir/b.txt");
+
+    let second = client
+        .request(list("", &first.next_cursor, 2))
+        .await
+        .expect("second page");
+    assert_eq!(second.paths, vec!["dir/c.txt".to_owned()]);
+    assert_eq!(
+        second.next_cursor, "",
+        "the walker reports completion once the last file was returned"
+    );
+
+    let subdirectory = client
+        .request(list("dir", "", 0))
+        .await
+        .expect("subdirectory listing");
+    assert_eq!(
+        subdirectory.paths,
+        vec!["dir/b.txt".to_owned(), "dir/c.txt".to_owned()],
+        "paths stay relative to the worktree root"
+    );
+
+    assert!(
+        client.request(list("dir", "a.txt", 0)).await.is_err(),
+        "a cursor outside the requested directory is rejected"
+    );
+    assert!(
+        client.request(list("a.txt", "", 0)).await.is_err(),
+        "a file cannot be listed as a directory"
+    );
+    assert!(
+        client.request(list("../escape", "", 0)).await.is_err(),
+        "request paths cannot escape the worktree"
+    );
+    assert!(
+        client
+            .request(proto::ListWorktreeFiles {
+                worktree_id: u64::MAX,
+                path: String::new(),
+                cursor: String::new(),
+                max_files: 0,
+            })
+            .await
+            .is_err(),
+        "a missing worktree is rejected"
+    );
+}
+
+#[gpui::test]
+async fn test_download_falls_back_without_the_chunk_capability(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    // The legacy path writes a real local file through the blocking thread pool.
+    cx.executor().allow_parking();
+    let remote_fs = FakeFs::new(server_cx.executor());
+    remote_fs
+        .insert_tree(
+            path!("/code"),
+            json!({
+                "project1": {
+                    ".git": {},
+                },
+            }),
+        )
+        .await;
+
+    let (project, headless) = init_test(&remote_fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    headless
+        .update(server_cx, |headless, _| {
+            headless.session.send(proto::RemoteStarted {
+                capabilities: Vec::new(),
+            })
+        })
+        .expect("advertise an older server");
+    cx.run_until_parked();
+    assert!(
+        !project.read_with(cx, |project, cx| project
+            .supports_remote_chunked_downloads(cx)),
+        "an older server must keep the legacy download path"
+    );
+
+    let expected_content = "legacy download payload".repeat(4096);
+    remote_fs
+        .insert_file(
+            path!("/code/project1/legacy.bin"),
+            expected_content.clone().into_bytes(),
+        )
+        .await;
+
+    let destination_dir = tempfile::tempdir().expect("temporary directory");
+    let destination = destination_dir.path().join("legacy.bin");
+    let worktree_id = worktree.read_with(cx, |worktree, _| worktree.id());
+    let download = project.update(cx, |project, cx| {
+        project.download_file(
+            worktree_id,
+            rel_path("legacy.bin").into(),
+            destination.clone(),
+            cx,
+        )
+    });
+    download.await.expect("legacy download");
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read(&destination).expect("downloaded file"),
+        expected_content.as_bytes()
     );
 }
 
@@ -5446,11 +6397,153 @@ async fn test_remote_git_branches(cx: &mut TestAppContext, server_cx: &mut TestA
         .unwrap()
         .unwrap();
     assert_eq!(default_branch_with_remote.as_deref(), Some("origin/main"));
-    assert_eq!(
-        cx.read(|cx| repository.read(cx).remote_default_branch.clone())
-            .as_deref(),
-        Some("origin/main")
+}
+
+#[gpui::test]
+async fn test_remote_git_checkpoints(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".git": {},
+                "file.txt": "original content",
+            },
+        }),
+    )
+    .await;
+
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+
+    let (_worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let repository = project.update(cx, |project, cx| project.active_repository(cx).unwrap());
+
+    // 1. Create a checkpoint of the original state
+    let checkpoint_1 = repository
+        .update(cx, |repository, _| repository.checkpoint())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 2. Modify a file on the server-side fs
+    fs.write(
+        Path::new(path!("/code/project1/file.txt")),
+        b"modified content",
+    )
+    .await
+    .unwrap();
+
+    // 3. Create a second checkpoint with the modified state
+    let checkpoint_2 = repository
+        .update(cx, |repository, _| repository.checkpoint())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 4. compare_checkpoints: same checkpoint with itself => equal
+    let equal = repository
+        .update(cx, |repository, _| {
+            repository.compare_checkpoints(checkpoint_1.clone(), checkpoint_1.clone())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(equal, "a checkpoint compared with itself should be equal");
+
+    // 5. compare_checkpoints: different states => not equal
+    let equal = repository
+        .update(cx, |repository, _| {
+            repository.compare_checkpoints(checkpoint_1.clone(), checkpoint_2.clone())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !equal,
+        "checkpoints of different states should not be equal"
     );
+
+    // 6. diff_checkpoints: same checkpoint => empty diff
+    let diff = repository
+        .update(cx, |repository, _| {
+            repository.diff_checkpoints(checkpoint_1.clone(), checkpoint_1.clone())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        diff.is_empty(),
+        "diff of identical checkpoints should be empty"
+    );
+
+    // 7. diff_checkpoints: different checkpoints => non-empty diff mentioning the changed file
+    let diff = repository
+        .update(cx, |repository, _| {
+            repository.diff_checkpoints(checkpoint_1.clone(), checkpoint_2.clone())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !diff.is_empty(),
+        "diff of different checkpoints should be non-empty"
+    );
+    assert!(
+        diff.contains("file.txt"),
+        "diff should mention the changed file"
+    );
+    assert!(
+        diff.contains("original content"),
+        "diff should contain removed content"
+    );
+    assert!(
+        diff.contains("modified content"),
+        "diff should contain added content"
+    );
+
+    // 8. restore_checkpoint: restore to original state
+    repository
+        .update(cx, |repository, _| {
+            repository.restore_checkpoint(checkpoint_1.clone())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    cx.run_until_parked();
+
+    // 9. Create a checkpoint after restore
+    let checkpoint_3 = repository
+        .update(cx, |repository, _| repository.checkpoint())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 10. compare_checkpoints: restored state matches original
+    let equal = repository
+        .update(cx, |repository, _| {
+            repository.compare_checkpoints(checkpoint_1.clone(), checkpoint_3.clone())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(equal, "restored state should match original checkpoint");
+
+    // 11. diff_checkpoints: restored state vs original => empty diff
+    let diff = repository
+        .update(cx, |repository, _| {
+            repository.diff_checkpoints(checkpoint_1.clone(), checkpoint_3.clone())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(diff.is_empty(), "diff after restore should be empty");
 }
 
 #[gpui::test]
@@ -5570,8 +6663,8 @@ async fn test_adding_remote_skill(cx: &mut TestAppContext, server_cx: &mut TestA
     authorization
         .response
         .send(acp_thread::SelectedPermissionOutcome::new(
-            agent_client_protocol::v2::schema::PermissionOptionId::new("allow"),
-            agent_client_protocol::v2::schema::PermissionOptionKind::AllowOnce,
+            agent_client_protocol::schema::v2::PermissionOptionId::new("allow"),
+            agent_client_protocol::schema::v2::PermissionOptionKind::AllowOnce,
         ))
         .unwrap();
 
@@ -5620,8 +6713,8 @@ async fn test_adding_remote_skill(cx: &mut TestAppContext, server_cx: &mut TestA
     authorization
         .response
         .send(acp_thread::SelectedPermissionOutcome::new(
-            agent_client_protocol::v2::schema::PermissionOptionId::new("allow"),
-            agent_client_protocol::v2::schema::PermissionOptionKind::AllowOnce,
+            agent_client_protocol::schema::v2::PermissionOptionId::new("allow"),
+            agent_client_protocol::schema::v2::PermissionOptionKind::AllowOnce,
         ))
         .unwrap();
 
@@ -5645,693 +6738,6 @@ async fn test_adding_remote_skill(cx: &mut TestAppContext, server_cx: &mut TestA
             rendered: expected2
         }
     );
-}
-
-struct RemoteSkillsTest {
-    project: Entity<Project>,
-    agent: Entity<NativeAgent>,
-    connection: Rc<NativeAgentConnection>,
-    acp_thread: Entity<acp_thread::AcpThread>,
-    server_fs: Arc<FakeFs>,
-    project_root: &'static Path,
-    skills_dir: PathBuf,
-}
-
-impl RemoteSkillsTest {
-    /// With no `remote_skills`, the remote has no `~/.agents/skills`.
-    async fn new(
-        remote_skills: &[&str],
-        cx: &mut TestAppContext,
-        server_cx: &mut TestAppContext,
-    ) -> Self {
-        use acp_thread::AgentConnection as _;
-
-        let project_root = Path::new(path!("/project"));
-        let skills_dir = agent_skills::global_skills_dir();
-        let server_fs = FakeFs::new(server_cx.executor());
-        server_fs.insert_tree(project_root, json!({})).await;
-        for name in remote_skills {
-            server_fs
-                .insert_tree(skills_dir.join(name), skill_dir(name))
-                .await;
-        }
-        // The same path on this machine holds a different skill.
-        let local_fs = FakeFs::new(cx.executor());
-        local_fs
-            .insert_tree(skills_dir.join("local-skill"), skill_dir("local-skill"))
-            .await;
-
-        let (project, _headless_project) = init_test(&server_fs, cx, server_cx).await;
-        cx.update(|cx| {
-            LanguageModelRegistry::test(cx);
-        });
-        project
-            .update(cx, |project, cx| {
-                project.find_or_create_worktree(project_root, true, cx)
-            })
-            .await
-            .unwrap();
-        cx.run_until_parked();
-        let thread_store = cx.new(|cx| ThreadStore::new(cx));
-        let agent = cx.update(|cx| NativeAgent::new(thread_store, Templates::new(), local_fs, cx));
-        let connection = Rc::new(NativeAgentConnection(agent.clone()));
-        let acp_thread = cx
-            .update(|cx| {
-                connection
-                    .clone()
-                    .new_session(project.clone(), PathList::new(&[project_root]), cx)
-            })
-            .await
-            .unwrap();
-        cx.run_until_parked();
-        Self {
-            project,
-            agent,
-            connection,
-            acp_thread,
-            server_fs,
-            project_root,
-            skills_dir,
-        }
-    }
-
-    async fn add_remote_skill(&self, name: &str, cx: &mut TestAppContext) {
-        self.server_fs
-            .insert_tree(self.skills_dir.join(name), skill_dir(name))
-            .await;
-        cx.run_until_parked();
-    }
-
-    /// Like focusing the agent input.
-    fn refresh(&self, cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            self.connection
-                .refresh_skills_for_project(self.project.clone(), cx)
-        });
-        cx.run_until_parked();
-    }
-
-    /// The remote's skills have different names than the local `local-skill`.
-    fn global_skills(&self, cx: &mut TestAppContext) -> Vec<String> {
-        let session_id = self
-            .acp_thread
-            .read_with(cx, |thread, _| thread.session_id().clone());
-        cx.update(|cx| {
-            self.connection
-                .available_skills(&session_id, cx)
-                .into_iter()
-                .filter(|skill| skill.source == "global")
-                .map(|skill| skill.name)
-                .collect()
-        })
-    }
-
-    /// Runs the `skill` tool the way the model would, and returns the
-    /// rendered skill.
-    async fn run_skill_tool(&self, name: &str, cx: &mut TestAppContext) -> String {
-        let skill_tool = Arc::new(SkillTool::with_body_resolver(
-            skills_resolver_for_project(self.agent.downgrade(), self.project.entity_id()),
-            skill_body_resolver_for_project(self.project.clone(), FakeFs::new(cx.executor())),
-        ));
-        let (event_stream, mut event_stream_rx) = ToolCallEventStream::test();
-        let task = cx.update(|cx| {
-            skill_tool.run(
-                ToolInput::resolved(SkillToolInput { name: name.into() }),
-                event_stream,
-                cx,
-            )
-        });
-        allow_tool_call(&mut event_stream_rx).await;
-        let SkillToolOutput::Found { rendered } = task.await.unwrap() else {
-            panic!("{name} should be found");
-        };
-        rendered
-    }
-}
-
-fn skill_dir(name: &str) -> serde_json::Value {
-    json!({ "SKILL.md": format!("---\nname: {name}\ndescription: test skill\n---\n{name} body") })
-}
-
-#[gpui::test]
-async fn test_remote_global_skills_come_from_the_remote(
-    cx: &mut TestAppContext,
-    server_cx: &mut TestAppContext,
-) {
-    let test = RemoteSkillsTest::new(&["remote-skill"], cx, server_cx).await;
-
-    assert_eq!(test.global_skills(cx), ["remote-skill"]);
-    cx.update(|cx| {
-        let index = cx.global::<SkillIndex>();
-        assert!(index.global_skills.is_empty());
-        let remote_skills = &index.remote_global_skills[&test.project.entity_id()];
-        assert_eq!(remote_skills.len(), 1);
-        assert_eq!(remote_skills[0].name, "remote-skill");
-    });
-
-    let rendered = test.run_skill_tool("remote-skill", cx).await;
-    assert!(rendered.contains("remote-skill body"), "got: {rendered}");
-
-    test.add_remote_skill("added-skill", cx).await;
-    assert_eq!(test.global_skills(cx), ["added-skill", "remote-skill"]);
-
-    // Closing the window drops the thread, agent and project.
-    let RemoteSkillsTest {
-        project,
-        agent,
-        connection,
-        acp_thread,
-        ..
-    } = test;
-    let project_id = project.entity_id();
-    let weak_project = project.downgrade();
-    let weak_agent = agent.downgrade();
-    drop((acp_thread, connection, agent, project));
-    // Dropped entities are only freed when effects are next flushed.
-    cx.update(|_| {});
-    cx.run_until_parked();
-    weak_agent.assert_released();
-    weak_project.assert_released();
-    cx.update(|cx| {
-        assert!(
-            !cx.global::<SkillIndex>()
-                .remote_global_skills
-                .contains_key(&project_id),
-            "a closed project's remote global skills should be removed"
-        );
-    });
-}
-
-#[gpui::test]
-async fn test_remote_global_skill_frontmatter_comes_from_the_remote(
-    cx: &mut TestAppContext,
-    server_cx: &mut TestAppContext,
-) {
-    let test = RemoteSkillsTest::new(&["remote-skill"], cx, server_cx).await;
-    let long_description = "a".repeat(agent_skills::MAX_SKILL_DESCRIPTION_LEN + 1);
-    test.server_fs
-        .insert_tree(
-            test.skills_dir.join("hidden-skill"),
-            json!({
-                "SKILL.md": format!(
-                    "---\nname: hidden-skill\ndescription: {long_description}\ndisable-model-invocation: true\n---\nbody"
-                )
-            }),
-        )
-        .await;
-    cx.run_until_parked();
-
-    cx.update(|cx| {
-        let index = cx.global::<SkillIndex>();
-        let skill = index.remote_global_skills[&test.project.entity_id()]
-            .iter()
-            .find(|skill| skill.name == "hidden-skill")
-            .expect("the remote's new skill should be listed");
-        assert!(skill.disable_model_invocation);
-        assert_eq!(skill.directory_path, test.skills_dir.join("hidden-skill"));
-        assert_eq!(
-            skill.skill_file_path,
-            test.skills_dir.join("hidden-skill").join("SKILL.md")
-        );
-        assert_eq!(
-            skill.load_warnings,
-            [agent_skills::SkillLoadWarning::DescriptionTooLong {
-                actual_len: agent_skills::MAX_SKILL_DESCRIPTION_LEN + 1,
-                max_len: agent_skills::MAX_SKILL_DESCRIPTION_LEN,
-            }]
-        );
-    });
-}
-
-#[gpui::test]
-async fn test_remote_global_skill_load_errors_come_from_the_remote(
-    cx: &mut TestAppContext,
-    server_cx: &mut TestAppContext,
-) {
-    let test = RemoteSkillsTest::new(&["remote-skill"], cx, server_cx).await;
-    let issues = Rc::new(RefCell::new(Vec::new()));
-    let _subscription = cx.update(|cx| {
-        let issues = issues.clone();
-        cx.subscribe(
-            &test.agent,
-            move |_, event: &agent::SkillLoadingIssuesUpdated, _| {
-                *issues.borrow_mut() = event.issues.clone();
-            },
-        )
-    });
-    test.server_fs
-        .insert_tree(
-            test.skills_dir.join("broken-skill"),
-            json!({ "SKILL.md": "no frontmatter" }),
-        )
-        .await;
-    cx.run_until_parked();
-
-    assert_eq!(test.global_skills(cx), ["remote-skill"]);
-    let issues = issues.borrow();
-    let [issue] = issues.as_slice() else {
-        panic!("expected one loading issue, got {issues:?}");
-    };
-    assert_eq!(issue.kind, agent::SkillLoadingIssueKind::LoadFailed);
-    assert_eq!(
-        issue.path,
-        test.skills_dir.join("broken-skill").join("SKILL.md")
-    );
-}
-
-#[gpui::test]
-async fn test_remote_global_skills_dir_deleted_and_recreated(
-    cx: &mut TestAppContext,
-    server_cx: &mut TestAppContext,
-) {
-    let test = RemoteSkillsTest::new(&["remote-skill"], cx, server_cx).await;
-    assert_eq!(test.global_skills(cx), ["remote-skill"]);
-
-    test.server_fs
-        .remove_dir(
-            &test.skills_dir,
-            fs::RemoveOptions {
-                recursive: true,
-                ignore_if_not_exists: false,
-            },
-        )
-        .await
-        .unwrap();
-    cx.run_until_parked();
-    assert!(test.global_skills(cx).is_empty());
-
-    // The watch ended with the dir, so a refresh is what finds the recreated
-    // dir and watches it again.
-    test.add_remote_skill("new-skill", cx).await;
-    test.refresh(cx);
-    assert_eq!(test.global_skills(cx), ["new-skill"]);
-
-    test.add_remote_skill("another-skill", cx).await;
-    assert_eq!(test.global_skills(cx), ["another-skill", "new-skill"]);
-}
-
-#[gpui::test]
-async fn test_agent_file_tools_reach_remote_global_skill_files(
-    cx: &mut TestAppContext,
-    server_cx: &mut TestAppContext,
-) {
-    let test = RemoteSkillsTest::new(&["remote-skill"], cx, server_cx).await;
-    let remote_skill_dir = test.skills_dir.join("remote-skill");
-    test.server_fs
-        .insert_tree(
-            remote_skill_dir.join("references"),
-            json!({ "api.md": "remote reference" }),
-        )
-        .await;
-    // This machine has its own skill at the same path, which must not be read.
-    let local_fs = test
-        .project
-        .read_with(cx, |project, _| project.fs().clone())
-        .as_fake();
-    local_fs
-        .insert_tree(
-            test.skills_dir.join("local-only"),
-            json!({ "SKILL.md": "local skill" }),
-        )
-        .await;
-
-    let action_log = cx.new(|_| action_log::ActionLog::new(test.project.clone()));
-    let read_tool = Arc::new(ReadFileTool::new(test.project.clone(), action_log, false));
-    let read = |path: &str, cx: &mut TestAppContext| {
-        let (event_stream, _) = ToolCallEventStream::test();
-        let input = ReadFileToolInput {
-            path: path.to_string(),
-            start_line: None,
-            end_line: None,
-        };
-        cx.update(|cx| {
-            read_tool
-                .clone()
-                .run(ToolInput::resolved(input), event_stream, cx)
-        })
-    };
-    assert_eq!(
-        read("~/.agents/skills/remote-skill/references/api.md", cx)
-            .await
-            .unwrap(),
-        LanguageModelToolResultContent::Text("     1\tremote reference".into())
-    );
-    read("~/.agents/skills/local-only/SKILL.md", cx)
-        .await
-        .expect_err("a skill only on this machine isn't in the remote project");
-
-    let list_tool = Arc::new(ListDirectoryTool::new(test.project.clone()));
-    let (event_stream, _) = ToolCallEventStream::test();
-    let listing = cx
-        .update(|cx| {
-            list_tool.run(
-                ToolInput::resolved(ListDirectoryToolInput {
-                    path: remote_skill_dir.to_string_lossy().into_owned(),
-                }),
-                event_stream,
-                cx,
-            )
-        })
-        .await
-        .unwrap();
-    assert!(
-        listing.contains(
-            &remote_skill_dir
-                .join("references")
-                .to_string_lossy()
-                .into_owned()
-        ) && listing.contains(
-            &remote_skill_dir
-                .join("SKILL.md")
-                .to_string_lossy()
-                .into_owned()
-        ),
-        "got: {listing}"
-    );
-}
-
-/// Answers a tool's permission prompt with "allow once".
-async fn allow_tool_call(events: &mut ToolCallEventStreamReceiver) {
-    events
-        .expect_authorization()
-        .await
-        .response
-        .send(acp_thread::SelectedPermissionOutcome::new(
-            agent_client_protocol::v2::schema::PermissionOptionId::new("allow"),
-            agent_client_protocol::v2::schema::PermissionOptionKind::AllowOnce,
-        ))
-        .unwrap();
-}
-
-/// Runs a tool that asks before touching agent skills, and allows it.
-async fn run_tool_allowing_skill_access<T: AgentTool>(
-    tool: Arc<T>,
-    input: T::Input,
-    cx: &mut TestAppContext,
-) -> Result<T::Output, T::Output> {
-    let (event_stream, mut events) = ToolCallEventStream::test();
-    let task = cx.update(|cx| tool.run(ToolInput::resolved(input), event_stream, cx));
-    if T::NAME == WriteFileTool::NAME {
-        events.expect_update_fields().await;
-    }
-    allow_tool_call(&mut events).await;
-    task.await
-}
-
-/// Creates, writes, copies, moves and deletes a remote global skill, naming
-/// the skills directory as `skills_dir`. Every tool must ask first.
-async fn run_write_tools_on_remote_global_skills(
-    test: &RemoteSkillsTest,
-    skills_dir: &str,
-    cx: &mut TestAppContext,
-) {
-    let local_fs = test
-        .project
-        .read_with(cx, |project, _| project.fs().clone())
-        .as_fake();
-    let new_skill_dir = test.skills_dir.join("new-skill");
-
-    let create_directory = Arc::new(CreateDirectoryTool::new(test.project.clone()));
-    run_tool_allowing_skill_access(
-        create_directory,
-        serde_json::from_value(json!({ "path": format!("{skills_dir}/new-skill") })).unwrap(),
-        cx,
-    )
-    .await
-    .unwrap();
-    assert!(test.server_fs.is_dir(&new_skill_dir).await);
-    assert!(
-        !local_fs.is_dir(&new_skill_dir).await,
-        "the skill must not be created on this machine"
-    );
-
-    let session_id = test
-        .acp_thread
-        .read_with(cx, |thread, _| thread.session_id().clone());
-    let thread = cx
-        .update(|cx| test.connection.thread(&session_id, cx))
-        .unwrap();
-    let action_log = cx.new(|_| action_log::ActionLog::new(test.project.clone()));
-    let language_registry = test
-        .project
-        .read_with(cx, |project, _| project.languages().clone());
-    let write_file = Arc::new(WriteFileTool::new(
-        test.project.clone(),
-        thread.downgrade(),
-        action_log.clone(),
-        language_registry,
-    ));
-    run_tool_allowing_skill_access(
-        write_file,
-        WriteFileToolInput {
-            path: PathBuf::from(format!("{skills_dir}/new-skill/SKILL.md")),
-            content: "new skill\n".into(),
-        },
-        cx,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        test.server_fs
-            .load(&new_skill_dir.join("SKILL.md"))
-            .await
-            .unwrap()
-            .replace("\r\n", "\n"),
-        "new skill\n"
-    );
-
-    let copied_dir = test.project_root.join("copied");
-    let copy_path = Arc::new(CopyPathTool::new(test.project.clone()));
-    run_tool_allowing_skill_access(
-        copy_path,
-        CopyPathToolInput {
-            source_path: format!("{skills_dir}/new-skill"),
-            destination_path: copied_dir.to_string_lossy().into_owned(),
-        },
-        cx,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        test.server_fs
-            .load(&copied_dir.join("SKILL.md"))
-            .await
-            .unwrap()
-            .replace("\r\n", "\n"),
-        "new skill\n"
-    );
-
-    let renamed_dir = test.skills_dir.join("renamed");
-    let move_path = Arc::new(MovePathTool::new(test.project.clone()));
-    run_tool_allowing_skill_access(
-        move_path,
-        MovePathToolInput {
-            source_path: format!("{skills_dir}/new-skill"),
-            destination_path: format!("{skills_dir}/renamed"),
-        },
-        cx,
-    )
-    .await
-    .unwrap();
-    assert!(!test.server_fs.is_dir(&new_skill_dir).await);
-    assert!(test.server_fs.is_file(&renamed_dir.join("SKILL.md")).await);
-
-    let delete_path = Arc::new(DeletePathTool::new(test.project.clone(), action_log));
-    let (event_stream, mut events) = ToolCallEventStream::test();
-    let task = cx.update(|cx| {
-        delete_path.clone().run(
-            ToolInput::resolved(DeletePathToolInput {
-                path: format!("{skills_dir}/renamed"),
-            }),
-            event_stream,
-            cx,
-        )
-    });
-    cx.run_until_parked();
-    assert!(
-        test.server_fs.is_dir(&renamed_dir).await,
-        "the skill must not be deleted before the user allows it"
-    );
-    allow_tool_call(&mut events).await;
-    task.await.unwrap();
-    assert!(!test.server_fs.is_dir(&renamed_dir).await);
-
-    let (event_stream, _) = ToolCallEventStream::test();
-    cx.update(|cx| {
-        delete_path.run(
-            ToolInput::resolved(DeletePathToolInput {
-                path: skills_dir.to_string(),
-            }),
-            event_stream,
-            cx,
-        )
-    })
-    .await
-    .expect_err("the skills directory itself can't be deleted");
-    assert!(
-        test.server_fs
-            .is_dir(&test.skills_dir.join("remote-skill"))
-            .await
-    );
-}
-
-#[gpui::test]
-async fn test_agent_write_tools_reach_remote_global_skill_files(
-    cx: &mut TestAppContext,
-    server_cx: &mut TestAppContext,
-) {
-    let test = RemoteSkillsTest::new(&["remote-skill"], cx, server_cx).await;
-    run_write_tools_on_remote_global_skills(&test, "~/.agents/skills", cx).await;
-}
-
-#[gpui::test]
-async fn test_always_allowed_tools_still_ask_before_touching_remote_global_skills(
-    cx: &mut TestAppContext,
-    server_cx: &mut TestAppContext,
-) {
-    let test = RemoteSkillsTest::new(&["remote-skill"], cx, server_cx).await;
-    cx.update(|cx| {
-        SettingsStore::update_global(cx, |store, cx| {
-            store
-                .set_user_settings(
-                    r#"{ "agent": { "tool_permissions": { "default": "allow" } } }"#,
-                    cx,
-                )
-                .unwrap();
-        });
-    });
-    // Only the remote, which resolves `..`, can tell this is the skills dir.
-    let skills_dir = test
-        .skills_dir
-        .parent()
-        .unwrap()
-        .join("other")
-        .join("..")
-        .join("skills");
-    run_write_tools_on_remote_global_skills(&test, &skills_dir.to_string_lossy(), cx).await;
-}
-
-#[gpui::test]
-async fn test_remote_global_skills_leave_the_index_when_their_agent_is_dropped(
-    cx: &mut TestAppContext,
-    server_cx: &mut TestAppContext,
-) {
-    let test = RemoteSkillsTest::new(&["remote-skill"], cx, server_cx).await;
-    let project_id = test.project.entity_id();
-
-    // A second agent that lists the project's skills without a session, as
-    // the settings page's refresh does while an external agent is selected.
-    let local_fs = test
-        .project
-        .read_with(cx, |project, _| project.fs().clone());
-    let thread_store = cx.new(|cx| ThreadStore::new(cx));
-    let agent = cx.update(|cx| NativeAgent::new(thread_store, Templates::new(), local_fs, cx));
-    let connection = NativeAgentConnection(agent.clone());
-    let RemoteSkillsTest {
-        project,
-        agent: session_agent,
-        connection: session_connection,
-        acp_thread,
-        ..
-    } = test;
-    drop((session_agent, session_connection, acp_thread));
-    cx.update(|cx| {
-        cx.default_global::<SkillIndex>()
-            .remote_global_skills
-            .clear()
-    });
-    cx.update(|cx| connection.refresh_skills_for_project(project.clone(), cx));
-    cx.run_until_parked();
-    cx.update(|cx| {
-        assert!(
-            cx.global::<SkillIndex>()
-                .remote_global_skills
-                .contains_key(&project_id)
-        );
-    });
-
-    drop((agent, connection));
-    // Dropped entities are only freed when effects are next flushed.
-    cx.update(|_| {});
-    cx.run_until_parked();
-    cx.update(|cx| {
-        assert!(
-            !cx.global::<SkillIndex>()
-                .remote_global_skills
-                .contains_key(&project_id),
-            "a dropped agent's remote skills must leave the index"
-        );
-    });
-}
-
-#[gpui::test]
-async fn test_create_and_trash_remote_global_skills(
-    cx: &mut TestAppContext,
-    server_cx: &mut TestAppContext,
-) {
-    use fs::Fs as _;
-
-    let test = RemoteSkillsTest::new(&[], cx, server_cx).await;
-    assert!(test.global_skills(cx).is_empty());
-
-    let create = |name: &str, cx: &mut TestAppContext| {
-        cx.update(|cx| {
-            agent::create_remote_global_skill(&test.project, name, "test skill", "body", false, cx)
-        })
-    };
-    let skill_file_path = create("new-skill", cx).await.unwrap();
-    assert_eq!(
-        skill_file_path,
-        test.skills_dir.join("new-skill").join("SKILL.md")
-    );
-    assert!(test.server_fs.is_file(&skill_file_path).await);
-    test.refresh(cx);
-    assert_eq!(test.global_skills(cx), ["new-skill"]);
-
-    let error = create("new-skill", cx).await.unwrap_err();
-    // The skill creator shows this message as is.
-    assert!(
-        error
-            .to_string()
-            .starts_with("A skill named \"new-skill\" already exists"),
-        "got: {error:#}"
-    );
-    let error = create("../escape", cx).await.unwrap_err();
-    assert!(
-        !test
-            .server_fs
-            .is_dir(&paths::home_dir().join(".agents").join("escape"))
-            .await,
-        "an invalid name must not write outside the skills dir: {error:#}"
-    );
-
-    let client = test.project.read_with(cx, |project, cx| {
-        project.remote_client().unwrap().read(cx).proto_client()
-    });
-    for directory_name in ["..", "../.agents", "new-skill/SKILL.md", ""] {
-        client
-            .request(proto::TrashGlobalSkill {
-                project_id: proto::REMOTE_SERVER_PROJECT_ID,
-                directory_name: directory_name.to_string(),
-            })
-            .await
-            .expect_err("only a direct child of the skills dir can be trashed");
-    }
-    assert!(test.server_fs.is_file(&skill_file_path).await);
-
-    cx.update(|cx| {
-        agent::trash_remote_global_skill(&test.project, &test.skills_dir.join("new-skill"), cx)
-    })
-    .await
-    .unwrap();
-    assert!(
-        !test
-            .server_fs
-            .is_dir(&test.skills_dir.join("new-skill"))
-            .await
-    );
-    cx.run_until_parked();
-    assert!(test.global_skills(cx).is_empty());
 }
 
 #[gpui::test]
@@ -6403,8 +6809,7 @@ async fn test_remote_external_agent_server(
             })
         })
         .await
-        .unwrap()
-        .command;
+        .unwrap();
     assert_eq!(
         command,
         AgentServerCommand {
@@ -7736,4 +8141,148 @@ fn build_project(ssh: Entity<RemoteClient>, cx: &mut TestAppContext) -> Entity<P
     });
 
     cx.update(|cx| Project::remote(ssh, client, node, user_store, languages, fs, false, cx))
+}
+
+#[gpui::test]
+async fn test_persistent_terminal_input_resumes_after_reconnect(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use rpc::AnyProtoClient;
+    use std::time::Duration as StdDuration;
+    use terminal::{
+        TerminalBuilder, TerminalMode,
+        terminal_settings::{AlternateScroll, CursorShape},
+    };
+
+    // The persistent terminal owns real OS threads (PTY reader and child wait),
+    // so the test scheduler must permit those threads to wake GPUI tasks.
+    cx.executor().allow_parking();
+
+    let fs = FakeFs::new(server_cx.executor());
+    fs.insert_tree(
+        path!("/code"),
+        json!({
+            "project1": {
+                ".git": {},
+                "README.md": "# project 1",
+            },
+        }),
+    )
+    .await;
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+
+    let remote_client = cx.read(|cx| project.read(cx).remote_client().unwrap());
+    let proto_client = cx.read(|cx| remote_client.read(cx).proto_client());
+
+    let created = proto_client
+        .request(proto::CreatePersistentTerminal {
+            creation_id: "reconnect-input".to_string(),
+            program: "cat".to_string(),
+            args: Vec::new(),
+            env: std::collections::HashMap::new(),
+            working_directory: None,
+            rows: 24,
+            columns: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+            hosted: false,
+        })
+        .await
+        .expect("create persistent terminal");
+    let server_instance_id = created.server_instance_id.clone();
+    let terminal_id = created.terminal_id.clone();
+
+    let terminal = cx.new(|cx| {
+        TerminalBuilder::new_remote(
+            TerminalMode::interactive(),
+            task::Shell::Program("cat".to_string()),
+            CursorShape::default(),
+            AlternateScroll::On,
+            None,
+            Vec::new(),
+            StdDuration::from_millis(0),
+            0,
+            PathStyle::local(),
+            proto_client.clone(),
+            server_instance_id.clone(),
+            terminal_id.clone(),
+            cx.background_executor(),
+        )
+        .subscribe(cx)
+    });
+
+    async fn read_all(
+        proto_client: &AnyProtoClient,
+        server_instance_id: &str,
+        terminal_id: &str,
+    ) -> Vec<u8> {
+        proto_client
+            .request(proto::ReadPersistentTerminal {
+                server_instance_id: server_instance_id.to_string(),
+                terminal_id: terminal_id.to_string(),
+                offset: 0,
+                max_bytes: 256 * 1024,
+            })
+            .await
+            .expect("read persistent terminal")
+            .data
+    }
+
+    terminal.update(cx, |terminal, _| terminal.input(b"first-ok\r".to_vec()));
+    let mut saw_first = false;
+    for _ in 0..50 {
+        cx.run_until_parked();
+        if String::from_utf8_lossy(
+            &read_all(&proto_client, &server_instance_id, &terminal_id).await,
+        )
+        .contains("first-ok")
+        {
+            saw_first = true;
+            break;
+        }
+        std::thread::sleep(StdDuration::from_millis(20));
+    }
+    assert!(saw_first, "input must reach the remote terminal");
+
+    remote_client
+        .update(cx, |client, cx| client.simulate_disconnect(cx))
+        .detach();
+    for _ in 0..20 {
+        terminal.update(cx, |terminal, _| terminal.input(b"buffered-".to_vec()));
+    }
+
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if remote_client.read_with(cx, |client, _| client.connection_state())
+            == ConnectionState::Connected
+        {
+            break;
+        }
+        std::thread::sleep(StdDuration::from_millis(20));
+    }
+    assert_eq!(
+        remote_client.read_with(cx, |client, _| client.connection_state()),
+        ConnectionState::Connected,
+        "the mock transport should reconnect"
+    );
+
+    terminal.update(cx, |terminal, _| terminal.input(b"second-ok\r".to_vec()));
+    let mut saw_second = false;
+    for _ in 0..100 {
+        cx.run_until_parked();
+        if String::from_utf8_lossy(
+            &read_all(&proto_client, &server_instance_id, &terminal_id).await,
+        )
+        .contains("second-ok")
+        {
+            saw_second = true;
+            break;
+        }
+        std::thread::sleep(StdDuration::from_millis(20));
+    }
+    assert!(
+        saw_second,
+        "input must resume after the remote connection reconnects"
+    );
 }

@@ -15,18 +15,23 @@
 //! and Tailwind-like styling that you can use to build your own custom elements. Div is
 //! constructed by combining these two systems into an all-in-one element.
 
+// Modified by the Zed CN project, 2026. See MODIFICATIONS.md.
+
+// Modified by the Zed CN project, 2026. See MODIFICATIONS.md.
+
 use crate::{
     Action, AnyDrag, AnyElement, AnyTooltip, AnyView, App, BackGestureEvent, Bounds, ClickEvent,
     DispatchPhase, Display, Element, ElementId, Entity, EntityId, ExternalDragPayload,
     ExternalDragPayloadSource, FileDropEvent, FocusHandle, Global, GlobalElementId, Hitbox,
-    HitboxBehavior, HitboxId, InspectorElementId, IsZero, KeyContext, KeyDownEvent, KeyUpEvent,
-    KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent, ModifiersChangedEvent,
-    MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
-    MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement, PinchEvent, Pixels,
-    Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement, Styled, Task,
-    TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
+    HitboxBehavior, HitboxId, InspectorElementId, IntoElement, IsZero, KeyContext, KeyDownEvent,
+    KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId, LongPressEvent,
+    ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseExitEvent,
+    MouseMoveEvent, MousePressureEvent, MouseUpEvent, OngoingScroll, Overflow, ParentElement,
+    PinchEvent, Pixels, Point, Render, ScrollEvent, SharedString, Size, Style, StyleRefinement,
+    Styled, Task, TooltipId, TouchPhase, Visibility, Window, WindowControlArea, point, px, size,
 };
-use gpui_util::{ResultExt, collections::FxHashMap};
+use collections::HashMap;
+use gpui_util::ResultExt;
 use refineable::Refineable;
 use smallvec::SmallVec;
 use std::{
@@ -654,7 +659,38 @@ impl Interactivity {
                 constructor(value.downcast_ref().unwrap(), offset, window, cx).into()
             }),
             external_payload: None,
+            release_outside: None,
         });
+    }
+
+    /// Registers a callback for a drag released outside its source window.
+    pub fn on_drag_release_outside<T>(
+        &mut self,
+        listener: impl Fn(&T, &mut Window, &mut App) + 'static,
+    ) where
+        Self: Sized,
+        T: 'static,
+    {
+        let Some(drag_listener) = self.drag_listener.as_mut() else {
+            debug_assert!(
+                false,
+                "on_drag_release_outside must be called after on_drag"
+            );
+            return;
+        };
+        debug_assert!(
+            drag_listener.value.as_ref().type_id() == TypeId::of::<T>(),
+            "on_drag_release_outside must use the same dragged value type as on_drag"
+        );
+        debug_assert!(
+            drag_listener.release_outside.is_none(),
+            "calling on_drag_release_outside more than once is not supported"
+        );
+        drag_listener.release_outside = Some(Box::new(move |value, window, cx| {
+            if let Some(value) = value.downcast_ref::<T>() {
+                listener(value, window, cx);
+            }
+        }));
     }
 
     /// Registers a callback resolving a payload to offer the platform if a drag started by this
@@ -1694,6 +1730,19 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Registers a callback for a drag released outside its source window.
+    fn on_drag_release_outside<T>(
+        mut self,
+        listener: impl Fn(&T, &mut Window, &mut App) + 'static,
+    ) -> Self
+    where
+        Self: Sized,
+        T: 'static,
+    {
+        self.interactivity().on_drag_release_outside(listener);
+        self
+    }
+
     /// Bind the given callback on the hover start and end events of this element. Note that the boolean
     /// passed to the callback is true when the hover starts and false when it ends.
     /// Transitions caused by layout changes under a stationary mouse also invoke the callback.
@@ -1812,10 +1861,12 @@ pub(crate) struct DragListener {
     value: Arc<dyn Any>,
     render: Box<dyn Fn(&dyn Any, Point<Pixels>, &mut Window, &mut App) -> AnyView + 'static>,
     external_payload: Option<ExternalDragPayloadResolver>,
+    release_outside: Option<DragReleaseOutsideResolver>,
 }
 
 type ExternalDragPayloadResolver =
     Box<dyn Fn(&dyn Any, &mut Window, &mut App) -> Option<ExternalDragPayload> + 'static>;
+type DragReleaseOutsideResolver = Box<dyn Fn(&dyn Any, &mut Window, &mut App) + 'static>;
 
 type DropListener = Box<dyn Fn(&dyn Any, &mut Window, &mut App) + 'static>;
 
@@ -1841,14 +1892,8 @@ pub(crate) type ActionListener =
 /// Construct a new [`Div`] element
 #[track_caller]
 pub fn div() -> Div {
-    #[allow(unused_mut)]
-    let mut interactivity = InteractivityBox::new();
-    #[cfg(any(feature = "inspector", debug_assertions))]
-    {
-        interactivity.source_location = Some(core::panic::Location::caller());
-    }
     Div {
-        interactivity,
+        interactivity: Interactivity::new(),
         children: SmallVec::default(),
         prepaint_listener: None,
         image_cache: None,
@@ -1856,55 +1901,9 @@ pub fn div() -> Div {
     }
 }
 
-/// Where a [`Div`]'s [`Interactivity`] lives. Divs built while a frame is drawn, which is
-/// nearly all of them, use the element arena so they don't each cost a heap allocation;
-/// the arena outlives every element built during the frame.
-enum InteractivityBox {
-    Arena(crate::ArenaBox<Interactivity>),
-    Heap(Box<Interactivity>),
-}
-
-impl InteractivityBox {
-    /// Builds the `Interactivity` in place, since moving one in would copy over a kilobyte.
-    #[inline]
-    fn new() -> Self {
-        if crate::window::draw_in_progress() {
-            Self::Arena(crate::window::with_element_arena(|arena| {
-                arena.alloc(Interactivity::default)
-            }))
-        } else {
-            Self::Heap(Box::default())
-        }
-    }
-}
-
-impl std::ops::Deref for InteractivityBox {
-    type Target = Interactivity;
-
-    #[inline]
-    fn deref(&self) -> &Interactivity {
-        match self {
-            Self::Arena(interactivity) => interactivity,
-            Self::Heap(interactivity) => interactivity,
-        }
-    }
-}
-
-impl std::ops::DerefMut for InteractivityBox {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Interactivity {
-        match self {
-            Self::Arena(interactivity) => interactivity,
-            Self::Heap(interactivity) => interactivity,
-        }
-    }
-}
-
 /// A [`Div`] element, the all-in-one element for building complex UIs in GPUI
 pub struct Div {
-    // Kept out of line because builder methods move the `Div` by value on every call,
-    // and `Interactivity` is over a kilobyte.
-    interactivity: InteractivityBox,
+    interactivity: Interactivity,
     children: SmallVec<[StackSafe<AnyElement>; 2]>,
     prepaint_listener: Option<Box<dyn Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static>>,
     image_cache: Option<Box<dyn ImageCacheProvider>>,
@@ -2113,6 +2112,10 @@ impl Element for Div {
             (child_max - child_min).into()
         };
 
+        if let Some(scroll_handle) = self.interactivity.tracked_scroll_handle.as_ref() {
+            scroll_handle.scroll_to_active_item();
+        }
+
         self.interactivity.prepaint(
             global_id,
             inspector_id,
@@ -2188,6 +2191,14 @@ impl Element for Div {
                 },
             )
         });
+    }
+}
+
+impl IntoElement for Div {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
     }
 }
 
@@ -2551,22 +2562,14 @@ impl Interactivity {
 
         if let Some(scroll_offset) = self.scroll_offset.as_ref() {
             let mut scroll_to_bottom = false;
-            if let Some(scroll_handle) = self.tracked_scroll_handle.as_ref() {
-                {
-                    let mut scroll_handle_state = scroll_handle.0.borrow_mut();
-                    scroll_handle_state.overflow = style.overflow;
-                    // Scrolling to an item needs this frame's bounds and overflow.
-                    // What the handle remembers is from the last frame, and is
-                    // empty the first time the element is drawn.
-                    scroll_handle_state.bounds = bounds;
-                    scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
-                }
-                scroll_handle.scroll_to_active_item();
-            }
-            let tracked_scroll_handle = self
+            let mut tracked_scroll_handle = self
                 .tracked_scroll_handle
                 .as_ref()
                 .map(|handle| handle.0.borrow_mut());
+            if let Some(mut scroll_handle_state) = tracked_scroll_handle.as_deref_mut() {
+                scroll_handle_state.overflow = style.overflow;
+                scroll_to_bottom = mem::take(&mut scroll_handle_state.scroll_to_bottom);
+            }
 
             let rem_size = window.rem_size();
             // Taffy lays the box out with the padding snapped to the device pixel
@@ -3126,6 +3129,7 @@ impl Interactivity {
                                 cursor_offset,
                                 cursor_style: drag_cursor_style,
                                 external_payload_source,
+                                release_outside_source: listener.release_outside,
                             });
                             pending_mouse_down.take();
                             window.refresh();
@@ -4176,7 +4180,7 @@ fn handle_tooltip_check_visible_and_update(
 }
 
 #[derive(Default)]
-pub(crate) struct GroupHitboxes(FxHashMap<SharedString, SmallVec<[HitboxId; 1]>>);
+pub(crate) struct GroupHitboxes(HashMap<SharedString, SmallVec<[HitboxId; 1]>>);
 
 impl Global for GroupHitboxes {}
 
@@ -4305,6 +4309,17 @@ where
             window,
             cx,
         );
+    }
+}
+
+impl<E> IntoElement for Stateful<E>
+where
+    E: Element,
+{
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
     }
 }
 
@@ -4525,7 +4540,7 @@ impl ScrollHandle {
     /// Set the offset explicitly. The offset is the distance from the top left of the
     /// parent container to the top left of the first child.
     /// As you scroll further down the offset becomes more negative.
-    pub fn set_offset(&self, position: Point<Pixels>) {
+    pub fn set_offset(&self, mut position: Point<Pixels>) {
         let state = self.0.borrow();
         *state.offset.borrow_mut() = position;
     }
@@ -4916,6 +4931,14 @@ mod tests {
         captured_active_tooltip: CapturedActiveTooltip,
     }
 
+    impl IntoElement for TooltipCaptureElement {
+        type Element = Self;
+
+        fn into_element(self) -> Self::Element {
+            self
+        }
+    }
+
     impl Element for TooltipCaptureElement {
         type RequestLayoutState = ();
         type PrepaintState = ();
@@ -5222,7 +5245,7 @@ mod tests {
     fn tooltip_respects_custom_show_delay() {
         let extra_delay = Duration::from_secs(1);
         let show_delay_override = DEFAULT_TOOLTIP_SHOW_DELAY + extra_delay;
-        let (test_app, _any_window, captured_active_tooltip) =
+        let (mut test_app, _any_window, captured_active_tooltip) =
             setup_tooltip_owner_test(Some(show_delay_override));
 
         let weak_active_tooltip = captured_active_tooltip.borrow().clone().unwrap();
@@ -5934,48 +5957,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(scroll_handle.max_offset().y, px(0.));
-    }
-
-    #[gpui::test]
-    fn test_scrolls_to_an_item_requested_before_the_first_frame(cx: &mut TestAppContext) {
-        struct Strip {
-            scroll_handle: ScrollHandle,
-        }
-
-        impl Render for Strip {
-            fn render(
-                &mut self,
-                _window: &mut Window,
-                _cx: &mut Context<Self>,
-            ) -> impl IntoElement {
-                div().size_full().child(
-                    div()
-                        .id("strip")
-                        .flex()
-                        .h(px(20.))
-                        .w(px(100.))
-                        .overflow_x_scroll()
-                        .track_scroll(&self.scroll_handle)
-                        .children((0..5).map(|_| div().flex_none().w(px(40.)).h_full())),
-                )
-            }
-        }
-
-        // The handle has never been drawn, so it knows neither its element's
-        // bounds nor that the element scrolls.
-        let scroll_handle = ScrollHandle::new();
-        scroll_handle.scroll_to_item(4);
-        let window: AnyWindowHandle = cx
-            .add_window({
-                let scroll_handle = scroll_handle.clone();
-                move |_, _| Strip { scroll_handle }
-            })
-            .into();
-        cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))
-            .unwrap();
-
-        // Five 40px items in a 100px strip: the last one ends at 200px.
-        assert_eq!(scroll_handle.offset().x, px(-100.));
     }
 
     struct ContentSizedGrid;

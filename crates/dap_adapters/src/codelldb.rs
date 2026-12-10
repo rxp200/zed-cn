@@ -280,14 +280,10 @@ impl DebugAdapter for CodeLldbDebugAdapter {
                     "default": false
                 }
             },
-            "anyOf": [
-                { "required": ["request"] },
-                { "required": ["build"] }
-            ],
+            "required": ["request"],
             "allOf": [
                 {
                     "if": {
-                        "required": ["request"],
                         "properties": {
                             "request": {
                                 "enum": ["launch"]
@@ -307,7 +303,6 @@ impl DebugAdapter for CodeLldbDebugAdapter {
                 },
                 {
                     "if": {
-                        "required": ["request"],
                         "properties": {
                             "request": {
                                 "enum": ["attach"]
@@ -343,7 +338,7 @@ impl DebugAdapter for CodeLldbDebugAdapter {
             .or(self.path_to_codelldb.get().cloned());
 
         if command.is_none() {
-            delegate.output_to_console(format!("Checking latest version of {}...", self.name()));
+            delegate.output_to_console(i18n::t_args!("24dd5944b5421e28", self.name()));
             let adapter_path = paths::debug_adapters_dir().join(&Self::ADAPTER_NAME);
             let version_path = match self.fetch_latest_adapter_version(delegate).await {
                 Ok(version) => {

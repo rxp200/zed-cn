@@ -2,7 +2,7 @@ use super::{
     breakpoint_store::BreakpointStore,
     dap_command::EvaluateCommand,
     locators,
-    session::{self, Session, SessionEndReason, SessionStateEvent},
+    session::{self, Session, SessionStateEvent},
 };
 use remote::Interactive;
 
@@ -16,12 +16,13 @@ use anyhow::{Context as _, Result, anyhow};
 use async_trait::async_trait;
 use collections::HashMap;
 use dap::{
-    DapRegistry, DebugRequest, EvaluateArgumentsContext, StackFrameId,
+    Capabilities, DapRegistry, DebugRequest, EvaluateArgumentsContext, StackFrameId,
     adapters::{
         DapDelegate, DebugAdapterBinary, DebugAdapterName, DebugTaskDefinition, TcpArguments,
     },
     client::SessionId,
     inline_value::VariableLookupKind,
+    messages::Message,
 };
 use fs::{Fs, RemoveOptions};
 use futures::{
@@ -46,7 +47,7 @@ use std::{
     borrow::Borrow,
     collections::BTreeMap,
     ffi::OsStr,
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     sync::{Arc, Once},
 };
@@ -57,8 +58,14 @@ use worktree::Worktree;
 #[derive(Debug)]
 pub enum DapStoreEvent {
     DebugClientStarted(SessionId),
+    DebugSessionInitialized(SessionId),
     DebugClientShutdown(SessionId),
+    DebugClientEvent {
+        session_id: SessionId,
+        message: Message,
+    },
     Notification(String),
+    RemoteHasInitialized,
 }
 
 enum DapStoreMode {
@@ -313,56 +320,6 @@ impl DapStore {
                     let response = request.await?;
                     let binary = DebugAdapterBinary::from_proto(response)?;
 
-                    if let Some(connection) = &binary.connection {
-                        let timeout = connection.timeout.unwrap_or_else(|| {
-                            cx.update(|cx| {
-                                dap::debugger_settings::DebuggerSettings::get_global(cx).timeout
-                            })
-                        });
-                        let address = SocketAddr::new(connection.host, connection.port);
-                        let working_dir =
-                            binary.cwd.as_ref().map(|path| path.display().to_string());
-                        let commands = remote.read_with(cx, |remote, _cx| -> Result<_> {
-                            let Some((proxy, child_proxy)) = remote.tcp_proxy_commands(
-                                address,
-                                timeout,
-                                binary.command.as_deref(),
-                                &binary.arguments,
-                            )?
-                            else {
-                                return Ok(None);
-                            };
-                            let build = |proxy: remote::CommandTemplate| {
-                                remote.build_command(
-                                    Some(proxy.program),
-                                    &proxy.args,
-                                    &binary.envs,
-                                    working_dir.clone(),
-                                    None,
-                                    Interactive::No,
-                                )
-                            };
-                            Ok(Some((build(proxy)?, build(child_proxy)?)))
-                        })?;
-                        if let Some((command, child_command)) = commands {
-                            return Ok(DebugAdapterBinary {
-                                command: Some(command.program),
-                                arguments: command.args,
-                                envs: command.env,
-                                cwd: None,
-                                connection: Some(TcpArguments {
-                                    timeout: Some(timeout),
-                                    stdio_proxy: Some(dap::adapters::StdioProxy {
-                                        command: child_command.program,
-                                        arguments: child_command.args,
-                                    }),
-                                    ..connection.clone()
-                                }),
-                                request_args: binary.request_args,
-                            });
-                        }
-                    }
-
                     let port_forwarding;
                     let connection;
                     if let Some(c) = binary.connection {
@@ -379,7 +336,6 @@ impl DapStore {
                             port,
                             host,
                             timeout: c.timeout,
-                            stdio_proxy: None,
                         })
                     } else {
                         port_forwarding = None;
@@ -536,14 +492,13 @@ impl DapStore {
 
         cx.subscribe(&session, {
             move |this: &mut DapStore, _, event: &SessionStateEvent, cx| match event {
-                SessionStateEvent::Shutdown(reason) if this.sessions.contains_key(&session_id) => {
-                    this.remove_session(session_id, *reason, cx)
-                        .detach_and_log_err(cx);
+                SessionStateEvent::Shutdown => {
+                    this.shutdown_session(session_id, cx).detach_and_log_err(cx);
                 }
+                SessionStateEvent::Restart | SessionStateEvent::SpawnChildSession { .. } => {}
                 SessionStateEvent::Running => {
                     cx.emit(DapStoreEvent::DebugClientStarted(session_id));
                 }
-                _ => {}
             }
         })
         .detach();
@@ -595,6 +550,17 @@ impl DapStore {
     }
     pub fn sessions(&self) -> impl Iterator<Item = &Entity<Session>> {
         self.sessions.values()
+    }
+
+    pub fn capabilities_by_id(
+        &self,
+        session_id: impl Borrow<SessionId>,
+        cx: &App,
+    ) -> Option<Capabilities> {
+        let session_id = session_id.borrow();
+        self.sessions
+            .get(session_id)
+            .map(|client| client.read(cx).capabilities.clone())
     }
 
     pub fn breakpoint_store(&self) -> &Entity<BreakpointStore> {
@@ -775,15 +741,6 @@ impl DapStore {
         session_id: SessionId,
         cx: &mut Context<Self>,
     ) -> Task<Result<()>> {
-        self.remove_session(session_id, SessionEndReason::StopRequested, cx)
-    }
-
-    fn remove_session(
-        &mut self,
-        session_id: SessionId,
-        reason: SessionEndReason,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
         let Some(session) = self.sessions.remove(&session_id) else {
             return Task::ready(Err(anyhow!("Could not find session: {:?}", session_id)));
         };
@@ -792,7 +749,7 @@ impl DapStore {
             .read(cx)
             .child_session_ids()
             .iter()
-            .map(|session_id| self.remove_session(*session_id, reason, cx))
+            .map(|session_id| self.shutdown_session(*session_id, cx))
             .collect::<Vec<_>>();
 
         let shutdown_parent_task = if let Some(parent_session) = session
@@ -803,9 +760,7 @@ impl DapStore {
             let shutdown_id = parent_session.update(cx, |parent_session, _| {
                 parent_session.remove_child_session_id(session_id);
 
-                let keep_parent = reason == SessionEndReason::AdapterTerminated
-                    && parent_session.quirks().keep_session_on_last_child_exit;
-                if parent_session.child_session_ids().is_empty() && !keep_parent {
+                if parent_session.child_session_ids().is_empty() {
                     Some(parent_session.session_id())
                 } else {
                     None
@@ -817,7 +772,7 @@ impl DapStore {
             None
         };
 
-        let shutdown_task = session.update(cx, |this, cx| this.end_session(reason, cx));
+        let shutdown_task = session.update(cx, |this, cx| this.shutdown(cx));
 
         cx.emit(DapStoreEvent::DebugClientShutdown(session_id));
 
@@ -975,6 +930,10 @@ impl DapStore {
 
     pub fn adapter_options(&self, name: &str) -> Option<Arc<PersistedAdapterOptions>> {
         self.adapter_options.get(name).cloned()
+    }
+
+    pub fn all_adapter_options(&self) -> &BTreeMap<DebugAdapterName, Arc<PersistedAdapterOptions>> {
+        &self.adapter_options
     }
 }
 

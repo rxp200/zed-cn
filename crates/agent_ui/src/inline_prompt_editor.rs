@@ -14,18 +14,17 @@ use gpui::{
     Subscription, TextStyle, TextStyleRefinement, WeakEntity, Window, actions,
 };
 use language_model::{LanguageModel, LanguageModelRegistry};
-use language_model_selector::{LanguageModelSelector, language_model_picker, toggle_in_settings};
 use markdown::{HeadingLevelStyles, Markdown, MarkdownElement, MarkdownStyle};
 use parking_lot::Mutex;
 use project::Project;
-use settings::{Settings, update_settings_file};
+use settings::Settings;
 use std::cmp;
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 use theme_settings::ThemeSettings;
 use ui::utils::WithRemSize;
-use ui::{IconButtonShape, KeyBinding, Tooltip, prelude::*};
+use ui::{IconButtonShape, KeyBinding, PopoverMenuHandle, Tooltip, prelude::*};
 use uuid::Uuid;
 use workspace::notifications::NotificationId;
 use workspace::{Toast, Workspace};
@@ -34,6 +33,7 @@ use zed_actions::{
     editor::{MoveDown, MoveUp},
 };
 
+use crate::agent_model_selector::AgentModelSelector;
 use crate::buffer_codegen::{BufferCodegen, CodegenAlternative};
 use crate::completion_provider::{
     PromptCompletionProvider, PromptCompletionProviderDelegate, PromptContextType,
@@ -41,7 +41,9 @@ use crate::completion_provider::{
 use crate::mention_set::paste_images_as_context;
 use crate::mention_set::{MentionSet, crease_for_mention};
 use crate::terminal_codegen::TerminalCodegen;
-use crate::{CycleFavoriteModels, CycleNextInlineAssist, CyclePreviousInlineAssist};
+use crate::{
+    CycleFavoriteModels, CycleNextInlineAssist, CyclePreviousInlineAssist, ModelUsageContext,
+};
 
 actions!(inline_assistant, [ThumbsUpResult, ThumbsDownResult]);
 
@@ -61,7 +63,7 @@ pub struct PromptEditor<T> {
     mode: PromptEditorMode,
     mention_set: Entity<MentionSet>,
     workspace: WeakEntity<Workspace>,
-    model_selector: Entity<LanguageModelSelector>,
+    model_selector: Entity<AgentModelSelector>,
     edited_since_done: bool,
     prompt_history: VecDeque<String>,
     prompt_history_ix: Option<usize>,
@@ -127,7 +129,12 @@ impl<T: 'static> Render for PromptEditor<T> {
             .icon_color(Color::Muted)
             .when(!menu_visible, |this| {
                 this.tooltip(move |_window, cx| {
-                    Tooltip::with_meta("Add Context", None, "Or type @ to include context", cx)
+                    Tooltip::with_meta(
+                        i18n::t!("949c38196f10a3e3"),
+                        None,
+                        i18n::t!("e827f16ee89acc6d"),
+                        cx,
+                    )
                 })
             })
             .on_click(cx.listener(move |this, _, window, cx| {
@@ -299,47 +306,6 @@ fn markdown_style(window: &Window, cx: &App) -> MarkdownStyle {
     }
 }
 
-fn inline_assistant_model_selector(
-    fs: Arc<dyn Fs>,
-    focus_handle: FocusHandle,
-    window: &mut Window,
-    cx: &mut App,
-) -> Entity<LanguageModelSelector> {
-    let picker = cx.new(|cx| {
-        language_model_picker(
-            |cx| LanguageModelRegistry::read_global(cx).inline_assistant_model(),
-            {
-                let fs = fs.clone();
-
-                move |model, cx| {
-                    let provider = model.provider_id().0.to_string();
-                    let model_id = model.id().0.to_string();
-
-                    update_settings_file(fs.clone(), cx, move |settings, _cx| {
-                        settings
-                            .agent
-                            .get_or_insert_default()
-                            .set_inline_assistant_model(provider, model_id);
-                    });
-                }
-            },
-            {
-                let fs = fs.clone();
-
-                move |model, should_be_favorite, cx| {
-                    toggle_in_settings(model, should_be_favorite, fs.clone(), cx)
-                }
-            },
-            true,
-            focus_handle,
-            window,
-            cx,
-        )
-    });
-
-    cx.new(|_cx| LanguageModelSelector::new(picker))
-}
-
 impl<T: 'static> Focusable for PromptEditor<T> {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         self.editor.focus_handle(cx)
@@ -396,7 +362,7 @@ impl<T: 'static> PromptEditor<T> {
         self.editor = cx.new(|cx| {
             let mut editor = Editor::auto_height(1, Self::MAX_LINES as usize, window, cx);
             editor.set_soft_wrap_mode(language::language_settings::SoftWrap::EditorWidth, cx);
-            editor.set_placeholder_text("Add a prompt…", window, cx);
+            editor.set_placeholder_text(i18n::t!("8dd6223e12e9a410"), window, cx);
             editor.set_text(prompt, window, cx);
             creases = insert_message_creases(&mut editor, &existing_creases, window, cx);
 
@@ -638,7 +604,7 @@ impl<T: 'static> PromptEditor<T> {
     fn thumbs_up(&mut self, _: &ThumbsUpResult, _window: &mut Window, cx: &mut Context<Self>) {
         match &self.session_state.completion {
             CompletionState::Pending => {
-                self.toast("Can't rate, still generating...", None, cx);
+                self.toast(i18n::t!("420367a1b5395936"), None, cx);
                 return;
             }
             CompletionState::Rated => {
@@ -653,7 +619,7 @@ impl<T: 'static> PromptEditor<T> {
                 let model_info = self.model_selector.read(cx).active_model(cx);
                 let (model_id, use_streaming_tools) = {
                     let Some(model) = model_info else {
-                        self.toast("No configured model", None, cx);
+                        self.toast(i18n::t!("4b50c9fa24dcafa3"), None, cx);
                         return;
                     };
                     (
@@ -698,7 +664,7 @@ impl<T: 'static> PromptEditor<T> {
     fn thumbs_down(&mut self, _: &ThumbsDownResult, _window: &mut Window, cx: &mut Context<Self>) {
         match &self.session_state.completion {
             CompletionState::Pending => {
-                self.toast("Can't rate, still generating...", None, cx);
+                self.toast(i18n::t!("420367a1b5395936"), None, cx);
                 return;
             }
             CompletionState::Rated => {
@@ -713,7 +679,7 @@ impl<T: 'static> PromptEditor<T> {
                 let model_info = self.model_selector.read(cx).active_model(cx);
                 let (model_telemetry_id, use_streaming_tools) = {
                     let Some(model) = model_info else {
-                        self.toast("No configured model", None, cx);
+                        self.toast(i18n::t!("4b50c9fa24dcafa3"), None, cx);
                         return;
                     };
                     (
@@ -1096,7 +1062,7 @@ impl<T: 'static> PromptEditor<T> {
                         let focus_handle = self.editor.focus_handle(cx);
                         move |_window, cx| {
                             cx.new(|cx| {
-                                let mut tooltip = Tooltip::new("Previous Alternative").key_binding(
+                                let mut tooltip = Tooltip::new("上一备选").key_binding(
                                     KeyBinding::for_action_in(
                                         &CyclePreviousInlineAssist,
                                         &focus_handle,
@@ -1137,7 +1103,7 @@ impl<T: 'static> PromptEditor<T> {
                         let focus_handle = self.editor.focus_handle(cx);
                         move |_window, cx| {
                             cx.new(|cx| {
-                                let mut tooltip = Tooltip::new("Next Alternative").key_binding(
+                                let mut tooltip = Tooltip::new("下一备选").key_binding(
                                     KeyBinding::for_action_in(
                                         &CycleNextInlineAssist,
                                         &focus_handle,
@@ -1311,14 +1277,23 @@ impl PromptEditor<BufferCodegen> {
         });
 
         let mention_set = cx.new(|_cx| MentionSet::new(project, Some(thread_store.clone())));
-        let model_selector =
-            inline_assistant_model_selector(fs.clone(), prompt_editor.focus_handle(cx), window, cx);
+
+        let model_selector_menu_handle = PopoverMenuHandle::default();
 
         let mut this: PromptEditor<BufferCodegen> = PromptEditor {
-            editor: prompt_editor,
+            editor: prompt_editor.clone(),
             mention_set,
             workspace,
-            model_selector,
+            model_selector: cx.new(|cx| {
+                AgentModelSelector::new(
+                    fs,
+                    model_selector_menu_handle,
+                    prompt_editor.focus_handle(cx),
+                    ModelUsageContext::InlineAssistant,
+                    window,
+                    cx,
+                )
+            }),
             edited_since_done: false,
             prompt_history,
             prompt_history_ix: None,
@@ -1451,14 +1426,23 @@ impl PromptEditor<TerminalCodegen> {
         });
 
         let mention_set = cx.new(|_cx| MentionSet::new(project, Some(thread_store.clone())));
-        let model_selector =
-            inline_assistant_model_selector(fs.clone(), prompt_editor.focus_handle(cx), window, cx);
+
+        let model_selector_menu_handle = PopoverMenuHandle::default();
 
         let mut this = Self {
-            editor: prompt_editor,
+            editor: prompt_editor.clone(),
             mention_set,
             workspace,
-            model_selector,
+            model_selector: cx.new(|cx| {
+                AgentModelSelector::new(
+                    fs,
+                    model_selector_menu_handle.clone(),
+                    prompt_editor.focus_handle(cx),
+                    ModelUsageContext::InlineAssistant,
+                    window,
+                    cx,
+                )
+            }),
             edited_since_done: false,
             prompt_history,
             prompt_history_ix: None,

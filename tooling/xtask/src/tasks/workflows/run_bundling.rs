@@ -93,7 +93,7 @@ pub(crate) fn bundle_mac(
     NamedJob {
         name: format!("bundle_mac_{arch}"),
         job: bundle_job(deps)
-            .runs_on(runners::MAC_BUNDLER)
+            .runs_on(runners::MAC_DEFAULT)
             .envs(bundle_envs(platform))
             .add_step(steps::checkout_repo())
             .add_step(steps::cache_rust_dependencies_namespace())
@@ -245,10 +245,7 @@ pub(crate) fn bundle_windows(
     }
 }
 
-pub(crate) fn set_release_channel(
-    platform: Platform,
-    release_channel: ReleaseChannel,
-) -> Step<Run> {
+fn set_release_channel(platform: Platform, release_channel: ReleaseChannel) -> Step<Run> {
     match release_channel {
         ReleaseChannel::Nightly => set_release_channel_to_nightly(platform),
     }

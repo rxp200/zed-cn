@@ -16,8 +16,8 @@ use crate::{
     row_chunk::{RowChunkId, RowChunks},
     runnable::{self, RunnableRange},
     syntax_map::{
-        MAX_BYTES_TO_QUERY, SyntaxLayer, SyntaxMap, SyntaxMapCapture, SyntaxMapCaptures,
-        SyntaxMapMatch, SyntaxMapMatches, SyntaxSnapshot, ToTreeSitterPoint,
+        FOREGROUND_QUERY_TIMEOUT, MAX_BYTES_TO_QUERY, SyntaxLayer, SyntaxMap, SyntaxMapCapture,
+        SyntaxMapCaptures, SyntaxMapMatch, SyntaxMapMatches, SyntaxSnapshot, ToTreeSitterPoint,
         flattened_highlight_regions,
     },
     text_diff::text_diff,
@@ -27,7 +27,7 @@ use crate::{
 use anyhow::{Context as _, Result};
 use clock::Lamport;
 pub use clock::ReplicaId;
-use collections::{HashMap, HashSet};
+use collections::HashMap;
 use encoding_rs::Encoding;
 use file_content::{ByteContent, decode_byte_header};
 use fs::MTime;
@@ -45,7 +45,7 @@ use settings::{SettingsStore, WorktreeId};
 use smallvec::SmallVec;
 use std::{
     any::Any,
-    cell::{Cell, RefCell},
+    cell::Cell,
     cmp::{self, Ordering, Reverse},
     collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
@@ -138,7 +138,7 @@ pub struct Buffer {
     /// Memoize calls to has_changes_since(saved_version).
     /// The contents of a cell are (self.version, has_changes) at the time of a last call.
     has_unsaved_edits: Cell<(clock::Global, bool)>,
-    changed_buffer_sets: Vec<rc::Weak<RefCell<HashSet<BufferId>>>>,
+    change_bits: Vec<rc::Weak<Cell<bool>>>,
     modeline: Option<Arc<ModelineSettings>>,
     _subscriptions: Vec<gpui::Subscription>,
     resolved_settings: Option<Arc<LanguageSettings>>,
@@ -157,6 +157,7 @@ pub struct TreeSitterData {
 }
 
 pub(crate) const MAX_ROWS_IN_A_CHUNK: u32 = 50;
+pub const MAX_HIGHLIGHTED_LINE_LEN: usize = 20_000;
 pub(crate) const MAX_BYTES_TO_HIGHLIGHT_IN_A_CHUNK: usize = 4 * MAX_BYTES_TO_QUERY;
 
 impl TreeSitterData {
@@ -538,6 +539,20 @@ struct BufferChunkHighlights<'a> {
 
 type HighlightRun = (Range<usize>, HighlightId);
 
+fn subtract_range(range: Range<usize>, excluded: &Range<usize>) -> Vec<Range<usize>> {
+    if excluded.end <= range.start || excluded.start >= range.end {
+        return vec![range];
+    }
+    let mut remaining = Vec::with_capacity(2);
+    if range.start < excluded.start {
+        remaining.push(range.start..excluded.start.min(range.end));
+    }
+    if excluded.end < range.end {
+        remaining.push(excluded.end.max(range.start)..range.end);
+    }
+    remaining
+}
+
 struct CachedChunkHighlightsIter {
     runs: Vec<HighlightRun>,
     ix: usize,
@@ -654,6 +669,24 @@ pub struct HighlightedTextBuilder {
 }
 
 impl HighlightedText {
+    pub fn from_buffer_range<T: ToOffset>(
+        range: Range<T>,
+        snapshot: &text::BufferSnapshot,
+        syntax_snapshot: &SyntaxSnapshot,
+        override_style: Option<HighlightStyle>,
+        syntax_theme: &SyntaxTheme,
+    ) -> Self {
+        let mut highlighted_text = HighlightedTextBuilder::default();
+        highlighted_text.add_text_from_buffer_range(
+            range,
+            snapshot,
+            syntax_snapshot,
+            override_style,
+            syntax_theme,
+        );
+        highlighted_text.build()
+    }
+
     pub fn to_styled_text(&self, default_style: &TextStyle) -> StyledText {
         gpui::StyledText::new(self.text.clone())
             .with_default_highlights(default_style, self.highlights.iter().cloned())
@@ -1175,7 +1208,7 @@ impl Buffer {
             completion_triggers_timestamp: Lamport::MIN,
             deferred_ops: OperationQueue::new(),
             has_conflict: false,
-            changed_buffer_sets: Default::default(),
+            change_bits: Default::default(),
             modeline: None,
             _subscriptions: Vec::new(),
             resolved_settings: None,
@@ -1243,6 +1276,65 @@ impl Buffer {
                 modeline,
                 resolved_settings: None,
             }
+        }
+    }
+
+    pub fn build_empty_snapshot(cx: &mut App) -> BufferSnapshot {
+        let entity_id = cx.reserve_entity::<Self>().entity_id();
+        let buffer_id = entity_id.as_non_zero_u64().into();
+        let text = TextBuffer::new_normalized(
+            ReplicaId::LOCAL,
+            buffer_id,
+            Default::default(),
+            Rope::new(),
+        );
+        let text = text.into_snapshot();
+        let syntax = SyntaxMap::new(&text).snapshot();
+        let tree_sitter_data = TreeSitterData::new(&text);
+        BufferSnapshot {
+            text,
+            syntax,
+            tree_sitter_data: Arc::new(tree_sitter_data),
+            file: None,
+            diagnostics: Default::default(),
+            remote_selections: Default::default(),
+            language: None,
+            non_text_state_update_count: 0,
+            capability: Capability::ReadOnly,
+            modeline: None,
+            resolved_settings: None,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn build_snapshot_sync(
+        text: Rope,
+        language: Option<Arc<Language>>,
+        language_registry: Option<Arc<LanguageRegistry>>,
+        cx: &mut App,
+    ) -> BufferSnapshot {
+        let entity_id = cx.reserve_entity::<Self>().entity_id();
+        let buffer_id = entity_id.as_non_zero_u64().into();
+        let text =
+            TextBuffer::new_normalized(ReplicaId::LOCAL, buffer_id, Default::default(), text)
+                .into_snapshot();
+        let mut syntax = SyntaxMap::new(&text).snapshot();
+        if let Some(language) = language.clone() {
+            syntax.reparse(&text, None, language_registry, language);
+        }
+        let tree_sitter_data = TreeSitterData::new(&text);
+        BufferSnapshot {
+            text,
+            syntax,
+            tree_sitter_data: Arc::new(tree_sitter_data),
+            file: None,
+            diagnostics: Default::default(),
+            remote_selections: Default::default(),
+            language,
+            non_text_state_update_count: 0,
+            capability: Capability::ReadOnly,
+            modeline: None,
+            resolved_settings: None,
         }
     }
 
@@ -1379,7 +1471,7 @@ impl Buffer {
             if is_included {
                 edits.push((
                     edit.old.clone(),
-                    self.text_for_range(edit.new).collect::<String>(),
+                    self.text_for_range(edit.new.clone()).collect::<String>(),
                 ));
             }
         }
@@ -1568,7 +1660,6 @@ impl Buffer {
     pub fn set_capability(&mut self, capability: Capability, cx: &mut Context<Self>) {
         if self.capability != capability {
             self.capability = capability;
-            self.was_changed();
             cx.emit(BufferEvent::CapabilityChanged)
         }
     }
@@ -1710,7 +1801,6 @@ impl Buffer {
             .set((self.saved_version.clone(), false));
         self.text.set_line_ending(line_ending);
         self.saved_mtime = mtime;
-        self.was_changed();
         cx.emit(BufferEvent::Reloaded);
         cx.notify();
     }
@@ -2474,7 +2564,6 @@ impl Buffer {
     /// Marks the buffer as having a conflict regardless of current buffer state.
     pub fn set_conflict(&mut self) {
         self.has_conflict = true;
-        self.was_changed();
     }
 
     /// Checks if the buffer and its file have both changed since the buffer
@@ -2504,27 +2593,26 @@ impl Buffer {
         self.text.subscribe()
     }
 
-    /// Registers a set that receives this buffer's id whenever the buffer changes.
+    /// Adds a bit to the list of bits that are set when the buffer's text changes.
     ///
     /// This allows downstream code to check if the buffer's text has changed without
     /// waiting for an effect cycle, which would be required if using eents.
-    pub fn record_changes(&mut self, changed_buffers: rc::Weak<RefCell<HashSet<BufferId>>>) {
+    pub fn record_changes(&mut self, bit: rc::Weak<Cell<bool>>) {
         if let Err(ix) = self
-            .changed_buffer_sets
-            .binary_search_by_key(&rc::Weak::as_ptr(&changed_buffers), rc::Weak::as_ptr)
+            .change_bits
+            .binary_search_by_key(&rc::Weak::as_ptr(&bit), rc::Weak::as_ptr)
         {
-            self.changed_buffer_sets.insert(ix, changed_buffers);
+            self.change_bits.insert(ix, bit);
         }
     }
 
-    /// Inserts this buffer's id into every set registered with [`Buffer::record_changes`].
+    /// Set the change bit for all "listeners".
     fn was_changed(&mut self) {
-        let buffer_id = self.remote_id();
-        self.changed_buffer_sets.retain(|changed_buffers| {
-            changed_buffers
+        self.change_bits.retain(|change_bit| {
+            change_bit
                 .upgrade()
-                .inspect(|changed_buffers| {
-                    changed_buffers.borrow_mut().insert(buffer_id);
+                .inspect(|bit| {
+                    _ = bit.replace(true);
                 })
                 .is_some()
         });
@@ -2744,7 +2832,6 @@ impl Buffer {
             },
         );
         self.non_text_state_update_count += 1;
-        self.was_changed();
         cx.notify();
     }
 
@@ -3186,6 +3273,10 @@ impl Buffer {
         self.deferred_ops.insert(deferred_ops);
     }
 
+    pub fn has_deferred_ops(&self) -> bool {
+        !self.deferred_ops.is_empty() || self.text.has_deferred_ops()
+    }
+
     fn can_apply_op(&self, operation: &Operation) -> bool {
         match operation {
             Operation::Buffer(_) => {
@@ -3601,9 +3692,11 @@ impl Buffer {
         let old_version = self.version.clone();
 
         let ops = self.text.randomly_undo_redo(rng);
-        for op in ops {
-            self.send_operation(Operation::Buffer(op), true, cx);
-            self.did_edit(&old_version, was_dirty, BufferEditSource::User, cx);
+        if !ops.is_empty() {
+            for op in ops {
+                self.send_operation(Operation::Buffer(op), true, cx);
+                self.did_edit(&old_version, was_dirty, BufferEditSource::User, cx);
+            }
         }
     }
 }
@@ -4074,12 +4167,17 @@ impl BufferSnapshot {
 
     #[ztracing::instrument(skip_all)]
     fn get_highlights(&self, range: Range<usize>) -> (SyntaxMapCaptures<'_>, Vec<HighlightMap>) {
-        let captures = self.syntax.captures(range, &self.text, |grammar| {
-            grammar
-                .highlights_config
-                .as_ref()
-                .map(|config| &config.query)
-        });
+        let captures = self.syntax.captures_with_timeout(
+            range,
+            &self.text,
+            |grammar| {
+                grammar
+                    .highlights_config
+                    .as_ref()
+                    .map(|config| &config.query)
+            },
+            FOREGROUND_QUERY_TIMEOUT,
+        );
         let highlight_maps = captures
             .grammars()
             .iter()
@@ -4139,6 +4237,7 @@ impl BufferSnapshot {
         if range.is_empty() {
             return Some(Vec::new());
         }
+        let skipped_ranges = self.long_line_highlight_skips(range.clone());
         let mut runs = Vec::<HighlightRun>::new();
         for chunk in self
             .tree_sitter_data
@@ -4169,27 +4268,51 @@ impl BufferSnapshot {
                 if run_range.start >= range.end {
                     break;
                 }
-                match runs.last_mut() {
-                    Some((last_range, last_highlight_id))
-                        if last_highlight_id == highlight_id
-                            && last_range.end == run_range.start =>
-                    {
-                        last_range.end = run_range.end;
+                let mut fragments = vec![run_range.clone()];
+                for skipped in &skipped_ranges {
+                    fragments = fragments
+                        .into_iter()
+                        .flat_map(|fragment| subtract_range(fragment, skipped))
+                        .collect();
+                    if fragments.is_empty() {
+                        break;
                     }
-                    _ => runs.push((run_range.clone(), *highlight_id)),
+                }
+                for fragment in fragments {
+                    match runs.last_mut() {
+                        Some((last_range, last_highlight_id))
+                            if last_highlight_id == highlight_id
+                                && last_range.end == fragment.start =>
+                        {
+                            last_range.end = fragment.end;
+                        }
+                        _ => runs.push((fragment, *highlight_id)),
+                    }
                 }
             }
         }
         Some(runs)
     }
 
+    fn long_line_highlight_skips(&self, range: Range<usize>) -> Vec<Range<usize>> {
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let start_point = self.text.offset_to_point(range.start);
+        let end_point = self.text.offset_to_point(range.end);
+        let mut skips = Vec::new();
+        for row in start_point.row..=end_point.row {
+            let line_len = self.text.line_len(row) as usize;
+            if line_len >= MAX_HIGHLIGHTED_LINE_LEN {
+                let start = self.text.point_to_offset(Point::new(row, 0));
+                skips.push(start..start + line_len);
+            }
+        }
+        skips
+    }
+
     fn compute_chunk_highlights(&self, range: Range<usize>) -> ResolvedHighlights {
-        let captures = self.syntax.captures(range.clone(), &self.text, |grammar| {
-            grammar
-                .highlights_config
-                .as_ref()
-                .map(|config| &config.query)
-        });
+        let (captures, _) = self.get_highlights(range.clone());
         let sources = captures
             .grammars()
             .iter()
@@ -4218,6 +4341,21 @@ impl BufferSnapshot {
             sources,
             runs: runs.into(),
         }
+    }
+
+    pub fn highlighted_text_for_range<T: ToOffset>(
+        &self,
+        range: Range<T>,
+        override_style: Option<HighlightStyle>,
+        syntax_theme: &SyntaxTheme,
+    ) -> HighlightedText {
+        HighlightedText::from_buffer_range(
+            range,
+            &self.text,
+            &self.syntax,
+            override_style,
+            syntax_theme,
+        )
     }
 
     /// Invokes the given callback for each line of text in the given range of the buffer.
@@ -4653,6 +4791,36 @@ impl BufferSnapshot {
         result
     }
 
+    /// Returns the root syntax node within the given row
+    pub fn syntax_root_ancestor(&self, position: Anchor) -> Option<tree_sitter::Node<'_>> {
+        let start_offset = position.to_offset(self);
+
+        let row = self.summary_for_anchor::<text::PointUtf16>(&position).row as usize;
+
+        let layer = self
+            .syntax
+            .layers_for_range(start_offset..start_offset, &self.text, true)
+            .next()?;
+
+        let mut cursor = layer.node().walk();
+
+        // Descend to the first leaf that touches the start of the range.
+        while cursor.goto_first_child_for_byte(start_offset).is_some() {
+            if cursor.node().end_byte() == start_offset {
+                cursor.goto_next_sibling();
+            }
+        }
+
+        // Ascend to the root node within the same row.
+        while cursor.goto_parent() {
+            if cursor.node().start_position().row != row {
+                break;
+            }
+        }
+
+        Some(cursor.node())
+    }
+
     /// Returns the outline for the buffer.
     ///
     /// This method allows passing an optional [`SyntaxTheme`] to
@@ -5006,6 +5174,14 @@ impl BufferSnapshot {
         })
     }
 
+    pub fn function_body_fold_ranges<T: ToOffset>(
+        &self,
+        within: Range<T>,
+    ) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.text_object_ranges(within, TreeSitterOptions::default())
+            .filter_map(|(range, obj)| (obj == TextObject::InsideFunction).then_some(range))
+    }
+
     /// For each grammar in the language, runs the provided
     /// [`tree_sitter::Query`] against the given range.
     pub fn matches(
@@ -5233,6 +5409,7 @@ impl BufferSnapshot {
     }
 
     /// Returns selections for remote peers intersecting the given range.
+    #[allow(clippy::type_complexity)]
     pub fn selections_in_range(
         &self,
         range: Range<Anchor>,
@@ -5245,7 +5422,12 @@ impl BufferSnapshot {
             impl Iterator<Item = &Selection<Anchor>> + '_,
         ),
     > + '_ {
-        self.selection_sets(include_local)
+        self.remote_selections
+            .iter()
+            .filter(move |(replica_id, set)| {
+                (include_local || **replica_id != self.text.replica_id())
+                    && !set.selections.is_empty()
+            })
             .map(move |(replica_id, set)| {
                 let start_ix = match set.selections.binary_search_by(|probe| {
                     probe.end.cmp(&range.start, self).then(Ordering::Greater)
@@ -5264,23 +5446,6 @@ impl BufferSnapshot {
                     set.cursor_shape,
                     set.selections[start_ix..end_ix].iter(),
                 )
-            })
-    }
-
-    /// Returns if another replica, such as a collaborator or the agent, has selections in this buffer.
-    pub fn has_remote_selections(&self) -> bool {
-        self.selection_sets(false).next().is_some()
-    }
-
-    fn selection_sets(
-        &self,
-        include_local: bool,
-    ) -> impl Iterator<Item = (&ReplicaId, &SelectionSet)> + '_ {
-        self.remote_selections
-            .iter()
-            .filter(move |(replica_id, set)| {
-                (include_local || **replica_id != self.text.replica_id())
-                    && !set.selections.is_empty()
             })
     }
 
@@ -5652,6 +5817,7 @@ impl<'a> BufferChunks<'a> {
                     "Attempted to seek on a language-aware buffer iterator without associated buffer snapshot"
                 );
             }
+            self.initialize_diagnostic_endpoints();
         } else if let Some(highlights) = self.highlights.as_mut() {
             if old_range.start <= self.range.start && old_range.end >= self.range.end {
                 // Reuse existing highlights stack, as the new range is a subrange of the old one.
@@ -5688,8 +5854,8 @@ impl<'a> BufferChunks<'a> {
             }
 
             highlights.captures.set_byte_range(self.range.clone());
+            self.initialize_diagnostic_endpoints();
         }
-        self.initialize_diagnostic_endpoints();
     }
 
     fn initialize_diagnostic_endpoints(&mut self) {
@@ -5720,7 +5886,6 @@ impl<'a> BufferChunks<'a> {
             self.error_depth = 0;
             self.warning_depth = 0;
             self.information_depth = 0;
-            self.unnecessary_depth = 0;
         }
     }
 

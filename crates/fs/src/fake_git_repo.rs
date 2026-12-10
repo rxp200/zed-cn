@@ -12,11 +12,12 @@ use git::{
     Oid, RunHook,
     blame::Blame,
     repository::{
-        AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOptions,
-        CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE,
-        GitAccess, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-        RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
-        original_repo_path_from_common_dir,
+        AUTHOR_SEARCH_QUERY_PREFIX, AskPassDelegate, Branch, CommitData, CommitDataReader,
+        CommitDetails, CommitOptions, CommitSummary, CreateWorktreeTarget, FetchOptions,
+        FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE, GitRepository, GitRepositoryCheckpoint,
+        InitialGraphCommitData, LogOrder, LogSource, OperationCancellation, OutgoingCommits,
+        PushOptions, RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree,
+        commit_hash_search_query,
     },
     stash::GitStash,
     status::{
@@ -59,6 +60,7 @@ pub enum FakeCommitDataEntry {
 #[derive(Debug, Clone)]
 pub struct FakeGitRepositoryState {
     pub commit_history: Vec<FakeCommitSnapshot>,
+    pub event_emitter: async_channel::Sender<PathBuf>,
     pub unmerged_paths: HashMap<RepoPath, UnmergedStatus>,
     pub head_contents: HashMap<RepoPath, Vec<u8>>,
     pub index_contents: HashMap<RepoPath, Vec<u8>>,
@@ -68,14 +70,12 @@ pub struct FakeGitRepositoryState {
     pub blames: HashMap<RepoPath, Blame>,
     pub blames_at_revision: HashMap<(RepoPath, Oid), Blame>,
     pub current_branch_name: Option<String>,
-    pub default_branch_ref: Option<String>,
     pub branches: HashSet<String>,
-    pub branch_upstreams: HashMap<String, git::repository::Upstream>,
     /// List of remotes, keys are names and values are URLs
     pub remotes: HashMap<String, String>,
     pub simulated_index_write_error_message: Option<String>,
+    pub simulated_create_worktree_error: Option<String>,
     pub simulated_graph_error: Option<String>,
-    pub access: GitAccess,
     /// Revisions that fail any `load_revisions` call that includes them.
     pub simulated_unreadable_revisions: HashSet<String>,
     /// The revisions passed to each `load_revisions` call.
@@ -84,16 +84,17 @@ pub struct FakeGitRepositoryState {
     pub worktrees_requiring_force_delete: HashSet<PathBuf>,
     pub refs: HashMap<String, String>,
     pub graph_commits: Vec<Arc<InitialGraphCommitData>>,
+    pub outgoing_commits: Vec<CommitSummary>,
     pub commit_data: HashMap<Oid, FakeCommitDataEntry>,
     pub stash_entries: GitStash,
-    pub fetches: Arc<Mutex<Vec<FetchOptions>>>,
     pub commit_template: Option<GitCommitTemplate>,
     pub blob_read_gate: Option<FakeBlobReadGate>,
 }
 
 impl FakeGitRepositoryState {
-    pub fn new() -> Self {
+    pub fn new(event_emitter: async_channel::Sender<PathBuf>) -> Self {
         FakeGitRepositoryState {
+            event_emitter,
             blob_read_gate: None,
             head_contents: Default::default(),
             index_contents: Default::default(),
@@ -101,12 +102,10 @@ impl FakeGitRepositoryState {
             blames: Default::default(),
             blames_at_revision: Default::default(),
             current_branch_name: Default::default(),
-            default_branch_ref: Some("refs/remotes/origin/main".into()),
             branches: Default::default(),
-            branch_upstreams: Default::default(),
             simulated_index_write_error_message: Default::default(),
+            simulated_create_worktree_error: Default::default(),
             simulated_graph_error: None,
-            access: GitAccess::Yes,
             simulated_unreadable_revisions: HashSet::default(),
             load_revisions_calls: Vec::new(),
             branches_requiring_force_delete: Default::default(),
@@ -116,10 +115,10 @@ impl FakeGitRepositoryState {
             oids: Default::default(),
             remotes: HashMap::default(),
             graph_commits: Vec::new(),
+            outgoing_commits: Vec::new(),
             commit_data: Default::default(),
             commit_history: Vec::new(),
             stash_entries: Default::default(),
-            fetches: Arc::default(),
             commit_template: None,
         }
     }
@@ -692,10 +691,6 @@ impl GitRepository for FakeGitRepository {
         self.with_state_async(false, |state| Ok(state.stash_entries.clone()))
     }
 
-    fn check_access(&self) -> BoxFuture<'_, Result<GitAccess>> {
-        self.with_state_async(false, |state| Ok(state.access))
-    }
-
     fn branches(&self) -> BoxFuture<'_, Result<git::repository::BranchesScanResult>> {
         self.with_state_async(false, move |state| {
             let current_branch = &state.current_branch_name;
@@ -714,21 +709,26 @@ impl GitRepository for FakeGitRepository {
                         is_head: Some(branch_name) == current_branch.as_ref(),
                         ref_name,
                         most_recent_commit: None,
-                        upstream: state.branch_upstreams.get(branch_name).cloned(),
+                        upstream: None,
                     }
                 })
                 .collect::<Vec<_>>();
             // compute snapshot expects these to be sorted by ref_name
             // because that's what git itself does
             branches.sort_by(|a, b| a.ref_name.cmp(&b.ref_name));
-            Ok(git::repository::BranchesScanResult {
-                branches,
-                error: None,
-                remote_default_branch: state
-                    .default_branch_ref
-                    .as_deref()
-                    .and_then(|branch| branch.strip_prefix("refs/remotes/"))
-                    .map(SharedString::from),
+            Ok(branches.into())
+        })
+    }
+
+    fn outgoing_commits(
+        &self,
+        _upstream_ref: Option<SharedString>,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<OutgoingCommits>> {
+        self.with_state_async(false, move |state| {
+            Ok(OutgoingCommits {
+                commits: state.outgoing_commits.iter().take(limit).cloned().collect(),
+                truncated: state.outgoing_commits.len() > limit,
             })
         })
     }
@@ -737,17 +737,15 @@ impl GitRepository for FakeGitRepository {
         let fs = self.fs.clone();
         let common_dir_path = self.common_dir_path.clone();
         let executor = self.executor.clone();
-        let main_worktree_path =
-            original_repo_path_from_common_dir(&self.common_dir_path).or_else(|| {
-                (self.repository_dir_path == self.common_dir_path)
-                    .then(|| self.dot_git_path.parent().map(PathBuf::from))
-                    .flatten()
-            });
 
         async move {
             executor.simulate_random_delay().await;
 
             let (main_worktree, refs) = fs.with_git_state(&common_dir_path, false, |state| {
+                let work_dir = common_dir_path
+                    .parent()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| common_dir_path.clone());
                 let head_sha = state
                     .refs
                     .get("HEAD")
@@ -758,17 +756,17 @@ impl GitRepository for FakeGitRepository {
                     .as_ref()
                     .map(|name| format!("refs/heads/{name}"))
                     .unwrap_or_else(|| "refs/heads/main".to_string());
-                let main_worktree = main_worktree_path.map(|path| Worktree {
-                    path,
+                let main_wt = Worktree {
+                    path: work_dir,
                     ref_name: Some(branch_ref.into()),
                     sha: head_sha.into(),
                     is_main: true,
                     is_bare: false,
-                });
-                (main_worktree, state.refs.clone())
+                };
+                (main_wt, state.refs.clone())
             })?;
 
-            let mut all = main_worktree.into_iter().collect::<Vec<_>>();
+            let mut all = vec![main_worktree];
 
             let worktrees_dir = common_dir_path.join("worktrees");
             if let Ok(mut entries) = fs.read_dir(&worktrees_dir).await {
@@ -862,6 +860,10 @@ impl GitRepository for FakeGitRepository {
             fs.with_git_state(&dot_git_path, false, {
                 let branch_name = branch_name.clone();
                 move |state| {
+                    if let Some(message) = &state.simulated_create_worktree_error {
+                        anyhow::bail!("{message}");
+                    }
+
                     match (create_branch_ref, branch_name.as_ref()) {
                         (true, Some(branch_name)) => {
                             if state.branches.contains(branch_name) {
@@ -1333,6 +1335,7 @@ impl GitRepository for FakeGitRepository {
         _options: Option<PushOptions>,
         _askpass: AskPassDelegate,
         _env: Arc<HashMap<String, String>>,
+        _cancellation: OperationCancellation,
         _cx: AsyncApp,
     ) -> BoxFuture<'_, Result<git::repository::RemoteCommandOutput>> {
         unimplemented!()
@@ -1345,6 +1348,7 @@ impl GitRepository for FakeGitRepository {
         _rebase: bool,
         _askpass: AskPassDelegate,
         _env: Arc<HashMap<String, String>>,
+        _cancellation: OperationCancellation,
         _cx: AsyncApp,
     ) -> BoxFuture<'_, Result<git::repository::RemoteCommandOutput>> {
         unimplemented!()
@@ -1352,18 +1356,13 @@ impl GitRepository for FakeGitRepository {
 
     fn fetch(
         &self,
-        fetch_options: FetchOptions,
-        _askpass: Option<AskPassDelegate>,
+        _fetch_options: FetchOptions,
+        _askpass: AskPassDelegate,
         _env: Arc<HashMap<String, String>>,
+        _cancellation: OperationCancellation,
         _cx: AsyncApp,
     ) -> BoxFuture<'_, Result<git::repository::RemoteCommandOutput>> {
-        self.with_state_async(true, move |state| {
-            state.fetches.lock().push(fetch_options);
-            Ok(git::repository::RemoteCommandOutput {
-                stdout: String::new(),
-                stderr: String::new(),
-            })
-        })
+        unimplemented!()
     }
 
     fn get_all_remotes(&self) -> BoxFuture<'_, Result<Vec<Remote>>> {
@@ -1516,6 +1515,38 @@ impl GitRepository for FakeGitRepository {
         .boxed()
     }
 
+    fn checkpoint(&self) -> BoxFuture<'static, Result<GitRepositoryCheckpoint>> {
+        let executor = self.executor.clone();
+        let fs = self.fs.clone();
+        let checkpoints = self.checkpoints.clone();
+        let repository_dir_path = self.repository_dir_path.parent().unwrap().to_path_buf();
+        async move {
+            executor.simulate_random_delay().await;
+            let oid = git::Oid::random(&mut *executor.rng().lock());
+            let entry = fs.entry(&repository_dir_path)?;
+            checkpoints.lock().insert(oid, entry);
+            Ok(GitRepositoryCheckpoint { commit_sha: oid })
+        }
+        .boxed()
+    }
+
+    fn restore_checkpoint(&self, checkpoint: GitRepositoryCheckpoint) -> BoxFuture<'_, Result<()>> {
+        let executor = self.executor.clone();
+        let fs = self.fs.clone();
+        let checkpoints = self.checkpoints.clone();
+        let repository_dir_path = self.repository_dir_path.parent().unwrap().to_path_buf();
+        async move {
+            executor.simulate_random_delay().await;
+            let checkpoints = checkpoints.lock();
+            let entry = checkpoints
+                .get(&checkpoint.commit_sha)
+                .context(format!("invalid checkpoint: {}", checkpoint.commit_sha))?;
+            fs.insert_entry(&repository_dir_path, entry.clone())?;
+            Ok(())
+        }
+        .boxed()
+    }
+
     fn create_archive_checkpoint(&self) -> BoxFuture<'_, Result<(String, String)>> {
         let executor = self.executor.clone();
         let fs = self.fs.clone();
@@ -1540,21 +1571,119 @@ impl GitRepository for FakeGitRepository {
         _staged_sha: String,
         unstaged_sha: String,
     ) -> BoxFuture<'_, Result<()>> {
+        match unstaged_sha.parse() {
+            Ok(commit_sha) => self.restore_checkpoint(GitRepositoryCheckpoint { commit_sha }),
+            Err(error) => async move {
+                Err(anyhow::anyhow!(error).context("failed to parse unstaged SHA as Oid"))
+            }
+            .boxed(),
+        }
+    }
+
+    fn compare_checkpoints(
+        &self,
+        left: GitRepositoryCheckpoint,
+        right: GitRepositoryCheckpoint,
+    ) -> BoxFuture<'_, Result<bool>> {
         let executor = self.executor.clone();
-        let fs = self.fs.clone();
         let checkpoints = self.checkpoints.clone();
-        let repository_dir_path = self.repository_dir_path.parent().unwrap().to_path_buf();
         async move {
-            let commit_sha: Oid = unstaged_sha
-                .parse()
-                .context("failed to parse unstaged SHA as Oid")?;
             executor.simulate_random_delay().await;
             let checkpoints = checkpoints.lock();
-            let entry = checkpoints
-                .get(&commit_sha)
-                .context(format!("invalid checkpoint: {commit_sha}"))?;
-            fs.insert_entry(&repository_dir_path, entry.clone())?;
-            Ok(())
+            let left = checkpoints
+                .get(&left.commit_sha)
+                .context(format!("invalid left checkpoint: {}", left.commit_sha))?;
+            let right = checkpoints
+                .get(&right.commit_sha)
+                .context(format!("invalid right checkpoint: {}", right.commit_sha))?;
+
+            Ok(left == right)
+        }
+        .boxed()
+    }
+
+    fn diff_checkpoints(
+        &self,
+        base_checkpoint: GitRepositoryCheckpoint,
+        target_checkpoint: GitRepositoryCheckpoint,
+    ) -> BoxFuture<'_, Result<String>> {
+        let executor = self.executor.clone();
+        let checkpoints = self.checkpoints.clone();
+        async move {
+            executor.simulate_random_delay().await;
+            let checkpoints = checkpoints.lock();
+            let base = checkpoints
+                .get(&base_checkpoint.commit_sha)
+                .context(format!(
+                    "invalid base checkpoint: {}",
+                    base_checkpoint.commit_sha
+                ))?;
+            let target = checkpoints
+                .get(&target_checkpoint.commit_sha)
+                .context(format!(
+                    "invalid target checkpoint: {}",
+                    target_checkpoint.commit_sha
+                ))?;
+
+            fn collect_files(
+                entry: &FakeFsEntry,
+                prefix: String,
+                out: &mut std::collections::BTreeMap<String, String>,
+            ) {
+                match entry {
+                    FakeFsEntry::File { content, .. } => {
+                        out.insert(prefix, String::from_utf8_lossy(content).into_owned());
+                    }
+                    FakeFsEntry::Dir { entries, .. } => {
+                        for (name, child) in entries {
+                            let path = if prefix.is_empty() {
+                                name.clone()
+                            } else {
+                                format!("{prefix}/{name}")
+                            };
+                            collect_files(child, path, out);
+                        }
+                    }
+                    FakeFsEntry::Symlink { .. } => {}
+                }
+            }
+
+            let mut base_files = std::collections::BTreeMap::new();
+            let mut target_files = std::collections::BTreeMap::new();
+            collect_files(base, String::new(), &mut base_files);
+            collect_files(target, String::new(), &mut target_files);
+
+            let all_paths: std::collections::BTreeSet<&String> =
+                base_files.keys().chain(target_files.keys()).collect();
+
+            let mut diff = String::new();
+            for path in all_paths {
+                match (base_files.get(path), target_files.get(path)) {
+                    (Some(base_content), Some(target_content))
+                        if base_content != target_content =>
+                    {
+                        diff.push_str(&format!("diff --git a/{path} b/{path}\n"));
+                        diff.push_str(&format!("--- a/{path}\n"));
+                        diff.push_str(&format!("+++ b/{path}\n"));
+                        for line in base_content.lines() {
+                            diff.push_str(&format!("-{line}\n"));
+                        }
+                        for line in target_content.lines() {
+                            diff.push_str(&format!("+{line}\n"));
+                        }
+                    }
+                    (Some(_), None) => {
+                        diff.push_str(&format!("diff --git a/{path} /dev/null\n"));
+                        diff.push_str("deleted file\n");
+                    }
+                    (None, Some(_)) => {
+                        diff.push_str(&format!("diff --git /dev/null b/{path}\n"));
+                        diff.push_str("new file\n");
+                    }
+                    _ => {}
+                }
+            }
+            Ok(diff)
         }
         .boxed()
     }
@@ -1563,20 +1692,14 @@ impl GitRepository for FakeGitRepository {
         &self,
         include_remote_name: bool,
     ) -> BoxFuture<'_, Result<Option<SharedString>>> {
-        self.with_state_async(false, move |state| {
-            Ok(state.default_branch_ref.as_ref().map(|branch| {
-                let name = if let Some(name) = branch.strip_prefix("refs/remotes/") {
-                    if include_remote_name {
-                        name
-                    } else {
-                        name.split_once('/').map_or(name, |(_, name)| name)
-                    }
-                } else {
-                    branch.trim_prefix("refs/heads/")
-                };
-                name.to_owned().into()
+        async move {
+            Ok(Some(if include_remote_name {
+                "origin/main".into()
+            } else {
+                "main".into()
             }))
-        })
+        }
+        .boxed()
     }
 
     fn create_remote(&self, name: String, url: String) -> BoxFuture<'_, Result<()>> {
@@ -1634,12 +1757,19 @@ impl GitRepository for FakeGitRepository {
         request_tx: Sender<Oid>,
     ) -> BoxFuture<'_, Result<()>> {
         async move {
-            let hash_query = commit_hash_search_query(search_args.query.as_str())
-                .map(|query| query.to_ascii_lowercase());
-            let message_query = if search_args.case_sensitive {
-                search_args.query.to_string()
+            let author_query = search_args.query.strip_prefix(AUTHOR_SEARCH_QUERY_PREFIX);
+            let hash_query = author_query
+                .is_none()
+                .then(|| {
+                    commit_hash_search_query(search_args.query.as_str())
+                        .map(|query| query.to_ascii_lowercase())
+                })
+                .flatten();
+            let normalized_query = author_query.unwrap_or(search_args.query.as_str());
+            let normalized_query = if search_args.case_sensitive {
+                normalized_query.to_string()
             } else {
-                search_args.query.to_lowercase()
+                normalized_query.to_lowercase()
             };
 
             let matching_shas = self.fs.with_git_state(&self.dot_git_path, false, |state| {
@@ -1657,12 +1787,27 @@ impl GitRepository for FakeGitRepository {
                                 .starts_with(hash_query)
                                 .then_some(*sha);
                         }
+                        if author_query.is_some() {
+                            let author_name = if search_args.case_sensitive {
+                                commit_data.author_name.to_string()
+                            } else {
+                                commit_data.author_name.to_lowercase()
+                            };
+                            let author_email = if search_args.case_sensitive {
+                                commit_data.author_email.to_string()
+                            } else {
+                                commit_data.author_email.to_lowercase()
+                            };
+                            return (author_name.contains(&normalized_query)
+                                || author_email.contains(&normalized_query))
+                            .then_some(*sha);
+                        }
                         let message = if search_args.case_sensitive {
                             commit_data.message.to_string()
                         } else {
                             commit_data.message.to_lowercase()
                         };
-                        message.contains(&message_query).then_some(*sha)
+                        message.contains(&normalized_query).then_some(*sha)
                     })
                     .collect::<Vec<_>>()
             })?;

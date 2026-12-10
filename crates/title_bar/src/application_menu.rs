@@ -9,7 +9,7 @@ use serde::Deserialize;
 use smallvec::SmallVec;
 use ui::{ContextMenu, PopoverMenu, PopoverMenuHandle, Tooltip, prelude::*};
 
-use platform_title_bar::TitleBarSettings;
+use crate::title_bar_settings::TitleBarSettings;
 
 actions!(
     app_menu,
@@ -197,7 +197,7 @@ impl ApplicationMenu {
                         .icon_size(IconSize::Small)
                         .tab_index(0isize)
                         .aria_label("Application menu"),
-                        Tooltip::text("Open Application Menu"),
+                        Tooltip::text(i18n::t!("bf063480b60bb64b")),
                     )
                     .with_handle(handle),
             )

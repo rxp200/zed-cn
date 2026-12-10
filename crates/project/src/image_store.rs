@@ -9,7 +9,7 @@ use gpui::{
     App, Asset, AssetLogger, AsyncApp, Context, Entity, EventEmitter, ImageCacheError, ImageSource,
     Img, RenderImage, Subscription, Task, WeakEntity, prelude::*,
 };
-pub use image::ImageFormat as RasterImageFormat;
+pub use image::ImageFormat;
 use image::{ExtendedColorType, GenericImageView, ImageReader};
 use language::{DiskState, File};
 use rpc::{AnyProtoClient, ErrorExt as _, TypedEnvelope, proto};
@@ -56,12 +56,6 @@ pub enum ImageStoreEvent {
 }
 
 impl EventEmitter<ImageStoreEvent> for ImageStore {}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImageFormat {
-    Raster(RasterImageFormat),
-    Svg,
-}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ImageMetadata {
@@ -154,22 +148,34 @@ pub fn project_image_source(project: WeakEntity<Project>, path: ProjectPath) -> 
     })
 }
 
+/// Starts loading a project image without going through GPUI's global asset
+/// cache.
+///
+/// The global asset cache is never evicted, so callers that need decoded images
+/// to be reclaimable (for example a preview that owns a bounded image cache)
+/// must load the image through this function instead of
+/// [`project_image_source`].
+pub fn load_project_image(
+    project: WeakEntity<Project>,
+    path: ProjectPath,
+    cx: &mut App,
+) -> impl Future<Output = Result<Arc<RenderImage>, ImageCacheError>> + Send + 'static {
+    ProjectImageAsset::load(ProjectImageSource { project, path }, cx)
+}
+
+/// Returns whether a project image is being held by GPUI's global asset cache.
+#[cfg(any(test, feature = "test-support"))]
+pub fn is_project_image_cached(
+    project: WeakEntity<Project>,
+    path: ProjectPath,
+    cx: &App,
+) -> bool {
+    cx.has_asset::<AssetLogger<ProjectImageAsset>>(&ProjectImageSource { project, path })
+}
+
 impl ImageItem {
     pub fn compute_metadata_from_bytes(image_bytes: &[u8]) -> Result<ImageMetadata> {
-        let image_format = match image::guess_format(image_bytes) {
-            Ok(format) => format,
-            Err(_) => {
-                let svg = usvg::Tree::from_data(image_bytes, &usvg::Options::default())?;
-                let size = svg.size().to_int_size();
-                return Ok(ImageMetadata {
-                    width: size.width(),
-                    height: size.height(),
-                    file_size: image_bytes.len() as u64,
-                    format: ImageFormat::Svg,
-                    colors: None,
-                });
-            }
-        };
+        let image_format = image::guess_format(image_bytes)?;
 
         let mut image_reader = ImageReader::new(std::io::Cursor::new(image_bytes));
         image_reader.set_format(image_format);
@@ -181,7 +187,7 @@ impl ImageItem {
             width,
             height,
             file_size: image_bytes.len() as u64,
-            format: ImageFormat::Raster(image_format),
+            format: image_format,
             colors: ImageColorInfo::from_color_type(image.color()),
         })
     }
@@ -289,6 +295,10 @@ impl ProjectItem for ImageItem {
         cx: &mut App,
     ) -> Option<Task<anyhow::Result<Entity<Self>>>> {
         if is_image_file(project, path, cx) {
+            log::debug!(
+                "[open-debug] ImageItem::try_open {:?}",
+                path.path.as_unix_str()
+            );
             Some(cx.spawn({
                 let path = path.clone();
                 let project = project.clone();
@@ -360,6 +370,7 @@ pub struct ImageStore {
     state: Box<dyn ImageStoreImpl>,
     opened_images: HashMap<ImageId, WeakEntity<ImageItem>>,
     worktree_store: Entity<WorktreeStore>,
+    #[allow(clippy::type_complexity)]
     loading_images_by_path: HashMap<
         ProjectPath,
         postage::watch::Receiver<Option<Result<Entity<ImageItem>, Arc<anyhow::Error>>>>,
@@ -437,8 +448,16 @@ impl ImageStore {
     ) -> Task<Result<Entity<ImageItem>>> {
         let existing_image = self.get_by_path(&project_path, cx);
         if let Some(existing_image) = existing_image {
+            log::debug!(
+                "[open-debug] reusing already-open image {:?}",
+                project_path.path.as_unix_str()
+            );
             return Task::ready(Ok(existing_image));
         }
+        log::debug!(
+            "[open-debug] ImageStore::open_image {:?}",
+            project_path.path.as_unix_str()
+        );
 
         let Some(worktree) = self
             .worktree_store
@@ -614,6 +633,11 @@ impl RemoteImageStore {
                 loading.chunks.push(chunk.data);
 
                 if loading.received_size == loading.state.content_size {
+                    log::debug!(
+                        "[open-debug] remote image {} fully received ({} bytes)",
+                        image_id,
+                        loading.received_size
+                    );
                     let loading = self.loading_remote_images_by_id.remove(&image_id).unwrap();
 
                     let mut content = Vec::with_capacity(loading.received_size as usize);
@@ -679,6 +703,11 @@ impl ImageStoreImpl for Entity<LocalImageStore> {
         });
         cx.spawn(async move |image_store, cx| {
             let LoadedBinaryFile { file, content } = load_file.await?;
+            log::debug!(
+                "[open-debug] local image loaded {:?} ({} bytes)",
+                file.path.as_unix_str(),
+                content.len()
+            );
             let image = create_gpui_image(content)?;
 
             let entity = cx.new(|cx| ImageItem {
@@ -753,6 +782,10 @@ impl ImageStoreImpl for Entity<RemoteImageStore> {
         let remote_store = self.clone();
 
         cx.spawn(async move |_image_store, cx| {
+            log::debug!(
+                "[open-debug] requesting remote image {:?}",
+                path.as_unix_str()
+            );
             let response = client
                 .request(rpc::proto::OpenImageByPath {
                     project_id,
@@ -950,16 +983,11 @@ impl LocalImageStore {
 }
 
 fn create_gpui_image(content: Vec<u8>) -> anyhow::Result<Arc<gpui::Image>> {
-    let format = match image::guess_format(&content) {
-        Ok(format) => format,
-        Err(_) => {
-            usvg::Tree::from_data(&content, &usvg::Options::default())?;
-            return Ok(Arc::new(gpui::Image::from_bytes(
-                gpui::ImageFormat::Svg,
-                content,
-            )));
-        }
-    };
+    let format = image::guess_format(&content)?;
+    log::debug!(
+        "[open-debug] create_gpui_image format={format:?} bytes={}",
+        content.len()
+    );
 
     Ok(Arc::new(gpui::Image::from_bytes(
         match format {

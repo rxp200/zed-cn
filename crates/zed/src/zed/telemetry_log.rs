@@ -361,7 +361,9 @@ impl TelemetryLogView {
             .border_b_1()
             .hover(|this| this.bg(element_background.opacity(0.5)))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if !this.expanded.remove(&event_index) {
+                if this.expanded.contains(&event_index) {
+                    this.expanded.remove(&event_index);
+                } else {
                     this.expanded.insert(event_index);
                     if let Some(filtered_idx) = this
                         .filtered_indices
@@ -537,7 +539,7 @@ impl TelemetryLogToolbarItemView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_editor = cx.new(|cx| {
             let mut editor = editor::Editor::single_line(window, cx);
-            editor.set_placeholder_text("Filter events...", window, cx);
+            editor.set_placeholder_text(i18n::t!("d7643e56a370ee86"), window, cx);
             editor
         });
 
@@ -578,7 +580,7 @@ impl Render for TelemetryLogToolbarItemView {
             .child(
                 IconButton::new("clear_events", IconName::Trash)
                     .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text("Clear Events"))
+                    .tooltip(Tooltip::text(i18n::t!("d3858f83e2c266d4")))
                     .disabled(!has_events)
                     .on_click(cx.listener(move |_this, _, _window, cx| {
                         telemetry_log_clone.update(cx, |log, cx| {
@@ -589,7 +591,7 @@ impl Render for TelemetryLogToolbarItemView {
             .child(
                 IconButton::new("open_log_file", IconName::File)
                     .icon_size(IconSize::Small)
-                    .tooltip(Tooltip::text("Open Raw Log File"))
+                    .tooltip(Tooltip::text(i18n::t!("70d57ac365ad067c")))
                     .on_click(|_, _window, cx| {
                         let path = Telemetry::log_file_path();
                         cx.open_url(&format!("file://{}", path.display()));

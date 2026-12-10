@@ -194,7 +194,7 @@ where
         return Vec::new();
     }
 
-    let mut results = segment_results.into_iter().flatten().collect::<Vec<_>>();
+    let mut results = segment_results.concat();
     rank_matches(&mut results, max_results);
     results
 }

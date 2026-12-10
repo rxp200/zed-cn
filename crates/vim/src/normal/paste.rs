@@ -207,7 +207,8 @@ impl Vim {
                 let paste_text_last_character_offsets: Vec<_> = edits
                     .iter()
                     .map(|(_, text)| {
-                        text.trim_suffix('\n')
+                        text.strip_suffix('\n')
+                            .unwrap_or(text.as_str())
                             .char_indices()
                             .next_back()
                             .map_or(0, |(offset, _)| offset)

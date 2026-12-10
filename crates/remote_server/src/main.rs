@@ -57,9 +57,9 @@ fn main() -> anyhow::Result<()> {
     } else {
         std::io::stderr()
             .write_all(if cfg!(unix) {
-                b"usage: remote <run|proxy|version|exec|tcp>\n"
+                b"usage: remote <run|proxy|version|exec>\n"
             } else {
-                b"usage: remote <run|proxy|version|tcp>\n"
+                b"usage: remote <run|proxy|version>\n"
             })
             .ok();
         std::process::exit(1);

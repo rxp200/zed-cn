@@ -9,7 +9,7 @@ license = "GPL-3.0-or-later"
 workspace = true
 
 [[bin]]
-name = "auto-update-helper"
+name = "auto_update_helper"
 path = "src/auto_update_helper.rs"
 doctest = false
 

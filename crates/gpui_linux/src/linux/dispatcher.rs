@@ -1,3 +1,5 @@
+// Modified by the Zed CN project, 2026. See MODIFICATIONS.md.
+
 use calloop::{
     EventLoop, PostAction,
     channel::{self, Sender},
@@ -37,7 +39,7 @@ impl LinuxDispatcher {
             .map(|i| {
                 let receiver: PriorityQueueReceiver<RunnableVariant> = background_receiver.clone();
                 std::thread::Builder::new()
-                    .name(format!("Worker-{i}"))
+                    .name(i18n::t!("e475eecae05a04de", i = i))
                     .spawn(move || {
                         for runnable in receiver.iter() {
                             let location = runnable.metadata().location;
@@ -218,12 +220,14 @@ use calloop::channel::Event;
 pub struct ChannelError(calloop::ping::PingError);
 
 impl std::fmt::Display for ChannelError {
+    #[cfg_attr(feature = "nightly_coverage", coverage(off))]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&self.0, f)
     }
 }
 
 impl std::error::Error for ChannelError {
+    #[cfg_attr(feature = "nightly_coverage", coverage(off))]
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&self.0)
     }

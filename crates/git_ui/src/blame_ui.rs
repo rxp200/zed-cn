@@ -1,11 +1,6 @@
 use crate::{
-    commit_tooltip::{
-        CommitAvatar, CommitTooltip, blame_entry_timestamp, commit_tag_chips,
-        shallow_boundary_notice,
-    },
-    commit_view::{
-        CommitView, CommitViewOptions, GitBlob, build_buffer, worktree_id_for_repo_path,
-    },
+    commit_tooltip::{CommitAvatar, CommitTooltip, commit_tag_chips, shallow_boundary_notice},
+    commit_view::{CommitView, GitBlob, build_buffer, worktree_id_for_repo_path},
 };
 use anyhow::Context as _;
 use editor::{BlameRenderer, Editor, GitBlame, MultiBuffer, hover_markdown_style};
@@ -39,8 +34,8 @@ const GIT_BLAME_AVATAR_SIZE: Rems = rems(1.);
 
 pub struct GitBlameRenderer;
 
-fn format_blame_text(blame_entry: &BlameEntry, style: settings::GitDateStyle, cx: &App) -> String {
-    let timestamp = blame_entry_timestamp(blame_entry, style, cx);
+fn format_blame_text(blame_entry: &BlameEntry, cx: &App) -> String {
+    let relative_timestamp = blame_entry_relative_timestamp(blame_entry);
     let author = blame_entry.author.as_deref().unwrap_or_default();
     let summary_enabled = ProjectSettings::get_global(cx)
         .git
@@ -49,15 +44,15 @@ fn format_blame_text(blame_entry: &BlameEntry, style: settings::GitDateStyle, cx
 
     match blame_entry.summary.as_ref() {
         Some(summary) if summary_enabled => {
-            format!("{author}, {timestamp} - {summary}")
+            format!("{author}, {relative_timestamp} - {summary}")
         }
-        _ => format!("{author}, {timestamp}"),
+        _ => format!("{author}, {relative_timestamp}"),
     }
 }
 
 #[derive(Default)]
 pub struct GitBlameStatus {
-    text: Option<(SharedString, SharedString)>,
+    text: Option<SharedString>,
     active_editor: Option<Entity<Editor>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -69,13 +64,7 @@ impl GitBlameStatus {
             if inline_blame.enabled && inline_blame.location == InlineBlameLocation::StatusBar {
                 editor
                     .update(cx, |editor, cx| editor.active_git_blame_entry(cx))
-                    .map(|blame_entry| {
-                        (
-                            format_blame_text(&blame_entry, inline_blame.date_style, cx).into(),
-                            format_blame_text(&blame_entry, settings::GitDateStyle::Absolute, cx)
-                                .into(),
-                        )
-                    })
+                    .map(|blame_entry| SharedString::from(format_blame_text(&blame_entry, cx)))
             } else {
                 None
             };
@@ -94,9 +83,9 @@ impl Render for GitBlameStatus {
             return div();
         }
 
-        div().when_some(self.text.clone(), |el, (text, tooltip)| {
+        div().when_some(self.text.clone(), |el, text| {
             el.child(
-                Button::new("git-blame-status", text)
+                Button::new("git-blame-status", text.clone())
                     .label_size(LabelSize::Small)
                     .start_icon(
                         Icon::new(IconName::FileGit)
@@ -113,7 +102,7 @@ impl Render for GitBlameStatus {
                             );
                         }
                     }))
-                    .tooltip(ui::Tooltip::text(tooltip)),
+                    .tooltip(ui::Tooltip::text(text)),
             )
         })
     }
@@ -148,18 +137,6 @@ impl BlameRenderer for GitBlameRenderer {
         GIT_BLAME_MAX_AUTHOR_CHARS_DISPLAYED
     }
 
-    fn max_timestamp_width(&self, cx: &App) -> usize {
-        if ProjectSettings::get_global(cx).git.blame.date_style == settings::GitDateStyle::Relative
-        {
-            return editor::MAX_RELATIVE_TIMESTAMP.len();
-        }
-        crate::git_timestamp::longest_git_dates(cx)
-            .iter()
-            .map(|date| unicode_width::UnicodeWidthStr::width(date.as_str()))
-            .max()
-            .unwrap_or_default()
-    }
-
     fn blame_entry_non_text_width(&self, window: &Window, cx: &App) -> Pixels {
         let show_avatar = ProjectSettings::get_global(cx).git.blame.show_avatar;
         let gap_count = if show_avatar { 3. } else { 2. };
@@ -187,11 +164,7 @@ impl BlameRenderer for GitBlameRenderer {
         window: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let timestamp = blame_entry_timestamp(
-            &blame_entry,
-            ProjectSettings::get_global(cx).git.blame.date_style,
-            cx,
-        );
+        let relative_timestamp = blame_entry_relative_timestamp(&blame_entry);
         let short_commit_id = blame_entry.sha.display_short();
         let author_name = blame_entry.author.as_deref().unwrap_or("<no name>");
         let name = util::truncate_and_trailoff(author_name, GIT_BLAME_MAX_AUTHOR_CHARS_DISPLAYED);
@@ -244,7 +217,7 @@ impl BlameRenderer for GitBlameRenderer {
                                 .children(avatar)
                                 .child(name),
                         )
-                        .child(timestamp)
+                        .child(relative_timestamp)
                         .hover(|style| style.bg(cx.theme().colors().element_hover))
                         .cursor_pointer()
                         .on_mouse_down(MouseButton::Right, {
@@ -277,10 +250,8 @@ impl BlameRenderer for GitBlameRenderer {
                                     blame_entry.sha.to_string(),
                                     repository.downgrade(),
                                     workspace.clone(),
-                                    CommitViewOptions {
-                                        reveal_file: RepoPath::new(&blame_entry.filename).ok(),
-                                        ..Default::default()
-                                    },
+                                    None,
+                                    None,
                                     window,
                                     cx,
                                 )
@@ -312,11 +283,7 @@ impl BlameRenderer for GitBlameRenderer {
         blame_entry: BlameEntry,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let text = format_blame_text(
-            &blame_entry,
-            ProjectSettings::get_global(cx).git.inline_blame.date_style,
-            cx,
-        );
+        let text = format_blame_text(&blame_entry, cx);
 
         Some(
             h_flex()
@@ -375,10 +342,12 @@ impl BlameRenderer for GitBlameRenderer {
             .get(..git::SHORT_SHA_LENGTH)
             .map(|sha| sha.to_string().into())
             .unwrap_or_else(|| sha.clone());
-        let absolute_timestamp = crate::git_timestamp::format_git_timestamp(
+        let local_offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+        let absolute_timestamp = time_format::format_localized_timestamp(
             commit_time,
+            OffsetDateTime::now_utc(),
+            local_offset,
             time_format::TimestampFormat::MediumAbsolute,
-            cx,
         );
         let link_color = cx.theme().colors().text_accent;
         let markdown_style = {
@@ -522,13 +491,8 @@ impl BlameRenderer for GitBlameRenderer {
                                                         commit_summary.sha.clone().into(),
                                                         repository.downgrade(),
                                                         workspace.clone(),
-                                                        CommitViewOptions {
-                                                            reveal_file: RepoPath::new(
-                                                                &blame.filename,
-                                                            )
-                                                            .ok(),
-                                                            ..Default::default()
-                                                        },
+                                                        None,
+                                                        None,
                                                         window,
                                                         cx,
                                                     );
@@ -538,7 +502,7 @@ impl BlameRenderer for GitBlameRenderer {
                                             .child(Divider::vertical())
                                             .child(
                                                 CopyButton::new("copy-blame-sha", sha.to_string())
-                                                    .tooltip_label("Copy SHA"),
+                                                    .tooltip_label(i18n::t!("bf096e515eb6a7f4")),
                                             ),
                                     ),
                             ),
@@ -560,10 +524,8 @@ impl BlameRenderer for GitBlameRenderer {
             blame_entry.sha.to_string(),
             repository.downgrade(),
             workspace,
-            CommitViewOptions {
-                reveal_file: RepoPath::new(&blame_entry.filename).ok(),
-                ..Default::default()
-            },
+            None,
+            None,
             window,
             cx,
         )
@@ -602,13 +564,13 @@ fn deploy_blame_entry_context_menu(
         let blame_previous_revision = blame_entry.previous_revision_target();
         let has_blame_targets = blame_revision.is_some() || blame_previous_revision.is_some();
         menu.on_blur_subscription(Subscription::new(|| {}))
-            .entry("Copy Commit SHA", None, move |_, cx| {
+            .entry(i18n::t!("867dbb14725075d6"), None, move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(sha.clone()));
             })
             .when_some(
                 details.and_then(|details| details.permalink.clone()),
                 |this, url| {
-                    this.entry("Open Commit Permalink", None, move |_, cx| {
+                    this.entry(i18n::t!("63e0540072e79065"), None, move |_, cx| {
                         cx.open_url(url.as_str())
                     })
                 },
@@ -617,7 +579,7 @@ fn deploy_blame_entry_context_menu(
             .when_some(blame_revision, |this, (revision, path)| {
                 let repository = repository.clone();
                 let workspace = workspace.clone();
-                this.entry("Blame Revision", None, move |window, cx| {
+                this.entry(i18n::t!("1ebbd1243d38f5c2"), None, move |window, cx| {
                     open_buffer_blame_at_revision(
                         repository.clone(),
                         workspace.clone(),
@@ -631,7 +593,7 @@ fn deploy_blame_entry_context_menu(
             .when_some(blame_previous_revision, |this, (revision, path)| {
                 let repository = repository.clone();
                 let workspace = workspace.clone();
-                this.entry("Blame Previous Revision", None, move |window, cx| {
+                this.entry(i18n::t!("3edeeb0c9b63742e"), None, move |window, cx| {
                     open_buffer_blame_at_revision(
                         repository.clone(),
                         workspace.clone(),
@@ -795,4 +757,20 @@ fn existing_blame_editor(
             let blob = (file.as_ref() as &dyn std::any::Any).downcast_ref::<GitBlob>()?;
             (blob.path == *path).then_some(editor)
         })
+}
+
+fn blame_entry_relative_timestamp(blame_entry: &BlameEntry) -> String {
+    match blame_entry.author_offset_date_time() {
+        Ok(timestamp) => {
+            let local_offset =
+                time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+            time_format::format_localized_timestamp(
+                timestamp,
+                time::OffsetDateTime::now_utc(),
+                local_offset,
+                time_format::TimestampFormat::Relative,
+            )
+        }
+        Err(_) => "Error parsing date".to_string(),
+    }
 }

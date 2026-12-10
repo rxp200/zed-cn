@@ -224,6 +224,30 @@ impl DiffMultibuffer {
         self.move_to_path(path_key, window, cx)
     }
 
+    pub(crate) fn move_to_project_path(
+        &mut self,
+        project_path: &ProjectPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(git_repo) = self.branch_diff.read(cx).repo() else {
+            return;
+        };
+        let Some(repo_path) = git_repo
+            .read(cx)
+            .project_path_to_repo_path(project_path, cx)
+        else {
+            return;
+        };
+        let status = git_repo
+            .read(cx)
+            .status_for_path(&repo_path)
+            .map(|entry| entry.status)
+            .unwrap_or(FileStatus::Untracked);
+        let path_key = project_diff_path_key(&git_repo.read(cx), &repo_path, status, cx);
+        self.move_to_path(path_key, window, cx)
+    }
+
     pub(crate) fn move_to_beginning(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor.update(cx, |editor, cx| {
             editor.rhs_editor().update(cx, |editor, cx| {
@@ -600,16 +624,11 @@ impl DiffMultibuffer {
 
     #[instrument(skip(this, cx))]
     pub(crate) async fn refresh(this: WeakEntity<Self>, cx: &mut AsyncWindowContext) -> Result<()> {
-        let (entries, list_was_loading) = this.update(cx, |this, cx| {
-            let (repo, buffers_to_load, list_was_loading) =
-                this.branch_diff.update(cx, |branch_diff, cx| {
-                    let load_buffers = branch_diff.load_buffers(cx);
-                    (
-                        branch_diff.repo().cloned(),
-                        load_buffers,
-                        branch_diff.is_awaiting_tree_diff(),
-                    )
-                });
+        let entries = this.update(cx, |this, cx| {
+            let (repo, buffers_to_load) = this.branch_diff.update(cx, |branch_diff, cx| {
+                let load_buffers = branch_diff.load_buffers(cx);
+                (branch_diff.repo().cloned(), load_buffers)
+            });
             let mut previous_paths = this
                 .multibuffer
                 .read(cx)
@@ -660,7 +679,7 @@ impl DiffMultibuffer {
             this.buffer_subscriptions
                 .retain(|repo_path, _| live_repo_paths.contains(repo_path));
 
-            (entries, list_was_loading)
+            entries
         })?;
 
         let mut buffers_to_fold = Vec::new();
@@ -709,11 +728,7 @@ impl DiffMultibuffer {
                         .update(cx, |editor, cx| editor.fold_buffers(buffers_to_fold, cx));
                 });
             }
-            // A list still loading had no files to scroll to, so the scroll
-            // waits for the refresh that brings them.
-            if !list_was_loading {
-                this.pending_scroll.take();
-            }
+            this.pending_scroll.take();
             cx.notify();
         })?;
 
@@ -896,9 +911,9 @@ impl Render for DiffMultibuffer {
             .key_context(if is_empty { "EmptyPane" } else { "GitDiff" })
             .bg(cx.theme().colors().editor_background)
             .flex()
-            .items_center()
-            .justify_center()
             .size_full()
+            .when(is_empty, |el| el.items_center().justify_center())
+            .when(!is_empty, |el| el.flex_col())
             .when(is_empty && is_loading, |el| {
                 let rems = TextSize::Large.rems(cx);
                 el.child(
@@ -929,29 +944,36 @@ impl Render for DiffMultibuffer {
                             None => el.child(
                                 h_flex()
                                     .justify_around()
-                                    .child(Label::new("Remote up to date")),
+                                    .child(Label::new(i18n::t!("6b6be6d277c7ab82"))),
                             ),
                         })
                         .child(
                             h_flex().justify_around().mt_1().child(
-                                Button::new("project-diff-close-button", "Close")
-                                    .key_binding(KeyBinding::for_action_in(
-                                        &CloseActiveItem::default(),
-                                        &keybinding_focus_handle,
-                                        cx,
-                                    ))
-                                    .on_click(move |_, window, cx| {
-                                        window.focus(&keybinding_focus_handle, cx);
-                                        window.dispatch_action(
-                                            Box::new(CloseActiveItem::default()),
-                                            cx,
-                                        );
-                                    }),
+                                Button::new(
+                                    "project-diff-close-button",
+                                    i18n::t!("3fd47edce45b3603"),
+                                )
+                                .key_binding(KeyBinding::for_action_in(
+                                    &CloseActiveItem::default(),
+                                    &keybinding_focus_handle,
+                                    cx,
+                                ))
+                                .on_click(move |_, window, cx| {
+                                    window.focus(&keybinding_focus_handle, cx);
+                                    window
+                                        .dispatch_action(Box::new(CloseActiveItem::default()), cx);
+                                }),
                             ),
                         ),
                 )
             })
-            .when(!is_empty, |el| el.child(self.editor.clone()))
+            .when(!is_empty, |el| {
+                el.child(
+                    v_flex()
+                        .size_full()
+                        .child(div().flex_1().min_h_0().child(self.editor.clone())),
+                )
+            })
     }
 }
 

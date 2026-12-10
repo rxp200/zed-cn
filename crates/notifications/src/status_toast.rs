@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui::{DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement};
+use gpui::{DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, WeakEntity};
 use ui::{Tooltip, prelude::*};
 use workspace::{ToastAction, ToastView};
 use zed_actions::toast;
@@ -12,7 +12,8 @@ pub struct StatusToast {
     action: Option<ToastAction>,
     show_dismiss: bool,
     auto_dismiss: bool,
-    this_handle: Entity<Self>,
+    dismiss_duration: std::time::Duration,
+    this_handle: WeakEntity<Self>,
     focus_handle: FocusHandle,
 }
 
@@ -32,7 +33,8 @@ impl StatusToast {
                     action: None,
                     show_dismiss: false,
                     auto_dismiss: true,
-                    this_handle: cx.entity(),
+                    dismiss_duration: std::time::Duration::from_secs(10),
+                    this_handle: cx.weak_entity(),
                     focus_handle,
                 },
                 cx,
@@ -42,6 +44,11 @@ impl StatusToast {
 
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    pub fn dismiss_after(mut self, duration: std::time::Duration) -> Self {
+        self.dismiss_duration = duration;
         self
     }
 
@@ -59,9 +66,7 @@ impl StatusToast {
         self.action = Some(ToastAction::new(
             label.into(),
             Some(Rc::new(move |window, cx| {
-                this_handle.update(cx, |_, cx| {
-                    cx.emit(DismissEvent);
-                });
+                this_handle.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
                 f(window, cx);
             })),
         ));
@@ -116,11 +121,9 @@ impl Render for StatusToast {
                         .shape(ui::IconButtonShape::Square)
                         .icon_size(IconSize::Small)
                         .icon_color(Color::Muted)
-                        .tooltip(Tooltip::text("Dismiss"))
+                        .tooltip(Tooltip::text(i18n::t!("3fd47edce45b3603")))
                         .on_click(move |_click_event, _window, cx| {
-                            handle.update(cx, |_, cx| {
-                                cx.emit(DismissEvent);
-                            });
+                            handle.update(cx, |_, cx| cx.emit(DismissEvent)).ok();
                         }),
                 )
             })
@@ -128,6 +131,10 @@ impl Render for StatusToast {
 }
 
 impl ToastView for StatusToast {
+    fn dismiss_duration(&self) -> std::time::Duration {
+        self.dismiss_duration
+    }
+
     fn action(&self) -> Option<ToastAction> {
         self.action.clone()
     }
@@ -160,7 +167,7 @@ impl Component for StatusToast {
         let text_example = StatusToast::new("Operation completed", cx, |this, _| this);
 
         let action_example = StatusToast::new("Update ready to install", cx, |this, _cx| {
-            this.action("Restart", |_, _| {})
+            this.action("重新启动", |_, _| {})
         });
 
         let dismiss_button_example =
@@ -195,7 +202,7 @@ impl Component for StatusToast {
                         .size(IconSize::Small)
                         .color(Color::Error),
                 )
-                .action("More Info", |_, _| {})
+                .action("更多信息", |_, _| {})
             },
         );
 
@@ -205,7 +212,7 @@ impl Component for StatusToast {
                     .size(IconSize::Small)
                     .color(Color::Warning),
             )
-            .action("More Info", |_, _| {})
+            .action("更多信息", |_, _| {})
         });
 
         let pr_example =
@@ -215,7 +222,7 @@ impl Component for StatusToast {
                         .size(IconSize::Small)
                         .color(Color::Muted),
                 )
-                .action("Open Pull Request", |_, cx| {
+                .action("打开拉取请求", |_, cx| {
                     cx.open_url("https://github.com/")
                 })
             });
@@ -244,8 +251,24 @@ impl Component for StatusToast {
                         single_example("Warning", div().child(warning_example).into_any_element()),
                         single_example("Create PR", div().child(pr_example).into_any_element()),
                     ],
-                ),
+                )
+                .vertical(),
             ])
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+
+    #[gpui::test]
+    fn test_status_toast_is_released(cx: &mut TestAppContext) {
+        let toast = cx.update(|cx| StatusToast::new("Toast", cx, |this, _| this));
+        let weak_toast = toast.downgrade();
+        drop(toast);
+        cx.run_until_parked();
+        assert!(weak_toast.upgrade().is_none());
     }
 }

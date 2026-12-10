@@ -1215,40 +1215,7 @@ async fn test_editing_files(cx: &mut gpui::TestAppContext) {
         panel.filename_editor.update(cx, |editor, cx| {
             editor.set_text("   ", window, cx);
         });
-    });
-    panel.update_in(cx, |panel, window, cx| {
-        let validation_state = panel
-            .state
-            .edit_state
-            .as_ref()
-            .map(|edit_state| &edit_state.validation_state);
-        assert!(
-            matches!(
-                validation_state,
-                Some(ValidationState::Error(message))
-                    if message == "File or directory name cannot be empty."
-            ),
-            "Unexpected validation state: {validation_state:?}"
-        );
         assert!(panel.confirm_edit(true, window, cx).is_none());
-        panel.filename_editor.update(cx, |editor, cx| {
-            editor.set_text(" a ", window, cx);
-        });
-    });
-    panel.update_in(cx, |panel, window, cx| {
-        let validation_state = panel
-            .state
-            .edit_state
-            .as_ref()
-            .map(|edit_state| &edit_state.validation_state);
-        assert!(
-            matches!(
-                validation_state,
-                Some(ValidationState::Warning(message))
-                    if message == "File or directory name contains leading or trailing whitespace."
-            ),
-            "Unexpected validation state: {validation_state:?}"
-        );
         panel.cancel(&menu::Cancel, window, cx);
     });
     cx.run_until_parked();
@@ -2473,6 +2440,92 @@ async fn test_paste_external_paths(cx: &mut gpui::TestAppContext) {
             "    v subdir",
             "          new_file.rs  <== selected",
         ],
+    );
+}
+
+#[gpui::test]
+async fn test_paste_clipboard_images(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        path!("/root"),
+        json!({
+            "subdir": {
+                "existing.txt": ""
+            }
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+
+    toggle_expand_dir(&panel, "root/subdir", cx);
+    let first_image_bytes = vec![1, 2, 3, 4];
+    cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        first_image_bytes.clone(),
+    )));
+    panel.update_in(cx, |panel, window, cx| {
+        assert!(panel.has_pasteable_content(cx));
+        panel.paste(&Default::default(), window, cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        fs.read_file_sync(path!("/root/subdir/image.png")).unwrap(),
+        first_image_bytes
+    );
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..50, cx),
+        &[
+            "v root",
+            "    v subdir",
+            "          existing.txt",
+            "          image.png  <== selected"
+        ],
+    );
+
+    select_path(&panel, "root/subdir/existing.txt", cx);
+    let second_image_bytes = vec![5, 6, 7, 8];
+    cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(
+        gpui::ImageFormat::Png,
+        second_image_bytes.clone(),
+    )));
+    panel.update_in(cx, |panel, window, cx| {
+        panel.paste(&Default::default(), window, cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        fs.read_file_sync(path!("/root/subdir/image_1.png"))
+            .unwrap(),
+        second_image_bytes
+    );
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..50, cx),
+        &[
+            "v root",
+            "    v subdir",
+            "          existing.txt",
+            "          image.png",
+            "          image_1.png  <== selected",
+        ],
+    );
+    let transfers = panel.update(cx, |panel, cx| {
+        project::file_transfer::store(&panel.project, cx)
+    });
+    assert!(
+        transfers.read_with(cx, |transfers, _| transfers.entries().iter().all(
+            |entry| entry.finished.is_some() && !entry.error && entry.percentage() == Some(100)
+        ))
     );
 }
 
@@ -7486,6 +7539,254 @@ async fn test_autoreveal_follows_multibuffer_selection(cx: &mut gpui::TestAppCon
         ],
         "Wrapper-level title updates must not clobber the inner editor's reveal"
     );
+}
+
+#[gpui::test]
+async fn test_reveal_abs_path_loads_unscanned_ancestors(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |settings| {
+                settings.project.worktree.file_scan_depth = Some(1);
+            });
+        });
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/root",
+        json!({
+            "a": {
+                "b": {
+                    "c": {
+                        "file.txt": "",
+                    },
+                },
+            },
+            "other": {},
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), ["/root".as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        panel
+    });
+    cx.run_until_parked();
+
+    // With file_scan_depth=1, only the top level is scanned.
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..50, cx),
+        ["v root", "    > a", "    > other"],
+        "deeper directories must not be scanned eagerly"
+    );
+
+    project.update(cx, |_, cx| {
+        cx.emit(project::Event::RevealPathInProjectPanel(PathBuf::from(
+            "/root/a/b/c",
+        )));
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    panel.update(cx, |panel, cx| {
+        let selected = panel
+            .selected_entry(cx)
+            .map(|(_, entry)| entry.path.as_unix_str().to_string());
+        assert_eq!(selected.as_deref(), Some("a/b/c"));
+    });
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..50, cx),
+        [
+            "v root",
+            "    v a",
+            "        v b",
+            "            v c  <== selected  <== marked",
+            "                  file.txt",
+            "    > other"
+        ],
+        "ancestors of the revealed path must be expanded and scanned"
+    );
+}
+
+#[gpui::test]
+async fn test_reveal_abs_path_outside_worktrees_is_ignored(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/root",
+        json!({
+            "proj": {
+                "a": {},
+            },
+            "shared": {},
+        }),
+    )
+    .await;
+    fs.insert_tree(
+        "/elsewhere",
+        json!({
+            "x": {
+                "y": {
+                    "file.txt": "",
+                },
+            },
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), ["/root/proj".as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        panel
+    });
+    cx.run_until_parked();
+
+    // A terminal that leaves the worktree (e.g. `cd ..` to the parent of the
+    // project root, to the filesystem root, or into a sibling directory) must
+    // stay a plain terminal: no new root, no scan, no selection.
+    for outside in ["/root", "/", "/elsewhere/x"] {
+        project.update(cx, |_, cx| {
+            cx.emit(project::Event::RevealPathInProjectPanel(PathBuf::from(
+                outside,
+            )));
+        });
+        for _ in 0..5 {
+            cx.run_until_parked();
+        }
+    }
+
+    assert_eq!(
+        project.read_with(cx, |project, cx| project.worktrees(cx).count()),
+        1,
+        "paths outside the worktree must not be added as new roots"
+    );
+    assert!(
+        project.read_with(cx, |project, cx| project
+            .find_worktree(Path::new("/root"), cx)
+            .is_none()),
+        "the parent of the project root must not become a worktree"
+    );
+    assert!(
+        panel.read_with(cx, |panel, cx| panel.selected_entry(cx).is_none()),
+        "an outside directory must not be selected in the project panel"
+    );
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..50, cx),
+        ["v proj", "    > a"],
+        "the project panel must keep showing only the existing roots"
+    );
+
+    // Directories inside the worktree are still revealed.
+    project.update(cx, |_, cx| {
+        cx.emit(project::Event::RevealPathInProjectPanel(PathBuf::from(
+            "/root/proj/a",
+        )));
+    });
+    for _ in 0..5 {
+        cx.run_until_parked();
+    }
+
+    assert_eq!(
+        visible_entries_as_strings(&panel, 0..50, cx),
+        ["v proj", "    v a  <== selected  <== marked"],
+        "a directory inside the worktree must still be revealed"
+    );
+}
+
+#[gpui::test]
+async fn test_reveal_abs_path_ignores_missing_paths_outside_worktrees(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/root",
+        json!({
+            "a": {},
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), ["/root".as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        panel
+    });
+    cx.run_until_parked();
+
+    project.update(cx, |_, cx| {
+        cx.emit(project::Event::RevealPathInProjectPanel(PathBuf::from(
+            "/elsewhere/x/y",
+        )));
+    });
+    cx.run_until_parked();
+
+    panel.update(cx, |panel, cx| {
+        assert!(panel.selected_entry(cx).is_none());
+    });
+}
+
+#[gpui::test]
+async fn test_reveal_abs_path_missing_entry_does_not_panic(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(
+        "/root",
+        json!({
+            "a": {},
+        }),
+    )
+    .await;
+
+    let project = Project::test(fs.clone(), ["/root".as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, |workspace, window, cx| {
+        let panel = ProjectPanel::new(workspace, window, cx);
+        workspace.add_panel(panel.clone(), window, cx);
+        panel
+    });
+    cx.run_until_parked();
+
+    project.update(cx, |_, cx| {
+        cx.emit(project::Event::RevealPathInProjectPanel(PathBuf::from(
+            "/root/a/missing/deep",
+        )));
+    });
+    for _ in 0..5 {
+        cx.run_until_parked();
+    }
+
+    panel.update(cx, |panel, cx| {
+        assert!(panel.selected_entry(cx).is_none());
+    });
 }
 
 #[gpui::test]
@@ -12858,9 +13159,8 @@ async fn test_focus_follows_mouse_into_blank_area(cx: &mut gpui::TestAppContext)
         );
     });
 
-    // Hover over the blank space below the last entry in the project panel,
-    // which lives in the right dock by default.
-    cx.simulate_mouse_move(point(px(1800.), px(600.)), None, Modifiers::none());
+    // Zed CN places the project panel in the left dock by default.
+    cx.simulate_mouse_move(point(px(100.), px(600.)), None, Modifiers::none());
     cx.executor().advance_clock(Duration::from_millis(200));
     cx.run_until_parked();
 
@@ -12872,75 +13172,153 @@ async fn test_focus_follows_mouse_into_blank_area(cx: &mut gpui::TestAppContext)
     });
 }
 
-#[gpui::test]
-async fn test_focus_follows_mouse_keeps_rename_and_context_menu_open(
-    cx: &mut gpui::TestAppContext,
-) {
-    init_test_with_editor(cx);
-    cx.update(|cx| {
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings.workspace.focus_follows_mouse = Some(settings::FocusFollowsMouse {
-                    enabled: Some(true),
-                    debounce_ms: Some(100),
-                });
-            });
+fn visible_entry_branches(
+    panel: &Entity<ProjectPanel>,
+    range: Range<usize>,
+    cx: &mut VisualTestContext,
+) -> Vec<(String, Option<(String, bool)>)> {
+    let mut result = Vec::new();
+
+    panel.update_in(cx, |panel, window, cx| {
+        panel.for_each_visible_entry(range, window, cx, &mut |_, details, _, _| {
+            result.push((
+                details.filename.clone(),
+                details
+                    .branch
+                    .as_ref()
+                    .map(|branch| (branch.name.to_string(), branch.is_detached)),
+            ));
         });
     });
 
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(path!("/root"), json!({ "a.txt": "" })).await;
+    result
+}
 
-    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
+#[gpui::test]
+async fn test_worktree_root_branch_labels(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/root1", json!({ ".git": {}, "a": "" }))
+        .await;
+    fs.insert_tree("/root2", json!({ ".git": {}, "b": "" }))
+        .await;
+    fs.insert_tree("/root3", json!({ "c": "" })).await;
+    fs.set_branch_name(Path::new("/root1/.git"), Some("main"));
+    fs.set_branch_name(
+        Path::new("/root2/.git"),
+        Some("feature/project-panel-branch"),
+    );
+
+    let project = Project::test(
+        fs.clone(),
+        ["/root1".as_ref(), "/root2".as_ref(), "/root3".as_ref()],
+        cx,
+    )
+    .await;
     let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let workspace = window
         .read_with(cx, |mw, _| mw.workspace().clone())
         .unwrap();
     let cx = &mut VisualTestContext::from_window(window.into(), cx);
-    let panel = workspace.update_in(cx, |workspace, window, cx| {
-        let panel = ProjectPanel::new(workspace, window, cx);
-        workspace.add_panel(panel.clone(), window, cx);
-        workspace.open_panel::<ProjectPanel>(window, cx);
-        panel
-    });
+    let panel = workspace.update_in(cx, ProjectPanel::new);
     cx.run_until_parked();
 
-    select_path(&panel, "root/a.txt", cx);
-    panel.update_in(cx, |panel, window, cx| panel.rename(&Rename, window, cx));
-    cx.run_until_parked();
+    let labeled_roots = visible_entry_branches(&panel, 0..50, cx)
+        .into_iter()
+        .filter(|(_, branch)| branch.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labeled_roots,
+        vec![
+            ("root1".to_string(), Some(("main".to_string(), false))),
+            (
+                "root2".to_string(),
+                Some(("feature/project-panel-branch".to_string(), false))
+            ),
+        ],
+        "Only worktree roots backed by a git repository show a branch label"
+    );
 
-    cx.simulate_mouse_move(point(px(1800.), px(600.)), None, Modifiers::none());
-    cx.executor().advance_clock(Duration::from_millis(200));
+    fs.set_branch_name(Path::new("/root1/.git"), Some("other"));
     cx.run_until_parked();
 
     assert_eq!(
-        visible_entries_as_strings(&panel, 0..10, cx),
-        &["v root", "      [EDITOR: 'a.txt']  <== selected"],
-        "Hovering the project panel should not cancel the rename"
+        visible_entry_branches(&panel, 0..1, cx),
+        vec![("root1".to_string(), Some(("other".to_string(), false)))],
+        "Changing the branch refreshes the panel"
     );
+}
 
-    let entry_id = find_project_entry(&panel, "root/a.txt", cx).unwrap();
-    panel.update_in(cx, |panel, window, cx| {
-        panel.cancel(&menu::Cancel, window, cx);
-        panel.deploy_context_menu(
-            ContextMenuPlacement::AtMouse(point(px(1700.), px(30.))),
-            entry_id,
-            window,
+#[gpui::test]
+async fn test_worktree_root_branch_labels_can_be_disabled(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| {
+        let settings = *ProjectPanelSettings::get_global(cx);
+        ProjectPanelSettings::override_global(
+            ProjectPanelSettings {
+                git_branch_name: false,
+                ..settings
+            },
             cx,
         );
     });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/root", json!({ ".git": {}, "a": "" }))
+        .await;
+    fs.set_branch_name(Path::new("/root/.git"), Some("main"));
+
+    let project = Project::test(fs.clone(), ["/root".as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
     cx.run_until_parked();
 
-    cx.simulate_mouse_move(point(px(400.), px(400.)), None, Modifiers::none());
-    cx.executor().advance_clock(Duration::from_millis(200));
-    cx.run_until_parked();
+    assert_eq!(
+        visible_entry_branches(&panel, 0..10, cx),
+        vec![
+            ("root".to_string(), None),
+            (".git".to_string(), None),
+            ("a".to_string(), None),
+        ],
+        "The project panel setting hides branch labels"
+    );
+}
 
-    panel.read_with(cx, |panel, _| {
-        assert!(
-            panel.context_menu.is_some(),
-            "Hovering a pane should not close the context menu"
-        );
-    });
+#[test]
+fn test_worktree_branch_label_formatting() {
+    assert_eq!(
+        worktree_branch_label(Some("main"), Some("0123456789abcdef")),
+        Some(WorktreeBranchLabel {
+            name: "main".into(),
+            is_detached: false,
+            full_name: "main".into(),
+        })
+    );
+
+    assert_eq!(
+        worktree_branch_label(None, Some("0123456789abcdef")),
+        Some(WorktreeBranchLabel {
+            name: "01234567".into(),
+            is_detached: true,
+            full_name: "0123456789abcdef".into(),
+        })
+    );
+    assert_eq!(worktree_branch_label(None, None), None);
+
+    let long_branch_name = format!("feature/{}", "a".repeat(MAX_BRANCH_LABEL_LENGTH));
+    let label = worktree_branch_label(Some(&long_branch_name), None)
+        .expect("a branch name produces a label");
+    assert_eq!(
+        label.name.chars().count(),
+        MAX_BRANCH_LABEL_LENGTH + 1,
+        "Long branch names are truncated with a trailing ellipsis"
+    );
+    assert_eq!(label.full_name, long_branch_name);
 }
 
 pub(crate) fn init_test(cx: &mut TestAppContext) {
@@ -13060,7 +13438,7 @@ fn submit_deletion(panel: &Entity<ProjectPanel>, cx: &mut VisualTestContext) {
         cx.has_pending_prompt(),
         "Should have a prompt after the deletion"
     );
-    cx.simulate_prompt_answer("Delete");
+    cx.simulate_prompt_answer("删除");
     assert!(
         !cx.has_pending_prompt(),
         "Should have no prompts after prompt was replied to"
@@ -13202,10 +13580,7 @@ async fn test_delete_prompt_escapes_markdown_in_file_name(cx: &mut gpui::TestApp
         .pending_prompt()
         .expect("delete should show a confirmation prompt");
 
-    assert_eq!(
-        message,
-        "Are you sure you want to permanently delete `__somefile__`?"
-    );
+    assert_eq!(message, "您确定要永久删除 `__somefile__`？");
 }
 
 #[gpui::test]
@@ -13243,7 +13618,7 @@ async fn test_restore_file_prompt_escapes_markdown_in_file_name(cx: &mut gpui::T
         .pending_prompt()
         .expect("restore should show a confirmation prompt");
 
-    assert_eq!(message, "Discard changes to `__init__.py`?");
+    assert_eq!(message, "确定放弃对 `__init__.py` 的更改吗？");
 }
 
 #[gpui::test]
@@ -13502,316 +13877,6 @@ async fn test_file_rows_reserve_the_chevron_slot(cx: &mut gpui::TestAppContext) 
             "{indicator:?}: a directory draws its own chevron, so it reserves nothing"
         );
     }
-}
-
-#[gpui::test]
-async fn test_empty_folder_chevrons(cx: &mut gpui::TestAppContext) {
-    init_test(cx);
-
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(
-        path!("/root"),
-        json!({
-            ".gitignore": "ignored_dir\n*.log",
-            "empty_dir": {},
-            "full_dir": { "file.rs": "" },
-            "hidden_only_dir": { ".hidden": "" },
-            "ignored_dir": {},
-            "ignored_only_dir": { "debug.log": "" },
-        }),
-    )
-    .await;
-
-    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
-    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-    let workspace = window
-        .read_with(cx, |mw, _| mw.workspace().clone())
-        .unwrap();
-    let cx = &mut VisualTestContext::from_window(window.into(), cx);
-    let panel = workspace.update_in(cx, ProjectPanel::new);
-    cx.run_until_parked();
-
-    let chevron_of = |name: &str, cx: &mut VisualTestContext| {
-        let (_, chevron, _) = visible_entry_indicators(&panel, 0..50, cx)
-            .into_iter()
-            .find(|(filename, _, _)| filename == name)
-            .unwrap_or_else(|| panic!("no row named {name:?}"));
-        chevron
-    };
-    let collapsed = Some("chevron_right.svg".to_string());
-
-    set_folder_indicator(FolderIndicator::Chevron, cx);
-    cx.run_until_parked();
-    assert_eq!(
-        chevron_of("empty_dir", cx),
-        collapsed,
-        "`chevron` mode keeps the chevron so an empty folder is not mistaken for a file"
-    );
-
-    set_folder_indicator(FolderIndicator::Both, cx);
-    cx.run_until_parked();
-    assert_eq!(chevron_of("empty_dir", cx), None);
-    assert_eq!(chevron_of("full_dir", cx), collapsed);
-    assert_eq!(
-        chevron_of("hidden_only_dir", cx),
-        collapsed,
-        "hidden entries are shown by default, so the directory is not empty"
-    );
-    assert_eq!(
-        chevron_of("ignored_only_dir", cx),
-        collapsed,
-        "gitignored entries are shown by default, so the directory is not empty"
-    );
-    assert_eq!(
-        chevron_of("ignored_dir", cx),
-        collapsed,
-        "an unloaded gitignored directory has unknown contents and keeps its chevron"
-    );
-    toggle_expand_dir(&panel, "root/ignored_dir", cx);
-    assert_eq!(
-        chevron_of("ignored_dir", cx),
-        None,
-        "expanding loads the directory, and it turns out to be empty"
-    );
-
-    cx.update(|_, cx| {
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                let project_panel = settings.project_panel.get_or_insert_default();
-                project_panel.hide_hidden = Some(true);
-                project_panel.hide_gitignore = Some(true);
-            });
-        });
-    });
-    cx.run_until_parked();
-    for directory in ["hidden_only_dir", "ignored_only_dir"] {
-        assert_eq!(
-            chevron_of(directory, cx),
-            None,
-            "a directory holding only entries the panel hides counts as empty"
-        );
-    }
-
-    fs.insert_file(path!("/root/empty_dir/new.rs"), Vec::new())
-        .await;
-    cx.run_until_parked();
-    assert_eq!(chevron_of("empty_dir", cx), collapsed);
-
-    fs.remove_file(path!("/root/empty_dir/new.rs").as_ref(), Default::default())
-        .await
-        .unwrap();
-    cx.run_until_parked();
-    assert_eq!(chevron_of("empty_dir", cx), None);
-
-    select_path(&panel, "root/empty_dir", cx);
-    panel.update_in(cx, |panel, window, cx| {
-        panel.new_directory(&NewDirectory, window, cx)
-    });
-    cx.run_until_parked();
-    assert_eq!(
-        visible_entries_as_strings(&panel, 0..3, cx),
-        &[
-            "v root",
-            "    v empty_dir",
-            "        > [EDITOR: '']  <== selected"
-        ]
-    );
-    assert_eq!(
-        chevron_of("empty_dir", cx),
-        Some("chevron_down.svg".to_string()),
-        "the parent shows the new directory's row, so it keeps its chevron"
-    );
-    let new_directory_row = visible_entry_indicators(&panel, 2..3, cx);
-    assert_eq!(
-        new_directory_row
-            .first()
-            .map(|(_, chevron, _)| chevron.clone()),
-        Some(collapsed.clone()),
-        "a directory being created has not been scanned, so its row keeps its chevron"
-    );
-    panel.update_in(cx, |panel, window, cx| {
-        panel.cancel(&menu::Cancel, window, cx)
-    });
-    cx.run_until_parked();
-    assert_eq!(chevron_of("empty_dir", cx), None);
-    toggle_expand_dir(&panel, "root/empty_dir", cx);
-    cx.run_until_parked();
-
-    // Keyboard expand/collapse on an empty directory still behaves like any other directory.
-    select_path(&panel, "root/empty_dir", cx);
-    panel.update_in(cx, |panel, window, cx| {
-        panel.expand_selected_entry(&ExpandSelectedEntry, window, cx);
-    });
-    cx.run_until_parked();
-    assert_eq!(chevron_of("empty_dir", cx), None);
-    assert_eq!(
-        visible_entries_as_strings(&panel, 0..3, cx),
-        &["v root", "    v empty_dir  <== selected", "    > full_dir"]
-    );
-    panel.update_in(cx, |panel, window, cx| {
-        panel.expand_selected_entry(&ExpandSelectedEntry, window, cx);
-    });
-    cx.run_until_parked();
-    assert_eq!(
-        visible_entries_as_strings(&panel, 0..3, cx),
-        &["v root", "    v empty_dir", "    > full_dir  <== selected"],
-        "expanding an already expanded empty directory moves on to the next entry"
-    );
-    panel.update_in(cx, |panel, window, cx| {
-        panel.select_previous(&SelectPrevious, window, cx);
-        panel.collapse_selected_entry(&CollapseSelectedEntry, window, cx);
-    });
-    cx.run_until_parked();
-    assert_eq!(
-        visible_entries_as_strings(&panel, 0..3, cx),
-        &["v root", "    > empty_dir  <== selected", "    > full_dir"]
-    );
-
-    toggle_expand_dir(&panel, "root/empty_dir", cx);
-    cx.run_until_parked();
-
-    set_folder_indicator(FolderIndicator::Chevron, cx);
-    cx.run_until_parked();
-    assert_eq!(
-        chevron_of("empty_dir", cx),
-        Some("chevron_down.svg".to_string())
-    );
-}
-
-#[gpui::test]
-async fn test_folded_folder_keeps_chevron_above_new_entry_editor(cx: &mut gpui::TestAppContext) {
-    init_test(cx);
-
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(path!("/root"), json!({ "outer": { "inner": {} } }))
-        .await;
-
-    let project = Project::test(fs.clone(), [path!("/root").as_ref()], cx).await;
-    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-    let workspace = window
-        .read_with(cx, |mw, _| mw.workspace().clone())
-        .unwrap();
-    let cx = &mut VisualTestContext::from_window(window.into(), cx);
-    cx.update(|_, cx| {
-        cx.update_global::<SettingsStore, _>(|store, cx| {
-            store.update_user_settings(cx, |settings| {
-                settings
-                    .project_panel
-                    .get_or_insert_default()
-                    .auto_fold_dirs = Some(true);
-            });
-        });
-    });
-    let panel = workspace.update_in(cx, ProjectPanel::new);
-    set_folder_indicator(FolderIndicator::Both, cx);
-    cx.run_until_parked();
-
-    let folded_row_chevron = |cx: &mut VisualTestContext| {
-        visible_entry_indicators(&panel, 1..2, cx)
-            .first()
-            .and_then(|(_, chevron, _)| chevron.clone())
-    };
-    assert_eq!(
-        visible_entries_as_strings(&panel, 0..10, cx),
-        &["v root", "    > outer/inner"]
-    );
-    assert_eq!(
-        folded_row_chevron(cx),
-        None,
-        "the row stands for its last folder, which is empty"
-    );
-
-    // Selecting the folded-away `outer` itself leaves the chain folded while the editor is open.
-    select_path(&panel, "root/outer", cx);
-    panel.update_in(cx, |panel, window, cx| panel.new_file(&NewFile, window, cx));
-    cx.run_until_parked();
-    assert_eq!(
-        visible_entries_as_strings(&panel, 0..10, cx),
-        &[
-            "v root",
-            "    > outer/inner",
-            "          [EDITOR: '']  <== selected"
-        ]
-    );
-    assert!(
-        folded_row_chevron(cx).is_some(),
-        "a row with the new entry's editor beneath it has something to show"
-    );
-}
-
-#[gpui::test]
-async fn test_remote_folders_keep_chevrons(cx: &mut gpui::TestAppContext) {
-    init_test(cx);
-
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(path!("/local"), json!({ "local_empty_dir": {} }))
-        .await;
-    let project = Project::test(fs.clone(), [path!("/local").as_ref()], cx).await;
-
-    let remote_worktree = project.update(cx, |project, cx| {
-        project.add_test_remote_worktree("/remote/project", cx)
-    });
-    let remote_worktree_id = remote_worktree.read_with(cx, |worktree, _| worktree.id().to_proto());
-    let remote_entry = |id: u64, path: &str| client::proto::Entry {
-        id,
-        is_dir: true,
-        path: path.to_string(),
-        inode: id,
-        mtime: Some(client::proto::Timestamp {
-            seconds: 0,
-            nanos: 0,
-        }),
-        is_ignored: false,
-        is_hidden: false,
-        is_external: false,
-        is_fifo: false,
-        size: None,
-        canonical_path: None,
-        is_unloaded: false,
-    };
-    remote_worktree.update(cx, |worktree, _| {
-        worktree
-            .as_remote()
-            .unwrap()
-            .update_from_remote(client::proto::UpdateWorktree {
-                project_id: 0,
-                worktree_id: remote_worktree_id,
-                abs_path: "/remote/project".to_string(),
-                root_name: "project".to_string(),
-                // Ids far from the local worktree's, since `empty_dir_ids` is keyed by entry id.
-                updated_entries: vec![remote_entry(1000, ""), remote_entry(1001, "remote_dir")],
-                removed_entries: vec![],
-                scan_id: 1,
-                is_last_update: false,
-                updated_repositories: vec![],
-                removed_repositories: vec![],
-                root_repo_common_dir: None,
-                root_repo_is_linked_worktree: false,
-            });
-    });
-
-    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-    let workspace = window
-        .read_with(cx, |mw, _| mw.workspace().clone())
-        .unwrap();
-    let cx = &mut VisualTestContext::from_window(window.into(), cx);
-    let panel = workspace.update_in(cx, ProjectPanel::new);
-    set_folder_indicator(FolderIndicator::Both, cx);
-    cx.run_until_parked();
-
-    let chevron_of = |name: &str, cx: &mut VisualTestContext| {
-        let (_, chevron, _) = visible_entry_indicators(&panel, 0..50, cx)
-            .into_iter()
-            .find(|(filename, _, _)| filename == name)
-            .unwrap_or_else(|| panic!("no row named {name:?}"));
-        chevron
-    };
-    assert_eq!(chevron_of("local_empty_dir", cx), None);
-    assert_eq!(
-        chevron_of("remote_dir", cx),
-        Some("chevron_right.svg".to_string()),
-        "a remote folder with no entries yet may still be scanning on the host"
-    );
 }
 
 #[gpui::test]

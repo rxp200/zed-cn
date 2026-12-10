@@ -2,97 +2,17 @@
 
 use anyhow::{Context as _, Result};
 use collections::HashMap;
-use futures::{AsyncReadExt as _, AsyncWriteExt as _, future};
+use futures::{AsyncReadExt as _, AsyncWriteExt as _};
 use remote::command::{
     RemoteCommand, home_relative_path, home_stdio_launcher_command, stdio_launcher_command,
 };
-use smol::net::TcpListener;
 use smol::process::{Command, Stdio};
 use std::borrow::Cow;
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::sync::Arc;
-use std::time::Duration;
 use util::shell::{Shell, ShellKind};
 use util::shell_builder::ShellBuilder;
-
-#[test]
-fn tcp_command_keeps_adapter_logs_out_of_dap() -> Result<()> {
-    let executor = gpui::BackgroundExecutor::new(Arc::new(gpui::ThreadedDispatcher::new()));
-    smol::block_on(smol::future::race(
-        async {
-            let listener = TcpListener::bind("127.0.0.1:0").await?;
-            let address = listener.local_addr()?;
-            let directory = tempfile::tempdir()?;
-            let marker = directory.path().join("adapter-logged");
-            let mut child = Command::new(env!("CARGO_BIN_EXE_remote-server"))
-                .args(["tcp", &address.to_string(), "5000", "--", "/bin/sh", "-c"])
-                .arg(r#"printf 'adapter log'; : > "$1"; exec sleep 30"#)
-                .arg("adapter")
-                .arg(&marker)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()?;
-            let mut stdin = child.stdin.take().context("Missing proxy stdin")?;
-            let request = b"Content-Length: 2\r\n\r\n{}";
-            let response = b"Content-Length: 16\r\n\r\n{\"success\":true}";
-            let server = async {
-                let (mut stream, _) = listener.accept().await?;
-                while !marker.exists() {
-                    executor.timer(Duration::from_millis(10)).await;
-                }
-                let mut received = vec![0; request.len()];
-                stream.read_exact(&mut received).await?;
-                assert_eq!(received, request);
-                stream.write_all(response).await?;
-                anyhow::Ok(())
-            };
-
-            stdin.write_all(request).await?;
-            let (_, output) = future::try_join(server, async { Ok(child.output().await?) }).await?;
-            assert!(output.status.success(), "{:?}", output.stderr);
-            assert_eq!(output.stdout, response);
-            let stderr = String::from_utf8(output.stderr)?;
-            assert!(stderr.lines().any(|line| line == "adapter log"));
-            assert!(stderr.lines().any(|line| {
-                line.strip_prefix(proto::DAP_TCP_PROXY_STARTUP_PREFIX) == Some("null")
-            }));
-            drop(stdin);
-            Ok(())
-        },
-        async {
-            executor.timer(Duration::from_secs(10)).await;
-            anyhow::bail!("TCP helper did not finish")
-        },
-    ))
-}
-
-#[test]
-fn tcp_command_reports_adapter_spawn_failure() -> Result<()> {
-    smol::block_on(async {
-        let directory = tempfile::tempdir()?;
-        let missing_adapter = directory.path().join("missing-adapter");
-        let output = Command::new(env!("CARGO_BIN_EXE_remote-server"))
-            .args(["tcp", "127.0.0.1:0", "5000", "--"])
-            .arg(missing_adapter)
-            .output()
-            .await?;
-        assert!(!output.status.success());
-        assert!(output.stdout.is_empty());
-        let stderr = String::from_utf8(output.stderr)?;
-        let status = stderr
-            .lines()
-            .find_map(|line| line.strip_prefix(proto::DAP_TCP_PROXY_STARTUP_PREFIX))
-            .context("Missing TCP proxy startup status")?;
-        let reason: String = serde_json::from_str(status)?;
-        assert!(reason.contains("failed to spawn command"), "{reason}");
-        assert!(reason.contains("missing-adapter"), "{reason}");
-        Ok(())
-    })
-}
 
 #[test]
 fn test_remote_command_preserves_agent_stdin() -> Result<()> {
@@ -226,6 +146,7 @@ fn test_remote_command_working_directory_and_exit_status() -> Result<()> {
 fn test_remote_command_inherits_shell_environment() -> Result<()> {
     smol::block_on(async {
         let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join(".hushlogin"), "")?;
         let shell_only_binary = home.path().join("shell-only-printenv");
         std::os::unix::fs::symlink("/usr/bin/printenv", &shell_only_binary)?;
         let home_path = home.path().display().to_string();
@@ -257,7 +178,7 @@ fn test_remote_command_inherits_shell_environment() -> Result<()> {
                 working_dir: None,
             };
             let exec =
-                stdio_launcher_command(ShellKind::Posix, env!("CARGO_BIN_EXE_remote-server"))?;
+                stdio_launcher_command(ShellKind::Posix, env!("CARGO_BIN_EXE_remote_server"))?;
             let mut child = shell_launcher(home.path(), &exec).spawn()?;
             child
                 .stdin
@@ -277,6 +198,7 @@ fn test_remote_command_inherits_shell_environment() -> Result<()> {
 fn test_remote_command_inherits_default_shell_startup_environment() -> Result<()> {
     smol::block_on(async {
         let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join(".hushlogin"), "")?;
         let helper = install_helper(home.path())?;
         let startup_script = home.path().join("startup env");
         std::fs::write(
@@ -331,6 +253,7 @@ fn test_remote_command_inherits_default_shell_startup_environment() -> Result<()
 fn test_remote_command_survives_shell_startup_changing_directory() -> Result<()> {
     smol::block_on(async {
         let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join(".hushlogin"), "")?;
         let project = home.path().join("project");
         std::fs::create_dir(&project)?;
         let helper = install_helper(home.path())?;
@@ -368,6 +291,7 @@ fn test_remote_command_survives_shell_startup_changing_directory() -> Result<()>
 fn test_remote_command_runs_shell_directory_hooks() -> Result<()> {
     smol::block_on(async {
         let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join(".hushlogin"), "")?;
         let project = home.path().join("project 'with spaces'");
         let application = project.join("application");
         std::fs::create_dir_all(&application)?;
@@ -585,6 +509,7 @@ fn test_remote_command_matches_native_path_lookup() -> Result<()> {
 fn test_remote_command_launcher_expands_home_in_shell() -> Result<()> {
     smol::block_on(async {
         let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join(".hushlogin"), "")?;
         install_helper(home.path())?;
         std::fs::write(home.path().join(".bashrc"), "cd /tmp\n")?;
         let descriptor = RemoteCommand {
@@ -824,7 +749,7 @@ fn test_remote_command_launcher_survives_local_nushell() -> Result<()> {
 }
 
 fn launcher() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_remote-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_remote_server"));
     command
         .arg("exec")
         .stdin(Stdio::piped())
@@ -837,7 +762,7 @@ fn install_helper(home: &std::path::Path) -> Result<String> {
     let helper_directory = home.join(".local/share/zed");
     std::fs::create_dir_all(&helper_directory)?;
     let helper = helper_directory.join("remote server");
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_remote-server"), &helper)?;
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_remote_server"), &helper)?;
     Ok(helper.display().to_string())
 }
 

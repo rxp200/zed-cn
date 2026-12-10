@@ -54,6 +54,7 @@ actions!(
         Add,
         /// Opens a new agent thread with the branch diff for review.
         ReviewDiff,
+        LeaderAndFollower,
         /// Compare with a specific branch
         CompareWithBranch,
     ]
@@ -184,6 +185,35 @@ impl ProjectDiff {
         }
     }
 
+    pub fn deploy_at_project_path(
+        workspace: &mut Workspace,
+        project_path: ProjectPath,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        telemetry::event!("Git Diff Opened", source = "Agent Panel");
+        let existing = workspace.items_of_type::<Self>(cx).next();
+        let project_diff = if let Some(existing) = existing {
+            workspace.activate_item(&existing, true, true, window, cx);
+            existing
+        } else {
+            let workspace_handle = cx.entity();
+            let project_diff =
+                cx.new(|cx| Self::new(workspace.project().clone(), workspace_handle, window, cx));
+            workspace.add_item_to_active_pane(
+                Box::new(project_diff.clone()),
+                None,
+                true,
+                window,
+                cx,
+            );
+            project_diff
+        };
+        project_diff.update(cx, |project_diff, cx| {
+            project_diff.move_to_project_path(&project_path, window, cx);
+        });
+    }
+
     pub fn autoscroll(&self, cx: &mut Context<Self>) {
         self.diff.update(cx, |diff, cx| diff.autoscroll(cx));
     }
@@ -274,6 +304,17 @@ impl ProjectDiff {
     ) {
         self.diff
             .update(cx, |diff, cx| diff.move_to_entry(entry, window, cx));
+    }
+
+    pub fn move_to_project_path(
+        &mut self,
+        project_path: &ProjectPath,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.diff.update(cx, |diff, cx| {
+            diff.move_to_project_path(project_path, window, cx)
+        });
     }
 
     fn move_to_beginning(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -832,7 +873,7 @@ impl Render for ProjectDiffToolbar {
                 h_group_sm()
                     .when(button_states.selection, |this| {
                         this.child(
-                            Button::new("stage", "Toggle Staged")
+                            Button::new("stage", i18n::t!("2a4fc0c3770a3b8f"))
                                 .tooltip(Tooltip::for_action_title_in(
                                     "Toggle Staged",
                                     &ToggleStaged,
@@ -846,7 +887,7 @@ impl Render for ProjectDiffToolbar {
                     })
                     .when(!button_states.selection, |this| {
                         this.child(
-                            Button::new("stage", "Stage")
+                            Button::new("stage", i18n::t!("e57b6dbedea3273f"))
                                 .disabled(!button_states.stage)
                                 .tooltip(Tooltip::for_action_title_in(
                                     "Stage and Go to Next Hunk",
@@ -858,7 +899,7 @@ impl Render for ProjectDiffToolbar {
                                 })),
                         )
                         .child(
-                            Button::new("unstage", "Unstage")
+                            Button::new("unstage", i18n::t!("1140195090eddcff"))
                                 .disabled(!button_states.unstage)
                                 .tooltip(Tooltip::for_action_title_in(
                                     "Unstage and Go to Next Hunk",
@@ -876,7 +917,7 @@ impl Render for ProjectDiffToolbar {
                 button_states.unstage_all && !button_states.stage_all,
                 |this| {
                     this.child(
-                        Button::new("unstage-all", "Unstage All")
+                        Button::new("unstage-all", i18n::t!("4365aaf150f10ef8"))
                             .width(stage_all_button_width)
                             .tooltip(Tooltip::for_action_title_in(
                                 "Unstage All Changes",
@@ -893,7 +934,7 @@ impl Render for ProjectDiffToolbar {
                 !button_states.unstage_all || button_states.stage_all,
                 |this| {
                     this.child(
-                        Button::new("stage-all", "Stage All")
+                        Button::new("stage-all", i18n::t!("75d12700d952ad04"))
                             .width(stage_all_button_width)
                             .disabled(!button_states.stage_all)
                             .tooltip(Tooltip::for_action_title_in(
@@ -909,9 +950,9 @@ impl Render for ProjectDiffToolbar {
             )
             .child(Divider::vertical())
             .child(
-                Button::new("commit", "Commit")
+                Button::new("commit", i18n::t!("08a85f4ab4bab9ca"))
                     .tooltip(Tooltip::for_action_title_in(
-                        "Commit",
+                        i18n::t!("08a85f4ab4bab9ca"),
                         &Commit,
                         &focus_handle,
                     ))
@@ -1175,6 +1216,95 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_project_search_uses_focused_diff_selection(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            search::init(cx);
+            cx.update_global::<SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.editor.diff_view_style = Some(DiffViewStyle::Split);
+                    settings.editor.minimum_split_diff_width = Some(0.);
+                });
+            });
+        });
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            path!("/project"),
+            json!({
+                ".git": {},
+                "bug.txt": "new text\n",
+            }),
+        )
+        .await;
+        fs.set_head_and_index_for_repo(
+            Path::new(path!("/project/.git")),
+            &[("bug.txt", "old text\n".into())],
+        );
+        let project = Project::test(fs, [Path::new(path!("/project"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace =
+            multi_workspace.read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone());
+        cx.run_until_parked();
+        cx.focus(&workspace);
+        cx.update(|window, cx| {
+            window.dispatch_action(git_actions::ViewUncommittedChanges.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        let project_diff = workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .active_item_as::<ProjectDiff>(cx)
+                .expect("uncommitted changes should open a ProjectDiff")
+        });
+
+        for (style, select_left, selection, expected_query) in [
+            (DiffViewStyle::Split, true, "«old textˇ»\n", "old text"),
+            (DiffViewStyle::Split, false, "«new textˇ»\n", "new text"),
+            (
+                DiffViewStyle::Unified,
+                false,
+                "«old textˇ»\nnew text\n",
+                "old text",
+            ),
+        ] {
+            cx.update(|window, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.editor.diff_view_style = Some(style);
+                    });
+                });
+                workspace.update(cx, |workspace, cx| {
+                    workspace.activate_item(&project_diff, true, true, window, cx);
+                });
+            });
+            cx.run_until_parked();
+            let editor = project_diff.read_with(cx, |diff, cx| {
+                let editor = diff.editor(cx);
+                let editor = editor.read(cx);
+                if select_left {
+                    editor
+                        .lhs_editor()
+                        .expect("split diff should have a left editor")
+                        .clone()
+                } else {
+                    editor.rhs_editor().clone()
+                }
+            });
+            let mut editor_cx = EditorTestContext::for_editor_in(editor, cx).await;
+            editor_cx.set_selections_state(selection);
+            editor_cx.cx.run_until_parked();
+            editor_cx.dispatch_action(workspace::DeploySearch::default());
+            workspace.read_with(&editor_cx.cx, |workspace, cx| {
+                let search = workspace
+                    .active_item_as::<search::ProjectSearchView>(cx)
+                    .expect("DeploySearch should activate project search");
+                assert_eq!(search.read(cx).search_query_text(cx), expected_query);
+            });
+        }
+    }
+
+    #[gpui::test]
     async fn test_update_on_uncommit(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -1346,6 +1476,20 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
+        cx.update(|cx| {
+            project::trusted_worktrees::init(
+                collections::HashMap::from_iter([(
+                    None,
+                    collections::HashSet::from_iter([Path::new(path!("/project")).to_path_buf()]),
+                )]),
+                cx,
+            );
+            cx.update_global::<settings::SettingsStore, _>(|store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.code_explanations.get_or_insert_default().enabled = Some(true);
+                });
+            });
+        });
 
         let committed_contents = r#"
             fn main() {
@@ -1512,6 +1656,23 @@ mod tests {
             }),
             vec![DiffHunkSecondaryStatus::NoSecondaryHunk]
         );
+        for editor in [
+            diff_editor,
+            unstaged_editor,
+            uncommitted_editor,
+            staged_editor,
+        ] {
+            editor.update_in(cx, |editor, window, cx| {
+                let snapshot = editor.snapshot(window, cx);
+                assert!(
+                    snapshot
+                        .blocks_in_range(editor::display_map::DisplayRow(0)
+                            ..editor::display_map::DisplayRow(snapshot.max_point().row().0 + 1))
+                        .all(|(_, block)| !matches!(block, editor::display_map::Block::Custom(_))),
+                    "Git diffs must not insert AI explanation blocks when code explanations are enabled"
+                );
+            });
+        }
     }
 
     #[gpui::test(iterations = 10)]

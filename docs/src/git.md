@@ -137,6 +137,16 @@ Zed respects Git's push configuration. When pushing, Zed checks the following in
 
 This matches Git's standard behavior, so if you've configured `pushRemote` or `pushDefault` in your `.gitconfig` or via `git config`, Zed will use those settings.
 
+### Push Preview
+
+Before pushing, you can review what the push would send: use {#action git::PreviewPush} from the Command Palette, open the chevron menu next to the Git Panel's push button and choose "Push preview…", or press `ctrl-g shift-p` in the Git Panel.
+
+The dialog lists the commits the push would send, newest first, and shows the files changed by the selected commit. Clicking a file opens that file's diff for the commit in the editor, so you can review the change before confirming the push. The header shows the local branch, its target remote branch, whether the branch is being published for the first time, and a warning when the remote branch has commits you do not have (pushing will then be rejected until you pull).
+
+The list is limited to the most recent commits and is based on the remote-tracking branch as of your last fetch; it does not fetch automatically. Pushing still uses the regular push command, including Git's push configuration and credential prompts. Branches without an upstream list the commits that are not yet on any remote.
+
+Previewing commits requires a remote server that supports the query when you are working in a remote project. Older or official remote servers do not, and the dialog explains that instead of sending an unsupported request.
+
 ## Remotes
 
 When your repository has multiple remotes, Zed shows a remote selector in the Git Panel. Click the remote button next to push/pull to choose which remote to use for that operation.
@@ -203,14 +213,29 @@ Git worktrees let you keep multiple checkouts of the same repository on disk at 
 This is useful when you want to work on more than one branch or task without stashing, rebuilding, or disturbing the files in your main checkout.
 
 Open the worktree picker from the title bar, next to the project picker, or by running {#action git::Worktree}.
-Search by worktree name or checked-out branch name to find an existing worktree.
 From the picker, you can:
 
 - Create a new linked worktree either from the current branch or default branch
 - Type a name to create a named worktree or let Zed automatically pick one for you
+- Import an existing worktree into the project that is already open
 - Switch the current workspace to an existing worktree
 - Open an existing worktree in a new window
 - Delete linked worktrees that are not currently open in the project
+
+### Worktrees in the Current Project
+
+Creating a linked worktree from the picker or the command palette attaches it to the project that is already open instead of opening a second workspace.
+The project panel shows the main checkout and the worktree as separate roots, each with its own branch label and Git status.
+
+Zed also watches for linked worktrees created outside the editor while the project is open and imports them automatically.
+The first check after opening a project only records the worktrees that already exist, so a long-lived repository does not import old worktrees on startup.
+Use the import button in the worktree picker to add an existing worktree explicitly.
+
+Deleting a worktree from the picker also drops its root from the project. The automatic check looks for missing checkouts on the machine that hosts the project, including linked worktrees that Git still lists as prunable.
+The main checkout and ordinary folders stay in the project. If a remote directory check fails, Zed keeps the root instead of assuming the checkout was deleted.
+
+The Git panel lists every worktree with its branch, staged file count, and change count.
+Selecting an entry switches the changes list and commit target to that worktree, so staging and committing never leak across checkouts.
 
 ### Worktree Management
 

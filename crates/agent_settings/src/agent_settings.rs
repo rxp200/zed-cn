@@ -52,7 +52,7 @@ impl PanelLayout {
         project_panel_dock: Some(DockSide::Right),
         outline_panel_dock: Some(DockSide::Right),
         collaboration_panel_dock: Some(DockPosition::Right),
-        git_panel_dock: Some(DockPosition::Right),
+        git_panel_dock: Some(DockPosition::Left),
     };
 
     const EDITOR: Self = Self {
@@ -248,7 +248,6 @@ pub struct AgentSettings {
     pub message_editor_min_lines: usize,
     pub show_turn_stats: bool,
     pub show_merge_conflict_indicator: bool,
-    pub auto_generate_thread_titles: bool,
     pub tool_permissions: ToolPermissions,
     pub sandbox_permissions: SandboxPermissions,
 }
@@ -327,7 +326,7 @@ pub fn language_model_to_selection(
                         .default_effort_level()
                         .map(|effort| effort.value.to_string())
                 }),
-            speed: current.speed.filter(|speed| model.supports_speed(*speed)),
+            speed: current.speed.filter(|_| model.supports_fast_mode()),
         },
         None => LanguageModelSelection {
             provider,
@@ -443,9 +442,10 @@ pub struct SandboxPermissions {
     /// Persistently run agent terminal commands outside the OS sandbox. This is
     /// the model-facing "off switch": when set, the sandboxed terminal tool is
     /// not exposed and the system prompt omits the sandbox section, so the
-    /// model uses the plain `terminal` tool. Distinct from the model-requested
-    /// `unsandboxed: true` escape approved "once" or "for this thread", which
-    /// keeps the sandboxed tool/prompt in place — see `agent::sandboxing`.
+    /// model uses the plain `terminal` tool (on Windows, WSL sandbox setup is
+    /// skipped). Distinct from the model-requested `unsandboxed: true` escape
+    /// approved "once" or "for this thread", which keeps the sandboxed
+    /// tool/prompt in place — see `agent::sandboxing`.
     pub allow_unsandboxed: bool,
     /// Directory subtree grants, each paired with the canonical
     /// (symlink-resolved) target established when the grant was approved.
@@ -454,6 +454,10 @@ pub struct SandboxPermissions {
     /// that contain potentially confusable Unicode characters (homoglyphs,
     /// invisible characters, or bidirectional overrides). Enabled by default.
     pub warn_confusable_unicode: bool,
+    /// Whether to warn (Windows/WSL only) when a sandbox grant targets a file on
+    /// a Windows-hosted (DrvFs) filesystem, whose sandbox-integrity guarantees
+    /// are weaker than a distro-native filesystem. Enabled by default.
+    pub warn_ntfs_grants: bool,
 }
 
 impl Default for SandboxPermissions {
@@ -466,6 +470,8 @@ impl Default for SandboxPermissions {
             write_paths: Vec::new(),
             // The confusable-Unicode warning is a safety net, so it defaults on.
             warn_confusable_unicode: true,
+            // The weaker-guarantee warning for Windows-hosted grants defaults on.
+            warn_ntfs_grants: true,
         }
     }
 }
@@ -838,7 +844,6 @@ impl Settings for AgentSettings {
             message_editor_min_lines: agent.message_editor_min_lines.unwrap(),
             show_turn_stats: agent.show_turn_stats.unwrap(),
             show_merge_conflict_indicator: agent.show_merge_conflict_indicator.unwrap(),
-            auto_generate_thread_titles: agent.auto_generate_thread_titles.unwrap(),
             tool_permissions: compile_tool_permissions(agent.tool_permissions),
             sandbox_permissions: compile_sandbox_permissions(agent.sandbox_permissions),
         }
@@ -865,7 +870,7 @@ fn compile_sandbox_permissions(
                 let Ok(resolved) = util::paths::normalize_lexically(&resolved) else {
                     continue;
                 };
-                settings::GrantedWritePath::resolved(requested, resolved)
+                settings::GrantedWritePath::resolved_on_fs(requested, resolved, entry.on_windows_fs)
             }
             None => settings::GrantedWritePath::from_requested(requested),
         };
@@ -884,6 +889,7 @@ fn compile_sandbox_permissions(
         allow_unsandboxed: content.allow_unsandboxed.unwrap_or(false),
         write_paths,
         warn_confusable_unicode: content.warn_confusable_unicode.unwrap_or(true),
+        warn_ntfs_grants: content.warn_ntfs_grants.unwrap_or(true),
     }
 }
 
@@ -2240,7 +2246,7 @@ mod tests {
                 user_layout.collaboration_panel_dock,
                 Some(DockPosition::Left)
             );
-            assert_eq!(user_layout.git_panel_dock, Some(DockPosition::Left));
+            assert_eq!(user_layout.git_panel_dock, Some(DockPosition::Bottom));
 
             // Even though defaults are now agent, the backfilled user settings
             // keep everything in the editor layout. The user's experience

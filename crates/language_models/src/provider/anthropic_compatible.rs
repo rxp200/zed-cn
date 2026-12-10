@@ -73,7 +73,6 @@ fn available_model_to_anthropic_model(available: &AvailableModel) -> anthropic::
         max_output_tokens: available.max_output_tokens.unwrap_or(4_096),
         default_temperature: available.default_temperature.unwrap_or(1.0),
         mode,
-        thinking_types: None,
         supports_thinking,
         supports_adaptive_thinking,
         supports_images: available.capabilities.images,
@@ -378,6 +377,14 @@ impl LanguageModelProvider for AnthropicCompatibleLanguageModelProvider {
         )))
     }
 
+    fn configuration_api_key(&self, api_url: &str, cx: &App) -> Option<String> {
+        self.state
+            .read(cx)
+            .api_key_state
+            .key(api_url)
+            .map(|key| key.to_string())
+    }
+
     fn set_api_key(&self, api_key: Option<String>, cx: &mut App) -> Task<Result<()>> {
         self.state
             .update(cx, |state, cx| state.set_api_key(api_key, cx))
@@ -405,8 +412,6 @@ impl LanguageModelClient for AnthropicCompatibleLanguageModelProvider {
             config.default_temperature,
             config.max_output_tokens,
             config.mode.clone(),
-            None,
-            false,
             cache_mode,
             &self.id,
         ) {

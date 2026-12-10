@@ -131,11 +131,11 @@ pub struct MarkdownStyle {
     pub table_cell_padding: Point<Pixels>,
     pub height_is_multiple_of_line_height: bool,
     pub prevent_mouse_interaction: bool,
-    /// Show link destinations and image alt text in labels rather than interactive content.
-    pub links_as_text: bool,
     pub table_columns_min_size: bool,
+    /// Stretch tables to the container width with evenly sized columns instead of
+    /// sizing each column to its content. Document previews read better this way.
+    pub table_stretch: bool,
     pub soft_break_as_hard_break: bool,
-    pub rounded_images: bool,
 }
 
 impl Default for MarkdownStyle {
@@ -163,10 +163,9 @@ impl Default for MarkdownStyle {
             table_cell_padding: point(px(4.), px(2.)),
             height_is_multiple_of_line_height: false,
             prevent_mouse_interaction: false,
-            links_as_text: false,
             table_columns_min_size: false,
+            table_stretch: false,
             soft_break_as_hard_break: false,
-            rounded_images: true,
         }
     }
 }
@@ -413,10 +412,6 @@ impl MarkdownStyle {
         });
 
         self.heading_border_color = Some(colors.border_variant);
-
-        // The preview should match how GitHub and browsers render images, which
-        // keep their own corners (e.g. shields.io badges).
-        self.rounded_images = false;
 
         self
     }
@@ -1092,7 +1087,6 @@ impl Markdown {
         self.parse(cx);
     }
 
-    #[cfg(any(test, feature = "test-support"))]
     pub fn parsed_markdown(&self) -> &ParsedMarkdown {
         &self.parsed_markdown
     }
@@ -1263,7 +1257,8 @@ impl Markdown {
             self.active_root_block = None;
             self.images_by_source_offset.clear();
             self.mermaid_state.clear(cx);
-            Self::notify_parsed(cx);
+            cx.notify();
+            cx.refresh_windows();
             return;
         }
 
@@ -1445,19 +1440,11 @@ impl Markdown {
                 } else if let Some(source_index) = this.pending_autoscroll.take() {
                     this.autoscroll_request = Some(source_index);
                 }
-                Self::notify_parsed(cx);
+                cx.notify();
+                cx.refresh_windows();
             })
             .ok();
         })
-    }
-
-    fn notify_parsed(cx: &mut Context<Self>) {
-        cx.notify();
-        // Notifying doesn't reach consumers that hide the element while parsing, or that only
-        // measure it without painting it.
-        if cx.is_read_without_view(cx.entity_id()) {
-            cx.refresh_windows();
-        }
     }
 }
 
@@ -1572,34 +1559,8 @@ impl ParsedMarkdown {
         &self.events
     }
 
-    /// The source offset of the first block that renders anything. Leading blank lines and
-    /// HTML blocks that render nothing (such as a comment) come before it, so this is the
-    /// block that sits at the top of the rendered markdown.
-    fn first_rendered_block_start(&self) -> usize {
-        let mut in_empty_html_block = false;
-        for (range, event) in self.events.iter() {
-            match event {
-                MarkdownEvent::RootStart | MarkdownEvent::RootEnd(_) => {}
-                MarkdownEvent::Start(MarkdownTag::HtmlBlock) => {
-                    in_empty_html_block = match self.html_blocks.get(&range.start) {
-                        Some(block) => block.children.is_empty(),
-                        None => {
-                            let html = self.source[range.clone()].trim();
-                            html.starts_with("<!--") && html.ends_with("-->")
-                        }
-                    };
-                    if !in_empty_html_block {
-                        return range.start;
-                    }
-                }
-                MarkdownEvent::End(MarkdownTagEnd::HtmlBlock) if in_empty_html_block => {
-                    in_empty_html_block = false;
-                }
-                _ if in_empty_html_block => {}
-                _ => return range.start,
-            }
-        }
-        0
+    pub fn root_block_starts(&self) -> &Arc<[usize]> {
+        &self.root_block_starts
     }
 
     fn non_rendered_source_ranges(&self) -> Vec<Range<usize>> {
@@ -1811,35 +1772,6 @@ pub enum AutoscrollBehavior {
     Propagate,
     /// Directly control a specific scroll handle.
     Controlled(ScrollHandle),
-}
-
-/// A noninteractive Markdown label for tooltips, pickers, and other compact UI.
-#[derive(IntoElement)]
-pub struct MarkdownLabel(pub SharedString);
-
-impl RenderOnce for MarkdownLabel {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let markdown = window.use_keyed_state(self.0.clone(), cx, |_, cx| {
-            Markdown::new(self.0, None, None, cx)
-        });
-        let text_style = window.text_style();
-        MarkdownElement::new(
-            markdown,
-            MarkdownStyle {
-                paragraph_line_height: text_style.line_height,
-                base_text_style: text_style,
-                prevent_mouse_interaction: true,
-                links_as_text: true,
-                paragraph_spacing: px(0.),
-                ..MarkdownStyle::themed(MarkdownFont::Editor, window, cx)
-            },
-        )
-        .code_block_renderer(CodeBlockRenderer::Default {
-            copy_button_visibility: CopyButtonVisibility::Hidden,
-            wrap_button_visibility: WrapButtonVisibility::Hidden,
-            border: false,
-        })
-    }
 }
 
 pub struct MarkdownElement {
@@ -2102,7 +2034,7 @@ impl MarkdownElement {
                     .id(("markdown-image", range.start))
                     .min_w_0()
                     .max_w_full()
-                    .when(self.style.rounded_images, |this| this.rounded_md())
+                    .rounded_md()
                     .mr_1()
                     .mb_1()
                     .when_some(height, |this, height| this.h(height))
@@ -2751,7 +2683,6 @@ impl Element for MarkdownElement {
             self.style.base_text_style.clone(),
             self.style.syntax.clone(),
             highlights,
-            parsed_markdown.first_rendered_block_start(),
         );
         let markdown_end = if let Some(last) = parsed_markdown.events.last() {
             last.0.end
@@ -2762,7 +2693,6 @@ impl Element for MarkdownElement {
         let mut current_code_block_text = None;
 
         let mut current_img_block_range: Option<Range<usize>> = None;
-        let mut link_destination = None;
         let mut handled_html_block = false;
         let mut rendered_mermaid_block = false;
         let mut rendered_metadata_block = false;
@@ -2814,7 +2744,6 @@ impl Element for MarkdownElement {
                 }
                 MarkdownEvent::Start(tag) => {
                     match tag {
-                        MarkdownTag::Image { .. } if self.style.links_as_text => {}
                         MarkdownTag::Image { dest_url, .. } => {
                             let alt_text = collect_image_alt_text(
                                 &parsed_markdown.events[index..],
@@ -3043,14 +2972,16 @@ impl Element for MarkdownElement {
                                 )
                                 .fill();
 
-                                let checkbox =
-                                    if let Some(on_toggle) = self.on_checkbox_toggle.clone() {
-                                        checkbox.on_click(move |_state, window, cx| {
-                                            on_toggle(task_range.clone(), !checked, window, cx);
-                                        })
-                                    } else {
-                                        checkbox.visualization_only(true)
-                                    };
+                                let checkbox = if let Some(on_toggle) =
+                                    self.on_checkbox_toggle.clone()
+                                {
+                                    let task_source_range = task_range.clone();
+                                    checkbox.on_click(move |_state, window, cx| {
+                                        on_toggle(task_source_range.clone(), !checked, window, cx);
+                                    })
+                                } else {
+                                    checkbox.visualization_only(true)
+                                };
 
                                 let line_height = self
                                     .style
@@ -3079,6 +3010,7 @@ impl Element for MarkdownElement {
                         }),
                         MarkdownTag::Strong => builder.push_text_style(TextStyleRefinement {
                             font_weight: Some(FontWeight::BOLD),
+                            color: Some(cx.theme().colors().text),
                             ..Default::default()
                         }),
                         MarkdownTag::Strikethrough => {
@@ -3089,20 +3021,6 @@ impl Element for MarkdownElement {
                                 }),
                                 ..Default::default()
                             })
-                        }
-                        MarkdownTag::Link {
-                            link_type,
-                            dest_url,
-                            ..
-                        } if self.style.links_as_text => {
-                            if !matches!(
-                                link_type,
-                                pulldown_cmark::LinkType::Autolink
-                                    | pulldown_cmark::LinkType::Email
-                            ) && !dest_url.is_empty()
-                            {
-                                link_destination = Some(dest_url);
-                            }
                         }
                         MarkdownTag::Link { dest_url, .. } => {
                             if builder.code_block_stack.is_empty() {
@@ -3172,12 +3090,21 @@ impl Element for MarkdownElement {
                                     .debug_selector(|| "markdown_table".into())
                                     .min_w_0()
                                     .grid()
-                                    .when(self.style.table_columns_min_size, |this| {
-                                        this.w_full().grid_cols_min_content(column_count as u16)
+                                    .when(self.style.table_stretch, |this| {
+                                        this.w_full().grid_cols(column_count as u16)
                                     })
-                                    .when(!self.style.table_columns_min_size, |this| {
-                                        this.grid_cols_max_content(column_count as u16)
-                                    })
+                                    .when(
+                                        !self.style.table_stretch
+                                            && self.style.table_columns_min_size,
+                                        |this| {
+                                            this.w_full().grid_cols_min_content(column_count as u16)
+                                        },
+                                    )
+                                    .when(
+                                        !self.style.table_stretch
+                                            && !self.style.table_columns_min_size,
+                                        |this| this.grid_cols_max_content(column_count as u16),
+                                    )
                                     .mb_2()
                                     .border(px(1.5))
                                     .border_color(cx.theme().colors().border)
@@ -3364,14 +3291,6 @@ impl Element for MarkdownElement {
                     MarkdownTagEnd::Emphasis => builder.pop_text_style(),
                     MarkdownTagEnd::Strong => builder.pop_text_style(),
                     MarkdownTagEnd::Strikethrough => builder.pop_text_style(),
-                    MarkdownTagEnd::Link if self.style.links_as_text => {
-                        if let Some(url) = link_destination.take() {
-                            builder.push_text(
-                                &format!(" ({url})"),
-                                builder.current_source_index..range.end,
-                            );
-                        }
-                    }
                     MarkdownTagEnd::Link => {
                         if builder.code_block_stack.is_empty() {
                             builder.link_depth = builder.link_depth.saturating_sub(1);
@@ -3759,6 +3678,14 @@ fn render_copy_code_block_button(
     })
 }
 
+impl IntoElement for MarkdownElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
 pub enum AnyDiv {
     Div(Div),
     Stateful(Stateful<Div>),
@@ -3906,8 +3833,6 @@ struct MarkdownElementBuilder {
     rendered_image_links: Vec<RenderedImageLink>,
     rendered_footnote_refs: Vec<RenderedFootnoteRef>,
     current_source_index: usize,
-    /// The source offset of the first rendered block, whose top margin is removed.
-    first_block_start: usize,
     html_comment: bool,
     rendered_footnote_separator: bool,
     base_text_style: TextStyle,
@@ -4014,7 +3939,6 @@ impl MarkdownElementBuilder {
         base_text_style: TextStyle,
         syntax_theme: Arc<SyntaxTheme>,
         highlights: MarkdownHighlights,
-        first_block_start: usize,
     ) -> Self {
         Self {
             div_stack: vec![{
@@ -4028,7 +3952,6 @@ impl MarkdownElementBuilder {
             rendered_image_links: Vec::new(),
             rendered_footnote_refs: Vec::new(),
             current_source_index: 0,
-            first_block_start,
             html_comment: false,
             rendered_footnote_separator: false,
             base_text_style,
@@ -4080,7 +4003,7 @@ impl MarkdownElementBuilder {
         let mut div = div.into();
         self.flush_text();
 
-        if range.start == self.first_block_start {
+        if range.start == 0 {
             // Remove the top margin on the first element.
             div.style().refine(&StyleRefinement {
                 margin: gpui::EdgesRefinement {
@@ -4567,6 +4490,14 @@ impl Element for RenderedLineElement {
         layout.paint_background(window, cx).log_err();
         self.line.paint_highlights(window);
         layout.paint_foreground(window, cx).log_err();
+    }
+}
+
+impl IntoElement for RenderedLineElement {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
     }
 }
 
@@ -5218,27 +5149,8 @@ impl RenderedText {
             if source_index > line.source_end {
                 continue;
             }
-
-            // A `RenderedLine` is a whole block, so its text can span several
-            // lines, as in a code block or a paragraph with hard breaks. The
-            // clicked line is therefore bounded by the nearest newline on each
-            // side of the rendered index.
-            //
-            // A source index can map into the middle of a rendered character,
-            // because rendered text can differ from its source, hence the
-            // `floor_char_boundary`.
-            let text = line.layout.text();
-            let rendered_index =
-                text.floor_char_boundary(line.rendered_index_for_source_index(source_index));
-            let start = text[..rendered_index]
-                .rfind('\n')
-                .map_or(0, |newline| newline + 1);
-            let end = text[rendered_index..]
-                .find('\n')
-                .map_or(text.len(), |newline| rendered_index + newline);
-
-            return line.source_index_for_rendered_index(start)
-                ..line.source_index_for_exclusive_rendered_end(end);
+            let line_source_start = line.source_mappings.first().unwrap().source_index;
+            return line_source_start..line.source_end;
         }
 
         source_index..source_index
@@ -5987,7 +5899,7 @@ mod tests {
             let languages_by_name = &markdown.parsed_markdown().languages_by_name;
             let resolved_name = |info: &str| {
                 languages_by_name
-                    .get(&SharedString::from(info))
+                    .get(&SharedString::from(info.to_string()))
                     .map(|language| language.name())
             };
             assert_eq!(resolved_name("Go Mod"), Some("Go Mod".into()));
@@ -6391,23 +6303,6 @@ mod tests {
         let line_range = rendered.surrounding_line_range(37); // Simulate click at end of third line with multi-byte chars
         let selected_text = rendered.text_for_range(line_range);
         assert_eq!(selected_text, "Third lineεζ");
-
-        // Test clicking a line within a code block selects only that line,
-        // respecting the newline characters, and not the whole code block
-        // range.
-        let rendered = render_markdown("```\nfirst\nsecond\nthird\n```", cx);
-        let line_range_a = rendered.surrounding_line_range(6);
-        let line_range_b = rendered.surrounding_line_range(12);
-        let line_range_c = rendered.surrounding_line_range(19);
-        assert_eq!(rendered.text_for_range(line_range_a), "first");
-        assert_eq!(rendered.text_for_range(line_range_b), "second");
-        assert_eq!(rendered.text_for_range(line_range_c), "third");
-
-        // Test clicking after a hard break selects only that line, and not the
-        // whole paragraph.
-        let rendered = render_markdown("first\\\nsecond", cx);
-        let line_range = rendered.surrounding_line_range(10);
-        assert_eq!(rendered.text_for_range(line_range), "second");
     }
 
     #[gpui::test]
@@ -6829,6 +6724,44 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn test_stretched_table_fills_its_container(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+
+        struct TableView {
+            markdown: Entity<Markdown>,
+        }
+
+        impl Render for TableView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let mut style = MarkdownStyle::default();
+                style.table_stretch = true;
+                div()
+                    .size_full()
+                    .child(MarkdownElement::new(self.markdown.clone(), style))
+            }
+        }
+
+        let table_width = |width: f32, cx: &mut TestAppContext| {
+            let window = cx.open_window(size(px(width), px(600.)), |_, cx| {
+                let markdown = cx.new(|cx| Markdown::new(REVIEW_TABLE.into(), None, None, cx));
+                TableView { markdown }
+            });
+            cx.run_until_parked();
+            gpui::VisualTestContext::from_window(window.into(), cx)
+                .debug_bounds("markdown_table")
+                .expect("table should have been rendered")
+                .size
+                .width
+        };
+
+        assert_eq!(
+            table_width(800., cx),
+            px(800.),
+            "a stretched table should use the full container width"
+        );
+    }
+
     #[test]
     fn test_table_state_current_cell_alignment_centers_headers() {
         let mut table = TableState::default();
@@ -7017,38 +6950,6 @@ mod tests {
             assert!(
                 image.size.height < px(10.),
                 "image in {source:?} should scale down proportionally: image {image:?}"
-            );
-        }
-    }
-
-    #[gpui::test]
-    fn test_first_rendered_block_has_no_top_margin(cx: &mut TestAppContext) {
-        let mut heading_top = |source: &'static str| {
-            let mut cx = render_image_layout(source, cx);
-            let selectors = image_selectors(source);
-            let [image] = selectors.as_slice() else {
-                panic!("expected one image, found {}", selectors.len());
-            };
-            cx.debug_bounds(image)
-                .expect("image should be rendered")
-                .top()
-        };
-
-        // Leading blank lines and comments render nothing, so the heading after them is the
-        // first rendered block. Its top margin would otherwise collapse through the empty
-        // blocks before it and push everything below it down.
-        let expected = heading_top("# ![](icon.png)");
-        for source in [
-            "\n# ![](icon.png)",
-            "<!-- comment -->\n\n# ![](icon.png)",
-            "<!--\nmulti-line\ncomment\n-->\n\n# ![](icon.png)",
-            "<!-- one -->\n<!-- two -->\n\n# ![](icon.png)",
-            "[zed]: https://zed.dev\n\n# ![](icon.png)",
-        ] {
-            assert_eq!(
-                heading_top(source),
-                expected,
-                "heading in {source:?} should sit at the top like it does without the leading content"
             );
         }
     }
@@ -7572,32 +7473,6 @@ mod tests {
         assert!(rendered.links.is_empty());
         assert!(rendered.link_for_source_index(0).is_none());
         assert!(rendered.link_for_source_index(5).is_none());
-    }
-
-    #[gpui::test]
-    fn links_as_text_preserves_formatting_without_links_or_images(cx: &mut TestAppContext) {
-        ensure_theme_initialized(cx);
-        let source = "**[Read `docs`][ref]** ![preview](data:image/png;base64,AA==) <https://example.org>\n\n[ref]: /guide";
-        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
-        cx.run_until_parked();
-        let rendered = render_markdown_entity_in_view(
-            markdown,
-            MarkdownStyle {
-                links_as_text: true,
-                ..Default::default()
-            },
-            None,
-            None,
-            cx,
-        );
-        assert!(rendered.links.is_empty());
-        assert!(rendered.image_links.is_empty());
-        let text = rendered
-            .lines
-            .iter()
-            .map(|line| line.layout.wrapped_text())
-            .collect::<String>();
-        assert_eq!(text, "Read docs (/guide) preview https://example.org");
     }
 
     #[gpui::test]
@@ -8358,43 +8233,37 @@ mod tests {
                 });
                 cx.run_until_parked();
                 cx.update(|window, cx| {
-                    // Quads are drawn in this order: by draw order, then in paint
-                    // order. At an equal draw order, quads are drawn before underlines.
                     let quads = window.painted_quads();
                     let selection_bounds = quads
                         .iter()
                         .find(|quad| quad.background == Background::from(gpui::red()))
                         .expect("selection is painted")
                         .bounds;
-                    // A quad can be painted as several pieces.
-                    let positions_for_color = |color| {
-                        let positions = quads
+                    let order_for_color = |color| {
+                        let orders = quads
                             .iter()
-                            .enumerate()
-                            .filter(|(_, quad)| {
+                            .filter(|quad| {
                                 quad.background == Background::from(color)
                                     && quad.bounds.intersects(&selection_bounds)
                             })
-                            .map(|(position, _)| position)
+                            .map(|quad| quad.order)
                             .collect::<Vec<_>>();
-                        let first = *positions.first().expect("quad is painted");
-                        let last = *positions.last().expect("quad is painted");
-                        first..=last
+                        assert_eq!(orders.len(), 1);
+                        orders[0]
                     };
-                    let chip = positions_for_color(gpui::green());
-                    let search = positions_for_color(cx.theme().colors().search_match_background);
-                    let selection = positions_for_color(gpui::red());
-                    let selection_order = quads[*selection.end()].order;
+                    let chip_order = order_for_color(gpui::green());
+                    let search_order = order_for_color(cx.theme().colors().search_match_background);
+                    let selection_order = order_for_color(gpui::red());
                     let text_order = window
                         .painted_underlines()
                         .iter()
                         .map(|underline| underline.order)
                         .min()
                         .expect("strikethrough is painted");
-                    assert!(chip.end() < search.start());
-                    assert!(search.end() < selection.start());
+                    assert!(chip_order < search_order);
+                    assert!(search_order < selection_order);
                     assert!(
-                        selection_order <= text_order,
+                        selection_order < text_order,
                         "alignment={alignment}, text={text}, selection={selection_order}, glyphs={text_order}",
                     );
                 });
@@ -8434,22 +8303,17 @@ mod tests {
 
         let highlight_color = cx.update(|_, cx| cx.theme().colors().search_match_background);
         cx.update(|window, _| {
-            // Quads are drawn in this order: by draw order, then in paint order.
-            // At an equal draw order, quads are drawn before underlines.
             let quads = window.painted_quads();
-            let has_color = |color: Hsla| move |quad: &gpui::Quad| quad.background == color.into();
-            let last_run_background = quads
-                .iter()
-                .rposition(has_color(run_background_color))
-                .expect("link background should be painted");
-            let first_highlight = quads
-                .iter()
-                .position(has_color(highlight_color))
-                .expect("search highlight should be painted");
-            let last_highlight = quads
-                .iter()
-                .rposition(has_color(highlight_color))
-                .expect("search highlight should be painted");
+            let order_of_quad_with = |color: Hsla| {
+                quads
+                    .iter()
+                    .find(|quad| quad.background == color.into())
+                    .map(|quad| quad.order)
+            };
+            let run_background_order =
+                order_of_quad_with(run_background_color).expect("link background should be painted");
+            let highlight_order =
+                order_of_quad_with(highlight_color).expect("search highlight should be painted");
             // Strikethroughs are painted in the same layer as the glyphs
             let text_order = window
                 .painted_underlines()
@@ -8458,11 +8322,11 @@ mod tests {
                 .min()
                 .expect("strikethrough should be painted");
             assert!(
-                last_run_background < first_highlight,
+                run_background_order < highlight_order,
                 "text run backgrounds must not cover search highlights"
             );
             assert!(
-                quads[last_highlight].order <= text_order,
+                highlight_order < text_order,
                 "search highlight must be drawn below the text, otherwise opaque theme colors hide it"
             );
         });
@@ -8612,66 +8476,6 @@ mod tests {
             COMMONMARK_CODE_BLOCK_EXAMPLES.len(),
             failures.join("\n\n")
         );
-    }
-
-    #[gpui::test]
-    fn test_parsing_painted_markdown_does_not_redraw_cached_siblings(cx: &mut TestAppContext) {
-        ensure_theme_initialized(cx);
-        let markdown = cx.new(|cx| Markdown::new("Hello".into(), None, None, cx));
-        let sibling_renders = Rc::new(Cell::new(0));
-        let sibling = cx.new(|_| RenderCounter(sibling_renders.clone()));
-        let rendered_text = Rc::new(RefCell::new(None));
-        let (_, cx) = cx.add_window_view({
-            let markdown = markdown.clone();
-            let rendered_text = rendered_text.clone();
-            move |_, _| MarkdownWithCachedSibling {
-                markdown,
-                sibling,
-                rendered_text,
-            }
-        });
-        cx.run_until_parked();
-        let initial_sibling_renders = sibling_renders.get();
-
-        markdown.update(cx, |markdown, cx| markdown.append(" world", cx));
-        cx.run_until_parked();
-
-        let rendered_text = rendered_text.borrow().clone().unwrap();
-        assert_eq!(
-            rendered_text
-                .text_for_range(0.."Hello world".len())
-                .trim_end(),
-            "Hello world"
-        );
-        assert_eq!(sibling_renders.get(), initial_sibling_renders);
-    }
-
-    #[gpui::test]
-    fn test_parsing_redraws_markdown_shown_only_once_parsed(cx: &mut TestAppContext) {
-        ensure_theme_initialized(cx);
-        let markdown = cx.new(|cx| Markdown::new("Hello".into(), None, None, cx));
-        let rendered_text = Rc::new(RefCell::new(None));
-        let child = cx.new(|_| MarkdownOnceParsed {
-            markdown: markdown.clone(),
-            rendered_text: rendered_text.clone(),
-        });
-        let (_, cx) = cx.add_window_view({
-            let child = child.clone();
-            |_, _| CachedChild(child)
-        });
-        cx.run_until_parked();
-
-        let text = rendered_text.borrow().clone().unwrap();
-        assert_eq!(text.text_for_range(0.."Hello".len()).trim_end(), "Hello");
-
-        markdown.update(cx, |markdown, cx| markdown.append(" world", cx));
-        child.update(cx, |_, cx| cx.notify());
-        assert!(markdown.read_with(cx, |markdown, _| markdown.is_parsing()));
-        cx.run_until_parked();
-
-        let text = rendered_text.borrow().clone().unwrap();
-        let range = 0.."Hello world".len();
-        assert_eq!(text.text_for_range(range).trim_end(), "Hello world");
     }
 
     const WRAPPED_LINK_TABLE: &str = indoc::indoc! {r#"
@@ -8928,6 +8732,14 @@ mod tests {
         rendered_text: Rc<RefCell<Option<RenderedText>>>,
     }
 
+    impl IntoElement for CapturingMarkdownElement {
+        type Element = Self;
+
+        fn into_element(self) -> Self::Element {
+            self
+        }
+    }
+
     impl Element for CapturingMarkdownElement {
         type RequestLayoutState = RenderedMarkdown;
         type PrepaintState = Hitbox;
@@ -8984,70 +8796,6 @@ mod tests {
                 cx,
             );
             *self.rendered_text.borrow_mut() = Some(rendered_markdown.text.clone());
-        }
-    }
-
-    struct RenderCounter(Rc<Cell<usize>>);
-
-    impl Render for RenderCounter {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            self.0.set(self.0.get() + 1);
-            div().size_full()
-        }
-    }
-
-    struct MarkdownWithCachedSibling {
-        markdown: Entity<Markdown>,
-        sibling: Entity<RenderCounter>,
-        rendered_text: Rc<RefCell<Option<RenderedText>>>,
-    }
-
-    impl Render for MarkdownWithCachedSibling {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size_full()
-                .child(CapturingMarkdownElement {
-                    markdown_element: MarkdownElement::new(
-                        self.markdown.clone(),
-                        MarkdownStyle::default(),
-                    ),
-                    rendered_text: self.rendered_text.clone(),
-                })
-                .child(
-                    self.sibling
-                        .clone()
-                        .cached(StyleRefinement::default().size_full()),
-                )
-        }
-    }
-
-    struct MarkdownOnceParsed {
-        markdown: Entity<Markdown>,
-        rendered_text: Rc<RefCell<Option<RenderedText>>>,
-    }
-
-    impl Render for MarkdownOnceParsed {
-        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let is_parsing = self.markdown.read(cx).is_parsing();
-            div().size_full().when(!is_parsing, |this| {
-                this.child(CapturingMarkdownElement {
-                    markdown_element: MarkdownElement::new(
-                        self.markdown.clone(),
-                        MarkdownStyle::default(),
-                    ),
-                    rendered_text: self.rendered_text.clone(),
-                })
-            })
-        }
-    }
-
-    struct CachedChild(Entity<MarkdownOnceParsed>);
-
-    impl Render for CachedChild {
-        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            self.0
-                .clone()
-                .cached(StyleRefinement::default().size_full())
         }
     }
 

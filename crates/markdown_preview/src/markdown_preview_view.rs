@@ -17,8 +17,8 @@ use editor::{
 use gpui::{
     Action, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
     Focusable, Global, ImageSource, InteractiveElement, IntoElement, IsZero, Pixels, Render,
-    Resource, RetainAllImageCache, ScrollHandle, SharedString, SharedUri, Subscription, Task,
-    WeakEntity, Window, point, px,
+    Resource, ScrollHandle, SharedString, SharedUri, Subscription, Task, WeakEntity, Window, point,
+    px,
 };
 use language::{Buffer, LanguageRegistry};
 use markdown::{
@@ -26,7 +26,7 @@ use markdown::{
     MarkdownOptions, MarkdownStyle,
 };
 use project::search::SearchQuery;
-use project::{Project, ProjectPath, image_store};
+use project::{Project, ProjectPath};
 use settings::{SeedQuerySetting, Settings, update_settings_file};
 use theme::{SystemAppearance, Theme, ThemeRegistry};
 use theme_settings::ThemeSettings;
@@ -53,6 +53,7 @@ use workspace::{
 };
 use zed_actions::{DecreaseBufferFontSize, IncreaseBufferFontSize, ResetBufferFontSize};
 
+use crate::image_cache::MarkdownImageCache;
 use crate::markdown_preview_settings::MarkdownPreviewSettings;
 use crate::{
     CloseAndReturnToEditor, OpenFollowingPreview, OpenPreview, OpenPreviewToTheSide, ScrollDown,
@@ -77,7 +78,7 @@ pub struct MarkdownPreviewView {
     _markdown_subscription: Subscription,
     active_source_index: Option<usize>,
     scroll_handle: ScrollHandle,
-    image_cache: Entity<RetainAllImageCache>,
+    image_cache: Entity<MarkdownImageCache>,
     base_directory: Option<PathBuf>,
     pending_update_task: Option<Task<Result<()>>>,
     hovered_url: Option<SharedString>,
@@ -422,7 +423,7 @@ impl MarkdownPreviewView {
                 markdown,
                 active_source_index: None,
                 scroll_handle: ScrollHandle::new(),
-                image_cache: RetainAllImageCache::new(cx),
+                image_cache: MarkdownImageCache::new(cx),
                 base_directory: None,
                 pending_update_task: None,
                 hovered_url: None,
@@ -1127,6 +1128,7 @@ impl MarkdownPreviewView {
             .show_root_block_markers()
             .image_resolver({
                 let base_directory = self.base_directory.clone();
+                let image_cache = self.image_cache.clone();
                 move |dest_url, cx| {
                     resolve_preview_image(
                         dest_url,
@@ -1135,6 +1137,7 @@ impl MarkdownPreviewView {
                         project.as_ref(),
                         source_project_path.as_ref(),
                         PathStyle::local(),
+                        &image_cache,
                         cx,
                     )
                 }
@@ -1256,7 +1259,7 @@ fn handle_url_click(
     if path_part.is_empty() {
         if let Some(fragment) = fragment {
             let view = view.clone();
-            let slug = SharedString::from(fragment);
+            let slug = SharedString::from(fragment.to_string());
             window.defer(cx, move |window, cx| {
                 if let Some(view) = view.upgrade() {
                     let markdown = view.read(cx).markdown.clone();
@@ -1285,8 +1288,8 @@ fn handle_url_click(
         }
     } else {
         open_preview_url(
-            SharedString::from(path_part),
-            fragment.map(SharedString::from),
+            SharedString::from(path_part.to_string()),
+            fragment.map(|fragment| SharedString::from(fragment.to_string())),
             base_directory,
             Some(view.clone()),
             workspace,
@@ -1530,6 +1533,7 @@ fn resolve_preview_image(
     project: Option<&Entity<Project>>,
     source_project_path: Option<&ProjectPath>,
     client_path_style: PathStyle,
+    image_cache: &Entity<MarkdownImageCache>,
     cx: &App,
 ) -> Option<ImageSource> {
     if dest_url.starts_with("data:") {
@@ -1563,7 +1567,8 @@ fn resolve_preview_image(
                 .worktree_for_id(project_path.worktree_id, cx)
                 .is_some_and(|worktree| !worktree.read(cx).is_local());
             if is_remote {
-                return Some(image_store::project_image_source(
+                return Some(cached_project_image_source(
+                    image_cache,
                     project.downgrade(),
                     project_path,
                 ));
@@ -1580,20 +1585,31 @@ fn resolve_preview_image(
 
     let path = if let (Some(stripped), Some(root)) = (workspace_relative_path, workspace_directory)
     {
-        // A second leading separator leaves a rooted path, which would replace
-        // the workspace root when joined.
-        if client_path_style.has_root(Path::new(stripped)) {
-            return None;
-        }
-        client_path_style.normalize_lexically(client_path_style.join(root, stripped))
+        client_path_style.join_path(root, stripped).ok()?
     } else if client_path_style.has_root(Path::new(&decoded)) {
         PathBuf::from(decoded)
     } else {
-        client_path_style.normalize_lexically(client_path_style.join(base_directory?, decoded))
+        client_path_style.join_path(base_directory?, decoded).ok()?
     };
 
     path.exists()
         .then(|| ImageSource::Resource(Resource::Path(Arc::from(path.as_path()))))
+}
+
+/// Builds an image source that loads through the preview's own image cache, so
+/// the decoded image can be evicted once the preview stops drawing it.
+fn cached_project_image_source(
+    image_cache: &Entity<MarkdownImageCache>,
+    project: WeakEntity<Project>,
+    path: ProjectPath,
+) -> ImageSource {
+    let image_cache = image_cache.downgrade();
+    ImageSource::from(move |window: &mut Window, cx: &mut App| {
+        let image_cache = image_cache.upgrade()?;
+        image_cache.update(cx, |cache, cx| {
+            cache.load_project_image(project.clone(), path.clone(), window, cx)
+        })
+    })
 }
 
 fn resolve_project_path_for_preview_image(
@@ -1621,7 +1637,8 @@ fn resolve_project_path_for_preview_image(
             .into_owned()
     } else {
         let joined_path = path_style
-            .normalize_lexically(path_style.join(source_directory.as_std_path(), decoded_path));
+            .join_path(source_directory.as_std_path(), decoded_path)
+            .ok()?;
         RelPath::new(&joined_path, path_style).ok()?.into_owned()
     };
 
@@ -1730,7 +1747,7 @@ impl Item for MarkdownPreviewView {
                 let title = editor_state.editor.read(cx).tab_content_text(detail, cx);
                 format!("Preview {title}").into()
             })
-            .unwrap_or_else(|| SharedString::from("Markdown Preview"))
+            .unwrap_or_else(|| SharedString::from(i18n::t!("e1abc26412f50969")))
     }
 
     // Save As writes the source file, so suggest its name rather than the tab text, which can be a
@@ -1902,6 +1919,8 @@ impl Item for MarkdownPreviewView {
     }
 
     fn deactivated(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.image_cache
+            .update(cx, |image_cache, cx| image_cache.retire_all(cx));
         if let Some(nav_history) = self.nav_history.as_mut() {
             nav_history.push::<()>(None, None, cx);
         }
@@ -1910,6 +1929,8 @@ impl Item for MarkdownPreviewView {
 
 impl Render for MarkdownPreviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.image_cache
+            .update(cx, |image_cache, cx| image_cache.begin_frame(cx));
         let preview_theme = self.resolve_preview_theme(cx);
         let bg_color = preview_theme
             .as_ref()
@@ -2393,6 +2414,7 @@ mod tests {
         MarkdownPreviewView, filter_non_rendered_matches, open_preview_url,
         reset_persisted_font_size,
     };
+    use crate::image_cache::MarkdownImageCache;
 
     #[test]
     fn filters_matches_in_non_rendered_link_source() {
@@ -2570,6 +2592,7 @@ mod tests {
         let workspace_directory = tree.path();
         let base_directory = markdown_fixture_directory(&tree);
         let image_file = workspace_directory.join("test_image.png");
+        let image_cache = MarkdownImageCache::new(cx);
 
         for workspace_root_relative_path in ["/test_image.png", "\\test_image.png"] {
             let resolved = resolve_preview_image(
@@ -2579,6 +2602,7 @@ mod tests {
                 None,
                 None,
                 PathStyle::local(),
+                &image_cache,
                 cx,
             );
             assert_resolved_preview_image_path(resolved, image_file.as_path());
@@ -2591,24 +2615,10 @@ mod tests {
             None,
             None,
             PathStyle::local(),
+            &image_cache,
             cx,
         );
         assert!(missing.is_none());
-
-        let outside_tree = TempTree::new(json!({ "outside.svg": "mock data" }));
-        let outside_image = outside_tree.path().join("outside.svg");
-        for workspace_root_prefix in ["/", "\\"] {
-            let outside_workspace = resolve_preview_image(
-                &format!("{workspace_root_prefix}{}", outside_image.display()),
-                Some(&base_directory),
-                Some(workspace_directory),
-                None,
-                None,
-                PathStyle::local(),
-                cx,
-            );
-            assert!(outside_workspace.is_none());
-        }
     }
 
     #[gpui::test]
@@ -2624,6 +2634,7 @@ mod tests {
         };
 
         let resolved = cx.update(|cx| {
+            let image_cache = MarkdownImageCache::new(cx);
             resolve_preview_image(
                 "images/example.png",
                 Some(Path::new("/remote/project/docs")),
@@ -2631,12 +2642,14 @@ mod tests {
                 Some(&project),
                 Some(&source_project_path),
                 PathStyle::local(),
+            &image_cache,
                 cx,
             )
         });
         assert!(matches!(resolved, Some(ImageSource::Custom(_))));
 
         let outside_worktree = cx.update(|cx| {
+            let image_cache = MarkdownImageCache::new(cx);
             resolve_preview_image(
                 "../../outside/example.png",
                 Some(Path::new("/remote/project/docs")),
@@ -2644,6 +2657,7 @@ mod tests {
                 Some(&project),
                 Some(&source_project_path),
                 PathStyle::local(),
+            &image_cache,
                 cx,
             )
         });
@@ -2665,6 +2679,7 @@ mod tests {
         };
 
         let resolved = cx.update(|cx| {
+            let image_cache = MarkdownImageCache::new(cx);
             resolve_preview_image(
                 "images/example.png",
                 Some(Path::new("/remote/project/docs")),
@@ -2672,6 +2687,7 @@ mod tests {
                 Some(&project),
                 Some(&source_project_path),
                 PathStyle::Windows,
+                &image_cache,
                 cx,
             )
         });
@@ -2708,6 +2724,7 @@ mod tests {
         };
 
         let resolved = cx.update(|cx| {
+            let image_cache = MarkdownImageCache::new(cx);
             resolve_preview_image(
                 "/images/root.png",
                 Some(Path::new("/remote/project/docs")),
@@ -2715,6 +2732,7 @@ mod tests {
                 Some(&project),
                 Some(&source_project_path),
                 PathStyle::Windows,
+                &image_cache,
                 cx,
             )
         });
@@ -3181,49 +3199,6 @@ mod tests {
             scroll_offset.y < px(0.),
             "a new preview should scroll down to the linked position, got {scroll_offset:?}"
         );
-    }
-
-    #[gpui::test]
-    async fn preview_does_not_offer_read_only_toggle(cx: &mut TestAppContext) {
-        let app_state = init_test(cx);
-        app_state
-            .fs
-            .as_fake()
-            .insert_tree(path!("/dir"), json!({ "notes.md": "# Notes\n" }))
-            .await;
-
-        cx.update(|cx| {
-            open_paths(
-                &[PathBuf::from(path!("/dir/notes.md"))],
-                app_state.clone(),
-                workspace::OpenOptions::default(),
-                cx,
-            )
-        })
-        .await
-        .unwrap();
-
-        let multi_workspace = cx.update(|cx| cx.windows()[0].downcast::<MultiWorkspace>().unwrap());
-        multi_workspace
-            .update(cx, |multi_workspace, window, cx| {
-                let workspace = multi_workspace.workspace().clone();
-                let editor = workspace
-                    .read(cx)
-                    .active_item(cx)
-                    .and_then(|item| item.act_as::<Editor>(cx))
-                    .unwrap();
-                let preview = workspace.update(cx, |workspace, cx| {
-                    MarkdownPreviewView::create_markdown_view(workspace, editor.clone(), window, cx)
-                });
-
-                assert_eq!(preview.read_only_toggle_buffer(cx), None);
-                preview.toggle_read_only(window, cx);
-                assert_eq!(
-                    editor.read(cx).capability(cx),
-                    language::Capability::ReadWrite
-                );
-            })
-            .unwrap();
     }
 
     #[gpui::test]

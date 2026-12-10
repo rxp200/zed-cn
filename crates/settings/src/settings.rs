@@ -1,8 +1,10 @@
 mod base_keymap_setting;
 mod content_into_gpui;
+mod editable_setting_control;
 mod editorconfig_store;
 mod granted_write_path;
 mod keymap_file;
+pub mod language;
 mod settings_file;
 mod settings_store;
 mod vscode_import;
@@ -33,6 +35,7 @@ use util::asset_str;
 pub use ::settings_content::*;
 pub use base_keymap_setting::*;
 pub use content_into_gpui::IntoGpui;
+pub use editable_setting_control::*;
 pub use editorconfig_store::{
     Editorconfig, EditorconfigEvent, EditorconfigProperties, EditorconfigStore,
 };
@@ -46,7 +49,7 @@ pub use settings_json::*;
 pub use settings_store::{
     DefaultSemanticTokenRules, InvalidSettingsError, LSP_SETTINGS_SCHEMA_URL_PREFIX,
     LocalSettingsKind, LocalSettingsPath, MigrationStatus, Settings, SettingsFile,
-    SettingsJsonSchemaParams, SettingsLocation, SettingsParseResult, SettingsStore,
+    SettingsJsonSchemaParams, SettingsKey, SettingsLocation, SettingsParseResult, SettingsStore,
 };
 
 pub use vscode_import::{VsCodeSettings, VsCodeSettingsSource};
@@ -145,6 +148,7 @@ pub fn init(cx: &mut App) {
     let settings = SettingsStore::new(cx, &default_settings());
     cx.set_global(settings);
     SettingsStore::observe_active_settings_profile_name(cx).detach();
+    language::init(cx);
 }
 
 pub fn default_settings() -> Cow<'static, str> {

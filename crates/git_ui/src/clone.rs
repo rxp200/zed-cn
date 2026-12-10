@@ -29,7 +29,7 @@ pub fn clone_and_open(
             let repo_name = repo_url
                 .split('/')
                 .next_back()
-                .map(|name| name.trim_suffix(".git"))
+                .map(|name| name.strip_suffix(".git").unwrap_or(name))
                 .unwrap_or("repository")
                 .to_owned();
 
@@ -71,9 +71,9 @@ pub fn clone_and_open(
                 cx.update(|window, cx| {
                     window.prompt(
                         gpui::PromptLevel::Info,
-                        &format!("Git Clone: {}", repo_name),
+                        &i18n::t_args!("be19dc5539718d2e", repo_name),
                         None,
-                        &["Add repo to project", "Open repo in new project"],
+                        &[i18n::t!("a4e92fcf576fc4c0"), i18n::t!("4647972c2fdd1ac3")],
                         cx,
                     )
                 })

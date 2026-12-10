@@ -836,7 +836,8 @@ fn handle_postprocessing() -> Result<()> {
 
         title_tag_contents
             .trim()
-            .trim_suffix("- Zed")
+            .strip_suffix("- Zed")
+            .unwrap_or(title_tag_contents)
             .trim()
             .to_string()
     }

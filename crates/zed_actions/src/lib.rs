@@ -345,6 +345,14 @@ pub struct OpenWorktreeInNewWindow {
     pub path: PathBuf,
 }
 
+/// Imports an existing worktree into the project that is already open.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Action)]
+#[action(namespace = git)]
+#[serde(deny_unknown_fields)]
+pub struct ImportWorktree {
+    pub path: PathBuf,
+}
+
 pub mod git {
     use gpui::actions;
 
@@ -357,6 +365,8 @@ pub mod git {
             Switch,
             /// Selects a different repository.
             SelectRepo,
+            /// Filter remotes.
+            FilterRemotes,
             /// Create a git remote.
             CreateRemote,
             /// Opens the git branch selector.
@@ -427,19 +437,6 @@ pub mod project_panel {
         ]
     );
 }
-
-pub mod auto_update {
-    use gpui::actions;
-
-    actions!(
-        auto_update,
-        [
-            /// Checks for available updates.
-            Check,
-        ]
-    );
-}
-
 pub mod feedback {
     use gpui::actions;
 
@@ -593,6 +590,8 @@ pub mod agent {
             /// Opens the agent settings UI.
             #[action(deprecated_aliases = ["agent::OpenConfiguration"])]
             OpenSettings,
+            /// Opens the agent onboarding modal.
+            OpenOnboardingModal,
             /// Resets the agent onboarding state.
             ResetOnboarding,
             /// Starts a chat conversation with the agent.
@@ -600,8 +599,6 @@ pub mod agent {
             /// Toggles the language model selector dropdown.
             #[action(deprecated_aliases = ["assistant::ToggleModelSelector", "assistant2::ToggleModelSelector"])]
             ToggleModelSelector,
-            /// Cycles through favorited models in the ACP model selector.
-            CycleFavoriteModels,
             /// Triggers re-authentication on Gemini
             ReauthenticateAgent,
             /// Logs out of the current external agent
@@ -823,6 +820,13 @@ actions!(
     ]
 );
 actions!(
+    git_onboarding,
+    [
+        /// Opens the git integration onboarding modal.
+        OpenGitIntegrationOnboarding
+    ]
+);
+actions!(
     call_hierarchy,
     [ShowIncomingCalls, ShowOutgoingCalls, ToggleDirection]
 );
@@ -921,6 +925,20 @@ pub mod preview {
                 OpenPreview,
                 /// Opens an SVG preview in a split pane.
                 OpenPreviewToTheSide,
+            ]
+        );
+    }
+
+    pub mod web {
+        use gpui::actions;
+
+        actions!(
+            web,
+            [
+                /// Opens the current HTML file in a live browser preview.
+                OpenPreview,
+                /// Stops the live browser preview for the current workspace.
+                StopPreview,
             ]
         );
     }

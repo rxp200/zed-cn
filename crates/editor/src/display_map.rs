@@ -142,6 +142,12 @@ pub(crate) use tab_map::TabPoint;
 use tab_map::{TabPointCursor, TabSnapshot};
 use wrap_map::{WrapMap, WrapPatch, WrapPointCursor};
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum FoldStatus {
+    Folded,
+    Foldable,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct NavigationOverlayKey(TypeId);
 
@@ -160,9 +166,11 @@ pub enum HighlightKey {
     // to allow language server highlights to work over brackets.
     ColorizeBracket(usize),
     SemanticToken(u32),
+    UnmatchedBracket,
     // below is sorted lexicographically, as there is no relevant ordering for these aside from coming after the above
     BufferSearchHighlights,
     ConsoleAnsiHighlight(usize),
+    DebugStackFrameLine,
     DocumentHighlightRead,
     DocumentHighlightWrite,
     EditPredictionHighlight,
@@ -430,12 +438,16 @@ impl DisplayMap {
             }]);
             self.block_map.deferred_edits.set(edits);
             self.block_map.retain_blocks_raw(&mut |block| {
-                !companion
+                if companion
                     .read(cx)
                     .lhs_custom_block_to_balancing_block
                     .borrow()
                     .values()
                     .any(|id| *id == block.id)
+                {
+                    return false;
+                }
+                true
             });
             return;
         };
@@ -953,7 +965,9 @@ impl DisplayMap {
             .lsp_folding_crease_ids
             .remove(&buffer_id)
             .unwrap_or_default();
-        self.crease_map.remove(old_ids, &snapshot);
+        if !old_ids.is_empty() {
+            self.crease_map.remove(old_ids, &snapshot);
+        }
 
         if ranges.is_empty() {
             return;
@@ -1799,6 +1813,11 @@ impl DisplaySnapshot {
             .to_offset(self.display_point_to_inlay_point(point, bias))
     }
 
+    pub fn anchor_to_inlay_offset(&self, anchor: Anchor) -> InlayOffset {
+        self.inlay_snapshot()
+            .to_inlay_offset(anchor.to_offset(self.buffer_snapshot()))
+    }
+
     pub fn display_point_to_anchor(&self, point: DisplayPoint, bias: Bias) -> Anchor {
         self.buffer_snapshot()
             .anchor_at(point.to_offset(self, bias), bias)
@@ -1852,6 +1871,27 @@ impl DisplaySnapshot {
                 Highlights::default(),
             )
             .map(|h| h.text)
+    }
+
+    /// Returns text chunks starting at the end of the given display row in reverse until the start of the file
+    #[instrument(skip_all)]
+    pub fn reverse_text_chunks(&self, display_row: DisplayRow) -> impl Iterator<Item = &str> {
+        (0..=display_row.0).rev().flat_map(move |row| {
+            self.block_snapshot
+                .chunks(
+                    BlockRow(row)..BlockRow(row + 1),
+                    LanguageAwareStyling {
+                        tree_sitter: false,
+                        diagnostics: false,
+                    },
+                    self.masked,
+                    Highlights::default(),
+                )
+                .map(|h| h.text)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+        })
     }
 
     #[instrument(skip_all)]
@@ -2478,6 +2518,10 @@ impl DisplaySnapshot {
 
     pub fn buffer_header_height(&self) -> u32 {
         self.block_snapshot.buffer_header_height
+    }
+
+    pub fn excerpt_header_height(&self) -> u32 {
+        self.block_snapshot.excerpt_header_height
     }
 
     /// Given a `DisplayPoint`, returns another `DisplayPoint` corresponding to
@@ -4133,6 +4177,7 @@ pub mod tests {
                 ("  ".to_string(), Some(Hsla::red())),
                 ("\n".to_string(), None),
                 ("fn ".to_string(), Some(Hsla::red())),
+                ("i".to_string(), Some(Hsla::blue())),
                 ("\n".to_string(), None)
             ]
         );
@@ -4870,7 +4915,7 @@ pub mod tests {
         let buffer = cx.new(|cx| Buffer::local("initial", cx));
         let multibuffer = cx.new(|cx| MultiBuffer::singleton(buffer.clone(), cx));
 
-        // Edit the buffer. This adds it to the multibuffer's changed buffers.
+        // Edit the buffer. This sets buffer_changed_since_sync = true.
         // Importantly, do NOT call multibuffer.snapshot() yet.
         buffer.update(cx, |buffer, cx| {
             buffer.edit([(0..0, "prefix ")], None, cx);

@@ -68,7 +68,7 @@ fn show_etw_status_notification(cx: &mut App, status: Result<StatusMessage>) {
                 let output_path = output_path.clone();
                 cx.new(|cx| {
                     MessageNotification::new(message, cx)
-                        .primary_message("Show in File Manager")
+                        .primary_message(i18n::t!("d276044dad968742"))
                         .primary_on_click(move |_window, cx| {
                             cx.reveal_path(&output_path);
                             cx.emit(DismissEvent);
@@ -153,7 +153,9 @@ fn save_etw_recording(output_path: PathBuf, cx: &mut App) {
         return;
     }
 
-    let command = Command::Save { output_path };
+    let command = Command::Save {
+        output_path: output_path.clone(),
+    };
     match send_json(&mut session.writer, &command) {
         Ok(()) => {
             session.state = EtwSessionState::Stopping;

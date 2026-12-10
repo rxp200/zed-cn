@@ -561,7 +561,11 @@ pub fn is_editable_region_correct(actual_patch: &str) -> bool {
         }
     }
 
-    deletions_at_start < 3
+    if deletions_at_start >= 3 {
+        return false;
+    }
+
+    true
 }
 
 #[derive(Debug, Default, Clone, Serialize)]

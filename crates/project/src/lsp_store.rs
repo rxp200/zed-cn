@@ -70,8 +70,8 @@ use futures::{
 };
 use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use gpui::{
-    App, AppContext, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, PromptLevel,
-    SharedString, Subscription, Task, TaskExt, WeakEntity,
+    App, AppContext, AsyncApp, Context, Entity, EventEmitter, PromptLevel, SharedString,
+    Subscription, Task, TaskExt, WeakEntity,
 };
 use http_client::HttpClient;
 use itertools::Itertools as _;
@@ -79,9 +79,10 @@ use language::{
     Bias, BinaryStatus, Buffer, BufferRow, BufferSnapshot, CachedLspAdapter, Capability, CodeLabel,
     CodeLabelExt, Diagnostic, DiagnosticEntry, DiagnosticMessage, DiagnosticSet,
     DiagnosticSourceKind, Diff, File as _, Language, LanguageAwareStyling, LanguageName,
-    LanguageRegistry, LocalFile, LspAdapter, LspAdapterDelegate, ManifestDelegate, ManifestName,
-    ModelineSettings, OffsetUtf16, Patch, PointUtf16, RelatedInformation, RelatedLocation,
-    TextBufferSnapshot, ToOffset, ToOffsetUtf16, ToPointUtf16, Toolchain, Transaction, Unclipped,
+    LanguageRegistry, LocalFile, LspAdapter, LspAdapterDelegate, LspInstaller, ManifestDelegate,
+    ManifestName, ModelineSettings, OffsetUtf16, Patch, PointUtf16, RelatedInformation,
+    RelatedLocation, TextBufferSnapshot, ToOffset, ToOffsetUtf16, ToPointUtf16, Toolchain,
+    Transaction, Unclipped,
     language_settings::{
         AllLanguageSettings, FormatOnSave, Formatter, LanguageSettings, LineEndingSetting,
         all_language_settings,
@@ -424,6 +425,19 @@ enum LanguageServerStartMode {
 }
 
 impl LocalLspStore {
+    /// Returns the running language server for the given ID. Note if the language server is starting, it will not be returned.
+    pub fn running_language_server_for_id(
+        &self,
+        id: LanguageServerId,
+    ) -> Option<&Arc<LanguageServer>> {
+        let language_server_state = self.language_servers.get(&id)?;
+
+        match language_server_state {
+            LanguageServerState::Running { server, .. } => Some(server),
+            LanguageServerState::Starting { .. } => None,
+        }
+    }
+
     fn can_start_language_server(&self, name: &LanguageServerName) -> bool {
         self.language_server_start_overrides
             .get(name)
@@ -3689,6 +3703,7 @@ impl LocalLspStore {
         Ok(transaction)
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn edits_from_lsp(
         &mut self,
         buffer: &Entity<Buffer>,
@@ -5133,9 +5148,6 @@ impl LspStore {
                     }
                 }
             }
-            BufferStoreEvent::BufferDropped(buffer_id) => {
-                self.cleanup_buffer_lsp_data(*buffer_id);
-            }
             _ => {}
         }
     }
@@ -5154,9 +5166,6 @@ impl LspStore {
                 cx.subscribe(worktree, |this, worktree, event, cx| match event {
                     worktree::Event::UpdatedEntries(changes) => {
                         this.update_local_worktree_language_servers(&worktree, changes, cx);
-                    }
-                    worktree::Event::UpdatedRootAbsPath { old } => {
-                        this.reopen_buffers_after_root_move(&worktree, old, cx);
                     }
                     worktree::Event::UpdatedGitRepositories(_)
                     | worktree::Event::DeletedEntry(_)
@@ -5177,52 +5186,6 @@ impl LspStore {
             | WorktreeStoreEvent::WorktreeUpdatedGitRepositories(..)
             | WorktreeStoreEvent::WorktreeDeletedEntry(..)
             | WorktreeStoreEvent::WorktreeUpdatedRootRepoCommonDir(..) => {}
-        }
-    }
-
-    /// Buffers of a moved worktree root keep their worktree-relative paths, so
-    /// no `BufferChangedFilePath` is emitted for them, yet their URIs change.
-    /// Close each one under its old URI and reopen it under the new one.
-    fn reopen_buffers_after_root_move(
-        &mut self,
-        worktree: &Entity<Worktree>,
-        old_root: &SanitizedPath,
-        cx: &mut Context<Self>,
-    ) {
-        let buffers = self
-            .buffer_store
-            .read(cx)
-            .buffers()
-            .filter_map(|buffer| {
-                let file = File::from_dyn(buffer.read(cx).file())?;
-                (file.worktree == *worktree).then(|| (buffer, file.path.clone()))
-            })
-            .collect::<Vec<_>>();
-        let Some(local) = self.as_local_mut() else {
-            return;
-        };
-        for (buffer, path) in buffers {
-            if !local
-                .registered_buffers
-                .contains_key(&buffer.read(cx).remote_id())
-            {
-                continue;
-            }
-            let old_abs_path = if path.is_empty() {
-                old_root.as_path().to_path_buf()
-            } else {
-                old_root.as_path().join(path.as_std_path())
-            };
-            let Some(old_uri) = file_path_to_lsp_url(&old_abs_path).log_err() else {
-                continue;
-            };
-            local.unregister_buffer_from_language_servers(&buffer, &old_uri, cx);
-            local.register_buffer_with_language_servers(
-                &buffer,
-                HashSet::default(),
-                LanguageServerStartMode::Automatic,
-                cx,
-            );
         }
     }
 
@@ -5451,7 +5414,8 @@ impl LspStore {
                     *refcount
                 };
                 if refcount == 0 {
-                    lsp_store.cleanup_buffer_lsp_data(buffer_id);
+                    lsp_store.lsp_data.remove(&buffer_id);
+                    lsp_store.buffer_reload_tasks.remove(&buffer_id);
                     let local = lsp_store.as_local_mut().unwrap();
                     local.registered_buffers.remove(&buffer_id);
 
@@ -6383,17 +6347,16 @@ impl LspStore {
 
             let id = lsp_request.id();
             let _cleanup = if status.is_some() {
-                let token = ProgressToken::String(SharedString::from(format!("zed-request-{id}")));
                 cx.update(|cx| {
                     this.update(cx, |this, cx| {
                         this.on_lsp_work_start(
                             language_server.server_id(),
-                            token.clone(),
+                            ProgressToken::Number(id),
                             LanguageServerProgress {
                                 is_disk_based_diagnostics_progress: false,
                                 is_cancellable: false,
-                                title: status.clone(),
-                                message: None,
+                                title: None,
+                                message: status.clone(),
                                 percentage: None,
                                 last_update_at: cx.background_executor().now(),
                             },
@@ -6406,7 +6369,11 @@ impl LspStore {
                 Some(defer(|| {
                     cx.update(|cx| {
                         this.update(cx, |this, cx| {
-                            this.on_lsp_work_end(language_server.server_id(), token, cx);
+                            this.on_lsp_work_end(
+                                language_server.server_id(),
+                                ProgressToken::Number(id),
+                                cx,
+                            );
                         })
                     })
                     .log_err();
@@ -6558,7 +6525,7 @@ impl LspStore {
                             worktree_path,
                             language.name(),
                             language.manifest(),
-                            delegate,
+                            delegate.clone(),
                             cx,
                         )
                         .collect::<Vec<_>>();
@@ -12309,7 +12276,9 @@ impl LspStore {
                         if progress.percentage.is_some() {
                             entry.percentage = progress.percentage;
                         }
-                        entry.is_cancellable = progress.is_cancellable;
+                        if progress.is_cancellable != entry.is_cancellable {
+                            entry.is_cancellable = progress.is_cancellable;
+                        }
                         did_update = true;
                     }
                 }
@@ -14421,11 +14390,6 @@ impl LspStore {
                 buffer_servers.remove(&for_server);
             }
         }
-    }
-
-    fn cleanup_buffer_lsp_data(&mut self, buffer_id: BufferId) {
-        self.lsp_data.remove(&buffer_id);
-        self.buffer_reload_tasks.remove(&buffer_id);
     }
 
     pub fn result_id_for_buffer_pull(
@@ -16915,8 +16879,6 @@ pub enum CompletionDocumentation {
     MultiLinePlainText(SharedString),
     /// Markdown documentation.
     MultiLineMarkdown(SharedString),
-    /// Markdown displayed as a noninteractive label.
-    NonInteractiveMarkdown(SharedString),
     /// Both single line and multiple lines of plain text documentation.
     SingleLineAndMultiLinePlainText {
         single_line: SharedString,
@@ -16931,8 +16893,7 @@ impl CompletionDocumentation {
             CompletionDocumentation::Undocumented => "".into(),
             CompletionDocumentation::SingleLine(s) => s.clone(),
             CompletionDocumentation::MultiLinePlainText(s) => s.clone(),
-            CompletionDocumentation::MultiLineMarkdown(s)
-            | CompletionDocumentation::NonInteractiveMarkdown(s) => s.clone(),
+            CompletionDocumentation::MultiLineMarkdown(s) => s.clone(),
             CompletionDocumentation::SingleLineAndMultiLinePlainText { single_line, .. } => {
                 single_line.clone()
             }
@@ -16982,6 +16943,92 @@ pub fn glob_literal_prefix(glob: &Path) -> PathBuf {
         .collect()
 }
 
+pub struct SshLspAdapter {
+    name: LanguageServerName,
+    binary: LanguageServerBinary,
+    initialization_options: Option<String>,
+    code_action_kinds: Option<Vec<CodeActionKind>>,
+}
+
+impl SshLspAdapter {
+    pub fn new(
+        name: LanguageServerName,
+        binary: LanguageServerBinary,
+        initialization_options: Option<String>,
+        code_action_kinds: Option<String>,
+    ) -> Self {
+        Self {
+            name,
+            binary,
+            initialization_options,
+            code_action_kinds: code_action_kinds
+                .as_ref()
+                .and_then(|c| serde_json::from_str(c).ok()),
+        }
+    }
+}
+
+impl LspInstaller for SshLspAdapter {
+    type BinaryVersion = ();
+    async fn check_if_user_installed(
+        &self,
+        _: &Arc<dyn LspAdapterDelegate>,
+        _: Option<Toolchain>,
+        _: &AsyncApp,
+    ) -> Option<LanguageServerBinary> {
+        Some(self.binary.clone())
+    }
+
+    async fn cached_server_binary(
+        &self,
+        _: PathBuf,
+        _: &dyn LspAdapterDelegate,
+    ) -> Option<LanguageServerBinary> {
+        None
+    }
+
+    async fn fetch_latest_server_version(
+        &self,
+        _: &Arc<dyn LspAdapterDelegate>,
+        _: bool,
+        _: &mut AsyncApp,
+    ) -> Result<()> {
+        anyhow::bail!("SshLspAdapter does not support fetch_latest_server_version")
+    }
+
+    fn fetch_server_binary(
+        &self,
+        _: (),
+        _: PathBuf,
+        _: &Arc<dyn LspAdapterDelegate>,
+    ) -> impl Send + Future<Output = Result<LanguageServerBinary>> + use<> {
+        async { anyhow::bail!("SshLspAdapter does not support fetch_server_binary") }
+    }
+}
+
+#[async_trait(?Send)]
+impl LspAdapter for SshLspAdapter {
+    fn name(&self) -> LanguageServerName {
+        self.name.clone()
+    }
+
+    async fn initialization_options(
+        self: Arc<Self>,
+        _: &Arc<dyn LspAdapterDelegate>,
+        _: &mut AsyncApp,
+    ) -> Result<Option<serde_json::Value>> {
+        let Some(options) = &self.initialization_options else {
+            return Ok(None);
+        };
+        let result = serde_json::from_str(options)?;
+        Ok(result)
+    }
+
+    fn code_action_kinds(&self) -> Option<Vec<CodeActionKind>> {
+        self.code_action_kinds.clone()
+    }
+}
+
 pub fn language_server_settings<'a>(
     delegate: &'a dyn LspAdapterDelegate,
     language: &LanguageServerName,
@@ -17010,7 +17057,6 @@ pub struct LocalLspAdapterDelegate {
     worktree: worktree::Snapshot,
     fs: Arc<dyn Fs>,
     http_client: Arc<dyn HttpClient>,
-    background_executor: BackgroundExecutor,
     language_registry: Arc<LanguageRegistry>,
     load_shell_env_task: Shared<Task<Option<HashMap<String, String>>>>,
 }
@@ -17033,7 +17079,6 @@ impl LocalLspAdapterDelegate {
             worktree: worktree.read(cx).snapshot(),
             fs,
             http_client,
-            background_executor: cx.background_executor().clone(),
             language_registry,
             load_shell_env_task,
         })
@@ -17068,10 +17113,6 @@ impl LspAdapterDelegate for LocalLspAdapterDelegate {
 
     fn http_client(&self) -> Arc<dyn HttpClient> {
         self.http_client.clone()
-    }
-
-    fn background_executor(&self) -> &BackgroundExecutor {
-        &self.background_executor
     }
 
     fn worktree_id(&self) -> WorktreeId {
@@ -17187,10 +17228,14 @@ impl LspAdapterDelegate for LocalLspAdapterDelegate {
 
     async fn language_server_download_dir(&self, name: &LanguageServerName) -> Option<Arc<Path>> {
         let dir = self.language_registry.language_server_download_dir(name)?;
-        smol::fs::create_dir_all(&dir)
-            .await
-            .context("failed to create container directory")
-            .log_err()?;
+
+        if !dir.exists() {
+            smol::fs::create_dir_all(&dir)
+                .await
+                .context("failed to create container directory")
+                .log_err()?;
+        }
+
         Some(dir)
     }
 

@@ -128,10 +128,6 @@ struct Args {
     /// Will attempt to give the correct command to run
     #[arg(long)]
     system_specs: bool,
-    /// Print a JSON snapshot of the running Zed's GPUI and platform state
-    /// (windows, displays, frame scheduling, cursor), for debugging.
-    #[arg(long)]
-    debug_state: bool,
     /// Open the project in a dev container.
     ///
     /// Automatically triggers "Reopen in Dev Container" if a `.devcontainer/`
@@ -157,6 +153,11 @@ struct Args {
     /// by having Zed act like netcat communicating over a Unix socket.
     #[arg(long, hide = true)]
     askpass: Option<String>,
+
+    /// Connects to an SSH target through an HTTP CONNECT or SOCKS5 proxy, acting as ssh's
+    /// `ProxyCommand` helper.
+    #[arg(long, hide = true, num_args = 3, value_names = ["PROXY_URL", "HOST", "PORT"])]
+    ssh_proxy: Option<Vec<String>>,
 }
 
 /// Returns whether a `--diff` argument refers to an existing path, allowing a
@@ -432,9 +433,6 @@ fn parse_path_in_wsl(source: &str, wsl: &str) -> Result<String> {
 }
 
 fn main() {
-    #[cfg(target_os = "windows")]
-    sandbox::run_windows_sandbox_launcher_if_invoked();
-
     if let Err(error) = run() {
         eprintln!("error: {error:#}");
         std::process::exit(1);
@@ -475,6 +473,15 @@ fn run() -> Result<()> {
     // `zed --askpass` Makes zed operate in nc/netcat mode for use with askpass
     if let Some(socket) = &args.askpass {
         askpass::main(socket);
+        return Ok(());
+    }
+
+    // `zed --ssh-proxy` tunnels an SSH connection through an HTTP or SOCKS5 proxy.
+    if let Some(values) = &args.ssh_proxy {
+        let [proxy_url, host, port] = values.as_slice() else {
+            anyhow::bail!("--ssh-proxy requires PROXY_URL, HOST and PORT");
+        };
+        util::ssh_proxy::run(proxy_url, host, port)?;
         return Ok(());
     }
 
@@ -691,11 +698,7 @@ fn run() -> Result<()> {
                     cwd: env::current_dir().ok(),
                 };
 
-                tx.send(if args.debug_state {
-                    CliRequest::DebugState
-                } else {
-                    open_request
-                })?;
+                tx.send(open_request)?;
 
                 while let Ok(response) = rx.recv() {
                     match response {
@@ -847,9 +850,11 @@ mod linux {
         env,
         ffi::OsString,
         io,
-        os::unix::net::UnixDatagram,
+        os::unix::net::{SocketAddr, UnixDatagram},
         path::{Path, PathBuf},
         process::{self, ExitStatus},
+        thread,
+        time::Duration,
     };
 
     use anyhow::{Context as _, anyhow};
@@ -970,6 +975,20 @@ mod linux {
                 }
                 Err(_) => Err(anyhow!(io::Error::last_os_error())),
             }
+        }
+
+        fn wait_for_socket(
+            &self,
+            sock_addr: &SocketAddr,
+            sock: &mut UnixDatagram,
+        ) -> Result<(), std::io::Error> {
+            for _ in 0..100 {
+                thread::sleep(Duration::from_millis(10));
+                if sock.connect_addr(sock_addr).is_ok() {
+                    return Ok(());
+                }
+            }
+            sock.connect_addr(sock_addr)
         }
     }
 }

@@ -139,6 +139,11 @@ pub struct Picker<D: PickerDelegate> {
     size_bounds: shape::SizeBounds,
     /// An external control to display a scrollbar in the `Picker`.
     show_scrollbar: bool,
+    /// Whether the results list must fill the space its container allows instead
+    /// of growing to its content height. Required when the picker is embedded in
+    /// a bounded container: a content-sized list overflows that container and
+    /// the rows past its edge can't be scrolled into view.
+    fill_results_height: bool,
     /// How the picker is presented, which controls its chrome and behavior.
     presentation: Presentation,
     /// Bounds tracking for the picker container (for aside positioning)
@@ -221,7 +226,7 @@ pub trait PickerDelegate: Sized + 'static {
     }
     fn placeholder_text(&self, _window: &mut Window, _cx: &mut App) -> Arc<str>;
     fn no_matches_text(&self, _window: &mut Window, _cx: &mut App) -> Option<SharedString> {
-        Some("No matches".into())
+        Some(i18n::t!("336cba9a92414d13").into())
     }
     fn update_matches(
         &mut self,
@@ -636,6 +641,7 @@ impl<D: PickerDelegate> Picker<D> {
             }),
             default_shape,
             show_scrollbar: false,
+            fill_results_height: false,
             presentation: Presentation::Modal {
                 resizable: has_preview,
             },
@@ -702,6 +708,10 @@ impl<D: PickerDelegate> Picker<D> {
         if self.live_shape_is_hidden_default() {
             self.shape.set_initial_height(height);
         }
+        // The cap is only a maximum: the picker also has a default minimum
+        // height, which would keep it taller than a container smaller than that
+        // minimum and push its rows outside the container's clipping.
+        self.size_bounds.min_results.height = ui::rems_from_px(96_f32);
         self
     }
 
@@ -727,6 +737,25 @@ impl<D: PickerDelegate> Picker<D> {
     pub fn show_scrollbar(mut self, show_scrollbar: bool) -> Self {
         self.show_scrollbar = show_scrollbar;
         self
+    }
+
+    /// Makes the picker fill the container it is embedded in instead of laying
+    /// itself out from its own shape, and makes the results list fill that
+    /// height rather than growing to its content.
+    ///
+    /// Use this for an embedded picker that lives in a fixed-size container,
+    /// such as a popover: a picker sized from its shape is wider than such a
+    /// container (clipping the rows and their scrollbar) and leaves the results
+    /// list no height to fill, so a list with matches collapses to nothing.
+    pub fn fill_results_height(mut self) -> Self {
+        self.fill_results_height = true;
+        self
+    }
+
+    /// The picker rect of the last frame, for callers that embed the picker in a
+    /// container of their own and need to check it fits.
+    pub fn bounds(&self) -> Option<Bounds<Pixels>> {
+        self.picker_bounds.get()
     }
 
     /// Controls whether a modal hosting this picker can be revealed again with
@@ -823,7 +852,11 @@ impl<D: PickerDelegate> Picker<D> {
             if let Some(action) = self.delegate.selected_index_changed(ix, window, cx) {
                 action(window, cx);
             }
-            self.update_preview(window, cx);
+            if let Some(preview) = &mut self.preview
+                && let Some(update) = self.delegate.try_get_preview_data_for_match(cx)
+            {
+                preview.update(update, window, cx);
+            }
         }
     }
 
@@ -888,7 +921,11 @@ impl<D: PickerDelegate> Picker<D> {
             if let Some(action) = self.delegate.selected_index_changed(ix, window, cx) {
                 action(window, cx);
             }
-            self.update_preview(window, cx);
+            if let Some(preview) = &mut self.preview
+                && let Some(update) = self.delegate.try_get_preview_data_for_match(cx)
+            {
+                preview.update(update, window, cx);
+            }
             if scroll_to_index {
                 self.scroll_to_item_index(ix);
             }
@@ -1296,17 +1333,12 @@ impl<D: PickerDelegate> Picker<D> {
             },
         }
         self.pending_update_matches = None;
-        self.update_preview(window, cx);
-        cx.notify();
-    }
-
-    fn update_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(preview) = &mut self.preview
-            && preview.layout != preview::Layout::Hidden
-            && let Some(update) = self.delegate.try_get_preview_data_for_match(cx)
+        if let Some(update) = self.delegate.try_get_preview_data_for_match(cx)
+            && let Some(preview) = &mut self.preview
         {
             preview.update(update, window, cx);
         }
+        cx.notify();
     }
 
     pub fn query(&self, cx: &App) -> String {
@@ -1398,14 +1430,14 @@ impl<D: PickerDelegate> Picker<D> {
                                     &focus_handle,
                                     cx,
                                 ))
-                                .child(Label::new("Select")),
+                                .child(Label::new(i18n::t!("c11330b85234f9c0"))),
                         )
                         .child(Divider::vertical())
                         .child(
                             h_flex()
                                 .gap_1()
                                 .child(KeyBinding::for_action_in(&menu::Confirm, &focus_handle, cx))
-                                .child(Label::new("Open")),
+                                .child(Label::new(i18n::t!("c771248e511fbf93"))),
                         )
                         .into_any_element()
                 }))
@@ -1511,9 +1543,10 @@ impl<D: PickerDelegate> Picker<D> {
 
     fn render_element_container(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // When the picker shrinks to fit its content, the list infers its size
-        // from its items. When it fills its full height (preview visible), the
-        // list fills the available space.
-        let sizing_behavior = if self.fill_height() {
+        // from its items. When it fills its full height (preview visible), or the
+        // picker is embedded in a bounded container, the list fills the space it
+        // is given so it scrolls instead of overflowing.
+        let sizing_behavior = if self.fill_height() || self.fill_results_height {
             ListSizingBehavior::Auto
         } else {
             ListSizingBehavior::Infer
@@ -1534,16 +1567,28 @@ impl<D: PickerDelegate> Picker<D> {
             .py_1()
             .track_scroll(&scroll_handle)
             .into_any_element(),
-            ElementContainer::List(state) => list(
-                state.clone(),
-                cx.processor(|this, ix, window, cx| {
-                    this.render_element(window, cx, ix).into_any_element()
-                }),
-            )
-            .with_sizing_behavior(sizing_behavior)
-            .flex_grow_1()
-            .py(DynamicSpacing::Base04.rems(cx))
-            .into_any_element(),
+            ElementContainer::List(state) => {
+                // `matches_updated` is the usual place that keeps the list's item
+                // count in sync with the delegate, but a delegate can also rebuild
+                // its matches without going through the picker (for example an
+                // asynchronous settings or ssh-config watcher that only calls
+                // `cx.notify()`). Reconcile here so those rows render immediately
+                // instead of waiting for the next keystroke to reset the count.
+                let match_count = self.delegate.match_count();
+                if state.item_count() != match_count {
+                    state.reset(match_count);
+                }
+                list(
+                    state.clone(),
+                    cx.processor(|this, ix, window, cx| {
+                        this.render_element(window, cx, ix).into_any_element()
+                    }),
+                )
+                .with_sizing_behavior(sizing_behavior)
+                .flex_grow_1()
+                .py(DynamicSpacing::Base04.rems(cx))
+                .into_any_element()
+            }
         }
     }
 
@@ -1609,7 +1654,7 @@ impl<D: PickerDelegate> Picker<D> {
     fn set_preview_layout(
         &mut self,
         layout: preview::Layout,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         persistence::store_last_layout(D::name(), self.preview.as_ref().map(|_| layout), cx);
@@ -1617,11 +1662,7 @@ impl<D: PickerDelegate> Picker<D> {
         let Some(preview) = &mut self.preview else {
             return;
         };
-        let was_hidden = preview.layout == preview::Layout::Hidden;
         preview.layout = layout;
-        if was_hidden {
-            self.update_preview(window, cx);
-        }
         // Restore the size the user last left this layout at, or fall back to the
         // layout's default (simple when hidden, larger when a preview is shown).
         self.shape = persistence::try_load_shape(D::name(), layout, cx)
@@ -1644,7 +1685,6 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
     use std::cell::Cell;
-    use std::sync::Mutex;
 
     struct TestDelegate {
         items: Vec<bool>,
@@ -1784,14 +1824,6 @@ mod tests {
         }
 
         fn dismissed(&mut self, _window: &mut Window, _cx: &mut Context<Picker<Self>>) {}
-
-        fn try_get_preview_data_for_match(&self, _cx: &App) -> Option<PreviewUpdate> {
-            let selected_index = self.selected_index;
-            Some(PreviewUpdate::message(HighlightedText {
-                text: SharedString::from(format!("Item {selected_index}")),
-                highlights: Vec::new(),
-            }))
-        }
 
         fn render_match(
             &self,
@@ -1936,33 +1968,6 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_hidden_preview_is_not_updated(cx: &mut TestAppContext) {
-        init_test(cx);
-        let updates = Arc::new(Mutex::new(Vec::new()));
-        let (picker, cx) = cx.add_window_view(|window, cx| {
-            Picker::uniform_list_with_preview(
-                TestDelegate::new(vec![true, true, true]),
-                Arc::new(TestPreview(updates.clone())),
-                window,
-                cx,
-            )
-        });
-
-        picker.update_in(cx, |picker, window, cx| {
-            picker.set_selected_index(1, None, false, window, cx);
-            picker.set_preview_layout(preview::Layout::Right, window, cx);
-            picker.set_selected_index(2, None, false, window, cx);
-            picker.set_preview_layout(preview::Layout::Below, window, cx);
-            picker.set_preview_layout(preview::Layout::Hidden, window, cx);
-            picker.set_selected_index(0, None, false, window, cx);
-        });
-        assert_eq!(
-            *updates.lock().unwrap(),
-            vec![SharedString::from("Item 1"), SharedString::from("Item 2")]
-        );
-    }
-
-    #[gpui::test]
     async fn test_multi_select_mode_routes_clicks(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -2095,22 +2100,34 @@ mod tests {
         });
     }
 
-    struct TestPreview(Arc<Mutex<Vec<SharedString>>>);
+    #[gpui::test]
+    async fn test_list_picker_renders_matches_changed_outside_update_matches(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
 
-    impl PreviewBackend for TestPreview {
-        fn update(&self, update: PreviewUpdate, _: &mut Window, _: &mut App) {
-            if let PreviewSource::Message(message) = update.source {
-                self.0.lock().unwrap().push(message.text);
-            }
-        }
+        let (picker, cx) = cx.add_window_view(|window, cx| {
+            Picker::list(TestDelegate::new(vec![true]), window, cx)
+        });
+        cx.run_until_parked();
 
-        fn render(&self, _: PreviewLayout, _: &mut App) -> AnyElement {
-            div().into_any_element()
-        }
+        // A delegate can grow its matches without going through the picker's
+        // `update_matches` (for example an async settings or ssh-config watcher
+        // that only calls `cx.notify()`). The list must still render the rows
+        // that were added that way.
+        picker.update(cx, |picker, cx| {
+            picker.delegate.items.extend([true, true]);
+            cx.notify();
+        });
+        cx.update(|_, cx| cx.refresh_windows());
+        cx.run_until_parked();
 
-        fn adjust_to_new_size(&self, _: &mut Window, _: &mut App) {}
-
-        fn clear(&self, _: &mut App) {}
+        picker.read_with(cx, |picker, _| {
+            let ElementContainer::List(state) = &picker.element_container else {
+                panic!("expected the picker to render a list container");
+            };
+            assert_eq!(state.item_count(), 3);
+        });
     }
 }
 

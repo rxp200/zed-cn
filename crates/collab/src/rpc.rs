@@ -1759,7 +1759,7 @@ async fn call(
         .has_contact(calling_user_id, called_user_id)
         .await?
     {
-        Err(anyhow!("cannot call a user who isn't a contact"))?;
+        return Err(anyhow!("cannot call a user who isn't a contact"))?;
     }
 
     let incoming_call = {
@@ -2097,7 +2097,7 @@ async fn join_project(
             removed_repositories: Default::default(),
         };
         for update in proto::split_worktree_update(message) {
-            session.peer.send(session.connection_id, update)?;
+            session.peer.send(session.connection_id, update.clone())?;
         }
 
         // Stream this worktree's diagnostics.
@@ -2299,6 +2299,22 @@ async fn update_diagnostic_summary(
 }
 
 /// Updates other participants with changes to the worktree settings
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsp_query_response_target_must_belong_to_project() {
+        let host = ConnectionId { owner_id: 1, id: 1 };
+        let collaborator = ConnectionId { owner_id: 1, id: 2 };
+        let outsider = ConnectionId { owner_id: 1, id: 3 };
+        let project_connection_ids = HashSet::from_iter([host, collaborator]);
+
+        assert!(validate_lsp_query_response_target(&project_connection_ids, collaborator).is_ok());
+        assert!(validate_lsp_query_response_target(&project_connection_ids, outsider).is_err());
+    }
+}
+
 async fn update_worktree_settings(
     message: proto::UpdateWorktreeSettings,
     session: MessageContext,
@@ -2350,15 +2366,22 @@ async fn update_language_server(
     request: proto::UpdateLanguageServer,
     session: MessageContext,
 ) -> Result<()> {
-    let guest_connection_ids = session
-        .db()
-        .await
-        .update_language_server(&request, session.connection_id)
-        .await?;
+    let project_id = ProjectId::from_proto(request.project_id);
+    let db = session.db().await;
 
+    if let Some(proto::update_language_server::Variant::MetadataUpdated(update)) = &request.variant
+        && let Some(capabilities) = update.capabilities.clone()
+    {
+        db.update_server_capabilities(project_id, request.language_server_id, capabilities)
+            .await?;
+    }
+
+    let project_connection_ids = db
+        .project_connection_ids(project_id, session.connection_id, true)
+        .await?;
     broadcast(
         Some(session.connection_id),
-        guest_connection_ids.iter().copied(),
+        project_connection_ids.iter().copied(),
         |connection_id| {
             session
                 .peer
@@ -2486,6 +2509,19 @@ async fn lsp_query(
     }
 }
 
+fn validate_lsp_query_response_target(
+    project_connection_ids: &HashSet<ConnectionId>,
+    peer_id: ConnectionId,
+) -> anyhow::Result<()> {
+    if project_connection_ids.contains(&peer_id) {
+        Ok(())
+    } else {
+        Err(anyhow!(
+            "LSP query response target is not a collaborator on this project"
+        ))
+    }
+}
+
 async fn forward_lsp_query_response(
     request: proto::LspQueryResponse,
     session: MessageContext,
@@ -2497,9 +2533,16 @@ async fn forward_lsp_query_response(
         .check_user_is_project_host(project_id, session.connection_id)
         .await?;
     if let Some(peer_id) = request.peer_id {
+        let peer_id = peer_id.into();
+        let project_connection_ids = session
+            .db()
+            .await
+            .project_connection_ids(project_id, session.connection_id, false)
+            .await?;
+        validate_lsp_query_response_target(&project_connection_ids, peer_id)?;
         session
             .peer
-            .forward_send(session.connection_id, peer_id.into(), request)?;
+            .forward_send(session.connection_id, peer_id, request)?;
         Ok(())
     } else {
         broadcast_project_message_from_host(request, session).await
@@ -2802,7 +2845,7 @@ async fn request_contact(
     let requester_id = session.user_id();
     let responder_id = UserId::from_proto(request.responder_id);
     if requester_id == responder_id {
-        Err(anyhow!("cannot add yourself as a contact"))?;
+        return Err(anyhow!("cannot add yourself as a contact"))?;
     }
 
     let notifications = session
@@ -3023,7 +3066,7 @@ async fn create_channel(
             channels: vec![channel.to_proto()],
             ..Default::default()
         };
-        session.peer.send(connection_id, update)?;
+        session.peer.send(connection_id, update.clone())?;
     }
 
     Ok(())
@@ -3299,7 +3342,7 @@ async fn move_channel(
             ..Default::default()
         };
 
-        session.peer.send(connection_id, update)?;
+        session.peer.send(connection_id, update.clone())?;
     }
 
     response.send(Ack {})?;
@@ -3343,7 +3386,7 @@ async fn reorder_channel(
                 ..Default::default()
             };
 
-            session.peer.send(connection_id, update)?;
+            session.peer.send(connection_id, update.clone())?;
         }
     }
 

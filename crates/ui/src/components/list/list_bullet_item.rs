@@ -99,7 +99,7 @@ impl Component for ListBulletItem {
             single_example(
                 "With Link",
                 ListBulletItem::new("")
-                    .child(Label::new("Create a Zed account by"))
+                    .child(Label::new(i18n::t!("908d62ccf3d89e5b")))
                     .child(ButtonLink::new("visiting the website", "https://zed.dev"))
                     .into_any_element(),
             ),
@@ -107,7 +107,7 @@ impl Component for ListBulletItem {
 
         v_flex()
             .gap_6()
-            .child(example_group(basic_examples))
+            .child(example_group(basic_examples).vertical())
             .into_any_element()
     }
 }

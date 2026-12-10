@@ -206,15 +206,6 @@ impl State {
     }
 
     fn refresh_models(&mut self, cx: &mut Context<Self>) {
-        // Listing models requires an LLM token, which the Free plan doesn't include.
-        if self.user_store.read(cx).is_on_free_plan() {
-            self.provider.update(cx, |provider, cx| {
-                provider.clear_models();
-                cx.notify();
-            });
-            return;
-        }
-
         self.provider.update(cx, |provider, cx| {
             provider.refresh_models(cx).detach_and_log_err(cx);
         });
@@ -250,7 +241,7 @@ impl CloudLanguageModelProvider {
         let maintain_client_status = cx.spawn(async move |cx| {
             while let Some(status) = status_rx.next().await {
                 if let Some(this) = state_ref.upgrade() {
-                    this.update(cx, |this, cx| {
+                    _ = this.update(cx, |this, cx| {
                         if this.status != status {
                             this.status = status;
                             if status.is_signed_out() {
@@ -392,7 +383,7 @@ impl LanguageModelProvider for CloudLanguageModelProvider {
                 Some(Plan::ZedStudent) => Some("Subscribed to Student".into()),
                 Some(Plan::ZedBusiness) => Some("Subscribed to Business".into()),
                 Some(Plan::ZedVip) => Some("Subscribed to VIP".into()),
-                Some(Plan::ZedFree | Plan::DeltaTrial | Plan::DeltaPayAsYouGo) | None => None,
+                Some(Plan::ZedFree) | None => None,
             }
         };
 
@@ -423,11 +414,8 @@ impl LanguageModelProvider for CloudLanguageModelProvider {
 
     fn fast_mode_confirmation(&self, _cx: &App) -> Option<FastModeConfirmation> {
         Some(FastModeConfirmation {
-            title: "Enable Fast Mode for Zed?".into(),
-            message: "Fast mode routes requests through the upstream provider's fast mode or priority tier. The \
-                upstream provider's premium per-token pricing applies and is passed through to \
-                your Zed billing."
-                .into(),
+            title: i18n::t!("f7f281dc5e982fc5").into(),
+            message: i18n::t!("86fe33827577eb01").into(),
         })
     }
 }
@@ -495,22 +483,6 @@ struct ZedAiConfiguration {
 pub mod test_support {
     use super::*;
 
-    pub fn update_models(
-        provider: &CloudLanguageModelProvider,
-        response: cloud_llm_client::ListModelsResponse,
-        cx: &mut App,
-    ) {
-        provider
-            .state
-            .read(cx)
-            .provider
-            .clone()
-            .update(cx, |provider, cx| {
-                provider.update_models(response);
-                cx.notify();
-            });
-    }
-
     pub fn young_account_configuration() -> AnyElement {
         ZedAiConfiguration {
             is_connected: true,
@@ -543,7 +515,7 @@ fn zed_ai_description(
             "Your Pro trial includes $5 of GPT Luna and unlimited edit predictions for 14 days from trial start."
         }
         Some(Plan::ZedStudent) => {
-            "Your Student subscription includes hosted AI access to GPT Luna."
+            "You have access to Zed's hosted models through your Student subscription."
         }
         Some(Plan::ZedBusiness) => {
             if is_zed_model_provider_enabled {
@@ -554,9 +526,6 @@ fn zed_ai_description(
         }
         Some(Plan::ZedVip) => {
             "You have access to Zed's hosted models through your VIP subscription."
-        }
-        Some(Plan::DeltaTrial | Plan::DeltaPayAsYouGo) => {
-            "Your organization is on a Delta plan. Create a new organization to subscribe to Zed."
         }
         Some(Plan::ZedFree) | None => {
             if eligible_for_trial {
@@ -574,7 +543,6 @@ impl RenderOnce for ZedAiConfiguration {
             self.plan,
             Some(Plan::ZedPro | Plan::ZedStudent | Plan::ZedBusiness | Plan::ZedVip)
         );
-        let is_on_delta_plan = matches!(self.plan, Some(Plan::DeltaTrial | Plan::DeltaPayAsYouGo));
 
         let description = zed_ai_description(
             self.is_connected,
@@ -583,8 +551,8 @@ impl RenderOnce for ZedAiConfiguration {
             self.eligible_for_trial,
         );
 
-        let manage_subscription_buttons = if has_paid_plan || is_on_delta_plan {
-            Button::new("manage_settings", "Manage Subscription")
+        let manage_subscription_buttons = if has_paid_plan {
+            Button::new("manage_settings", i18n::t!("fb87f3e65dd5b0d5"))
                 .when(!self.compact, |this| {
                     this.full_width().label_size(LabelSize::Small)
                 })
@@ -593,7 +561,7 @@ impl RenderOnce for ZedAiConfiguration {
                 .on_click(|_, _, cx| cx.open_url(&zed_urls::account_url(cx)))
                 .into_any_element()
         } else if self.plan.is_none() || self.eligible_for_trial {
-            Button::new("start_trial", "Start Free Trial")
+            Button::new("start_trial", i18n::t!("7a948008f0e06c53"))
                 .when(!self.compact, |this| {
                     this.full_width().label_size(LabelSize::Small)
                 })
@@ -602,7 +570,7 @@ impl RenderOnce for ZedAiConfiguration {
                 .on_click(|_, _, cx| cx.open_url(&zed_urls::start_trial_url(cx)))
                 .into_any_element()
         } else {
-            Button::new("upgrade", "Upgrade to Pro")
+            Button::new("upgrade", i18n::t!("b83e23cc1cb9f4c5"))
                 .when(!self.compact, |this| {
                     this.full_width().label_size(LabelSize::Small)
                 })
@@ -617,7 +585,7 @@ impl RenderOnce for ZedAiConfiguration {
                 .gap_2()
                 .when(!self.compact, |this| this.child(Label::new(description)))
                 .child(
-                    Button::new("sign_in", "Sign In to use Zed AI")
+                    Button::new("sign_in", i18n::t!("c8c3a596b817a381"))
                         .start_icon(
                             Icon::new(IconName::Github)
                                 .size(IconSize::Small)
@@ -640,7 +608,7 @@ impl RenderOnce for ZedAiConfiguration {
             .map(|this| {
                 if self.account_too_young {
                     this.child(YoungAccountBanner).child(
-                        Button::new("upgrade", "Upgrade to Pro")
+                        Button::new("upgrade", i18n::t!("b83e23cc1cb9f4c5"))
                             .style(ui::ButtonStyle::Tinted(ui::TintColor::Accent))
                             .when(!self.compact, |this| this.full_width())
                             .on_click(|_, _, cx| {
@@ -836,66 +804,6 @@ mod tests {
             is_disabled: false,
             disabled_reason: None,
         }
-    }
-
-    #[gpui::test]
-    async fn free_plan_does_not_obtain_llm_token(cx: &mut TestAppContext) {
-        let (client, user_store, provider) = cx.update(init_test);
-        // Let the user store process the initial signed-out status, which clears organizations.
-        cx.executor().run_until_parked();
-        client
-            .cloud_client()
-            .set_credentials(TEST_USER_ID as u32, "token".into());
-
-        let llm_token_requests = Arc::new(AtomicUsize::new(0));
-        client.http_client().as_fake().replace_handler({
-            let llm_token_requests = llm_token_requests.clone();
-            move |old_handler, request| {
-                if request.method() == Method::POST && request.uri().path() == "/client/llm_tokens"
-                {
-                    llm_token_requests.fetch_add(1, Ordering::SeqCst);
-                }
-                old_handler(request)
-            }
-        });
-
-        let select_organization = |cx: &mut TestAppContext| {
-            user_store.update(cx, |user_store, cx| {
-                user_store.set_current_organization_configuration_for_test(
-                    Arc::new(cloud_api_types::Organization {
-                        id: OrganizationId("org".into()),
-                        name: "Organization".into(),
-                        is_personal: true,
-                        ui_permissions: Default::default(),
-                    }),
-                    cloud_api_types::OrganizationConfiguration {
-                        is_zed_model_provider_enabled: true,
-                        is_agent_thread_feedback_enabled: true,
-                        is_collaboration_enabled: true,
-                        edit_prediction: cloud_api_types::OrganizationEditPredictionConfiguration {
-                            is_enabled: true,
-                            is_feedback_enabled: true,
-                        },
-                    },
-                    cx,
-                );
-            });
-            provider
-                .state
-                .update(cx, |state, cx| state.refresh_models(cx));
-            cx.executor().run_until_parked();
-        };
-
-        select_organization(cx);
-        assert!(llm_token_requests.load(Ordering::SeqCst) > 0);
-
-        user_store.update(cx, |user_store, cx| {
-            user_store.set_current_organization_plan_for_test(Plan::ZedFree, cx);
-        });
-        llm_token_requests.store(0, Ordering::SeqCst);
-
-        select_organization(cx);
-        assert_eq!(llm_token_requests.load(Ordering::SeqCst), 0);
     }
 
     #[gpui::test]

@@ -29,11 +29,11 @@ pub struct WorkspaceSettingsContent {
     pub bottom_dock_layout: Option<BottomDockLayout>,
     /// Direction to split horizontally.
     ///
-    /// Default: "down"
+    /// Default: "up"
     pub pane_split_direction_horizontal: Option<PaneSplitDirectionHorizontal>,
     /// Direction to split vertically.
     ///
-    /// Default: "right"
+    /// Default: "left"
     pub pane_split_direction_vertical: Option<PaneSplitDirectionVertical>,
     /// Centered layout related settings.
     pub centered_layout: Option<CenteredLayoutSettings>,
@@ -202,9 +202,9 @@ pub struct ItemSettingsContent {
     ///
     /// Default: off
     pub show_diagnostics: Option<ShowDiagnostics>,
-    /// When to show the close button on tabs.
+    /// Whether to always show the close button on tabs.
     ///
-    /// Default: hover
+    /// Default: false
     pub show_close_button: Option<ShowCloseButton>,
 }
 
@@ -920,6 +920,10 @@ pub struct ProjectPanelSettingsContent {
     ///
     /// Default: false
     pub git_status_indicator: Option<bool>,
+    /// Whether to show the current Git branch next to each worktree root in the project panel.
+    ///
+    /// Default: true
+    pub git_branch_name: Option<bool>,
 }
 
 /// Controls the width of the git diff hunk indicators in the gutter.

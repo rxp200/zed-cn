@@ -8,6 +8,9 @@ license = "Apache-2.0"
 [lints]
 workspace = true
 
+[features]
+test-support = []
+
 [lib]
 path = "src/http_client_tls.rs"
 doctest = false
