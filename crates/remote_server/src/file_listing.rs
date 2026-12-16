@@ -20,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use util::rel_path::RelPath;
+use util::{paths::PathStyle, rel_path::RelPath};
 use worktree::WorktreeSettings;
 
 /// Number of paths returned when a client does not ask for a specific size.
@@ -28,13 +28,14 @@ pub const DEFAULT_PAGE_FILES: usize = 1024;
 /// Hard bound on one response, regardless of what the client requested.
 pub const MAX_PAGE_FILES: usize = 8192;
 /// Also bound a response by the total size of the returned path strings.
-const MAX_PAGE_PATH_BYTES: usize = 512 * 1024;
+const MAX_PAGE_PATH_BYTES: usize = project::file_download::MAX_BUNDLE_PATH_BYTES;
 /// A symlink cycle that escapes inode tracking still cannot recurse forever.
 const MAX_DIRECTORY_DEPTH: usize = 128;
 
 /// One page of a worktree file listing.
 pub struct FileListPage {
     pub paths: Vec<Arc<RelPath>>,
+    pub sizes: Vec<u64>,
     /// Whether the walker ran out of work instead of hitting a page bound.
     pub complete: bool,
 }
@@ -49,7 +50,7 @@ struct ListingDirectory {
 }
 
 enum ListingItem {
-    File(Arc<RelPath>),
+    File(Arc<RelPath>, u64),
     Directory(ListingDirectory),
 }
 
@@ -58,7 +59,87 @@ struct ChildEntry {
     rel: Arc<RelPath>,
     abs: PathBuf,
     inode: u64,
+    size: u64,
     is_dir: bool,
+}
+
+pub async fn pack_download(
+    fs: Arc<dyn Fs>,
+    settings: WorktreeSettings,
+    worktree: &Path,
+    request: proto::DownloadBundle,
+) -> Result<proto::DownloadBundleResponse> {
+    use project::file_download::{MAX_BUNDLE_BYTES, MAX_BUNDLE_FILES, SMALL_FILE_BYTES};
+    use std::io::Read as _;
+
+    anyhow::ensure!(
+        !request.paths.is_empty()
+            && request.paths.len() <= MAX_BUNDLE_FILES
+            && request.paths.len() == request.sizes.len()
+            && request.paths.iter().map(String::len).sum::<usize>() <= MAX_PAGE_PATH_BYTES,
+        "invalid download manifest"
+    );
+    let root = RelPath::from_unix_str(&request.root)?;
+    let worktree = fs.canonicalize(worktree).await?;
+    let directory = fs.canonicalize(&worktree.join(root.as_std_path())).await?;
+    anyhow::ensure!(
+        directory.starts_with(&worktree),
+        "directory outside worktree"
+    );
+    anyhow::ensure!(
+        request.sizes.iter().all(|size| *size <= SMALL_FILE_BYTES),
+        "file too large for bundle"
+    );
+    let total = request.sizes.iter().sum::<u64>();
+    anyhow::ensure!(
+        total <= MAX_BUNDLE_BYTES as u64,
+        "download bundle too large"
+    );
+    let mut buffer = Vec::with_capacity(total as usize);
+    for (name, size) in request.paths.iter().zip(request.sizes) {
+        let path = RelPath::from_unix_str(name)?;
+        anyhow::ensure!(
+            path != root
+                && path.starts_with(root)
+                && !path.components().any(|part| part == ".git")
+                && !settings.is_path_excluded(path),
+            "invalid download path"
+        );
+        let absolute = fs.canonicalize(&worktree.join(path.as_std_path())).await?;
+        anyhow::ensure!(
+            absolute.starts_with(&directory),
+            "file outside download directory"
+        );
+        let resolved = RelPath::new(absolute.strip_prefix(&worktree)?, PathStyle::local())?;
+        anyhow::ensure!(
+            !resolved
+                .components()
+                .any(|part| part.eq_ignore_ascii_case(".git"))
+                && !settings.is_path_excluded(&resolved)
+                && fs.is_file(&absolute).await,
+            "invalid download path"
+        );
+        let before = fs.metadata(&absolute).await?.context("file not found")?;
+        anyhow::ensure!(
+            !before.is_dir && !before.is_fifo && !before.is_symlink && before.len == size,
+            "file changed before download"
+        );
+        let mut file = fs.open_sync(&absolute).await?;
+        let start = buffer.len();
+        buffer.resize(start + size as usize, 0);
+        file.read_exact(&mut buffer[start..])?;
+        let after = fs
+            .metadata(&absolute)
+            .await?
+            .context("file removed during download")?;
+        anyhow::ensure!(
+            before.len == after.len && before.mtime == after.mtime && before.inode == after.inode,
+            "file changed during download"
+        );
+    }
+    Ok(proto::DownloadBundleResponse {
+        content: zstd::bulk::compress(&buffer, 1)?,
+    })
 }
 
 /// Walks the filesystem below one worktree directory.
@@ -112,25 +193,28 @@ impl WorktreeFileWalker {
     ) -> Result<FileListPage> {
         let max_files = max_files.clamp(1, MAX_PAGE_FILES);
         let mut paths = Vec::new();
+        let mut sizes = Vec::new();
         let mut path_bytes = 0;
 
         while let Some(item) = self.items.pop() {
             match item {
-                ListingItem::File(path) => {
+                ListingItem::File(path, size) => {
                     if let Some(cursor) = cursor
                         && path.components().cmp(cursor.components()) != Ordering::Greater
                     {
                         continue;
                     }
                     if paths.len() >= max_files || path_bytes >= MAX_PAGE_PATH_BYTES {
-                        self.items.push(ListingItem::File(path));
+                        self.items.push(ListingItem::File(path, size));
                         return Ok(FileListPage {
                             paths,
+                            sizes,
                             complete: false,
                         });
                     }
                     path_bytes += path.as_unix_str().len();
                     paths.push(path);
+                    sizes.push(size);
                 }
                 ListingItem::Directory(directory) => {
                     if let Some(cursor) = cursor {
@@ -151,7 +235,7 @@ impl WorktreeFileWalker {
                     children.reverse();
                     for child in children {
                         if !child.is_dir {
-                            self.items.push(ListingItem::File(child.rel));
+                            self.items.push(ListingItem::File(child.rel, child.size));
                             continue;
                         }
 
@@ -170,6 +254,7 @@ impl WorktreeFileWalker {
 
         Ok(FileListPage {
             paths,
+            sizes,
             complete: true,
         })
     }
@@ -255,6 +340,7 @@ impl WorktreeFileWalker {
                 rel,
                 abs,
                 inode: metadata.inode,
+                size: metadata.len,
                 is_dir: metadata.is_dir,
             });
         }

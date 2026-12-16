@@ -5331,6 +5331,102 @@ async fn test_worktree_file_listing_includes_ignored_directories(
 }
 
 #[gpui::test]
+async fn test_folder_download_bundles_nested_files_and_preserves_destinations(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let remote_fs = FakeFs::new(server_cx.executor());
+    let mut files = serde_json::Map::new();
+    for index in 0..260 {
+        files.insert(format!("file-{index}"), json!(format!("content-{index}")));
+    }
+    remote_fs
+        .insert_tree(
+            path!("/code"),
+            json!({"project1": {
+                ".git": {}, "folder": {"nested": files, "empty": "", ".git": {"config": "skip"}},
+                "other": {"one": "direct"},
+            }}),
+        )
+        .await;
+    let (project, _) = init_test(&remote_fs, cx, server_cx).await;
+    let (worktree, _) = project
+        .update(cx, |project, cx| {
+            project.find_or_create_worktree(path!("/code/project1"), true, cx)
+        })
+        .await
+        .expect("worktree");
+    cx.run_until_parked();
+    let id = worktree.read_with(cx, |tree, _| tree.id());
+    let dir = tempfile::tempdir().expect("destination");
+    let target = dir.path().join("folder");
+    std::fs::create_dir(&target).expect("existing folder");
+    std::fs::write(target.join("keep"), b"untouched").expect("existing file");
+    let transfers = cx.update(|cx| project::file_transfer::store(&project, cx));
+    for name in ["folder", "other"] {
+        project
+            .update(cx, |project, cx| {
+                project.download_folder(id, rel_path(name).into(), dir.path().to_owned(), cx)
+            })
+            .expect("server capability")
+            .await
+            .expect("download folder");
+    }
+    for index in 0..260 {
+        assert_eq!(
+            std::fs::read_to_string(target.join(format!("nested/file-{index}")))
+                .expect("nested file"),
+            format!("content-{index}")
+        );
+    }
+    assert!(
+        std::fs::read(target.join("empty"))
+            .expect("empty file")
+            .is_empty()
+    );
+    assert!(!target.join(".git").exists());
+    assert_eq!(
+        std::fs::read(target.join("keep")).expect("existing file"),
+        b"untouched"
+    );
+    assert_eq!(
+        std::fs::read(dir.path().join("other/one")).expect("direct file"),
+        b"direct"
+    );
+    let entries = transfers.read_with(cx, |store, _| store.entries());
+    assert!(entries.iter().any(|entry| entry.compressed_download
+        && entry.completed_files == 261
+        && entry.total_entries == Some(261)
+        && entry.percentage() == Some(100)));
+    assert!(
+        entries
+            .iter()
+            .any(|entry| !entry.compressed_download && entry.completed_files == 1)
+    );
+
+    let cancelled = project
+        .update(cx, |project, cx| {
+            project.download_folder(id, rel_path("folder").into(), dir.path().to_owned(), cx)
+        })
+        .expect("server capability");
+    transfers.update(cx, |store, cx| {
+        let id = store.entries().last().expect("active transfer").id;
+        assert!(store.cancel(id, cx));
+    });
+    assert!(
+        cancelled
+            .await
+            .expect_err("cancel folder")
+            .is::<project::file_transfer::TransferCancelled>()
+    );
+    assert_eq!(
+        std::fs::read(target.join("keep")).expect("existing file"),
+        b"untouched"
+    );
+}
+
+#[gpui::test]
 async fn test_worktree_file_listing_pages_and_validates_requests(
     cx: &mut TestAppContext,
     server_cx: &mut TestAppContext,
@@ -5379,6 +5475,44 @@ async fn test_worktree_file_listing_pages_and_validates_requests(
         vec!["a.txt".to_owned(), "dir/b.txt".to_owned()]
     );
     assert_eq!(first.next_cursor, "dir/b.txt");
+    assert_eq!(first.sizes, vec![1, 1]);
+    let manifest = proto::DownloadBundle {
+        worktree_id,
+        root: "dir".into(),
+        paths: vec!["dir/b.txt".into(), "dir/c.txt".into()],
+        sizes: vec![1, 1],
+    };
+    let bundle = client
+        .request(manifest.clone())
+        .await
+        .expect("packed files");
+    assert_eq!(
+        zstd::bulk::decompress(&bundle.content, 2).expect("valid frame"),
+        b"bc"
+    );
+    for path in ["a.txt", "../escape", "dir", "dir/missing"] {
+        assert!(
+            client
+                .request(proto::DownloadBundle {
+                    paths: vec![path.into()],
+                    sizes: vec![1],
+                    ..manifest.clone()
+                })
+                .await
+                .is_err()
+        );
+    }
+    for sizes in [vec![], vec![2, 1], vec![u64::MAX, 1]] {
+        assert!(
+            client
+                .request(proto::DownloadBundle {
+                    sizes,
+                    ..manifest.clone()
+                })
+                .await
+                .is_err()
+        );
+    }
 
     let second = client
         .request(list("", &first.next_cursor, 2))
@@ -5468,6 +5602,18 @@ async fn test_download_falls_back_without_the_chunk_capability(
         "an older server must keep the legacy download path"
     );
 
+    assert!(
+        project
+            .update(cx, |project, cx| {
+                project.download_folder(
+                    worktree.read(cx).id(),
+                    rel_path("").into(),
+                    Default::default(),
+                    cx,
+                )
+            })
+            .is_none()
+    );
     let expected_content = "legacy download payload".repeat(4096);
     remote_fs
         .insert_file(

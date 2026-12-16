@@ -116,6 +116,10 @@ pub fn is_interactive_payload(payload: &Option<proto::envelope::Payload>) -> boo
                 | proto::envelope::Payload::AbortProjectEntryUploadResponse(_)
                 | proto::envelope::Payload::DownloadFileChunk(_)
                 | proto::envelope::Payload::DownloadFileChunkResponse(_)
+                | proto::envelope::Payload::DownloadBundle(_)
+                | proto::envelope::Payload::DownloadBundleResponse(_)
+                | proto::envelope::Payload::ListWorktreeFiles(_)
+                | proto::envelope::Payload::ListWorktreeFilesResponse(_)
         )
     )
 }
@@ -295,6 +299,12 @@ mod tests {
                 offset: 0,
                 content: Vec::new(),
             })
+        )));
+        assert!(!is_interactive_payload(&Some(
+            proto::envelope::Payload::DownloadBundle(Default::default())
+        )));
+        assert!(!is_interactive_payload(&Some(
+            proto::envelope::Payload::DownloadBundleResponse(Default::default())
         )));
         assert!(!is_interactive_payload(&Some(
             proto::envelope::Payload::DownloadFileChunk(proto::DownloadFileChunk {

@@ -61,6 +61,7 @@ pub struct Transfer {
     pub total: Option<u64>,
     pub completed_files: usize,
     pub total_entries: Option<usize>,
+    pub compressed_download: bool,
     pub status: String,
     pub finished: Option<Instant>,
     pub error: bool,
@@ -160,6 +161,7 @@ impl FileTransfers {
             total: None,
             completed_files: 0,
             total_entries: None,
+            compressed_download: false,
             status: i18n::t!("5f2ed701d82cd70e").into(),
             finished: None,
             error: false,
@@ -210,6 +212,21 @@ impl TransferHandle {
         self.update(update);
         self.cancellations.lock().remove(&self.id);
     }
+    pub(crate) fn folder_plan(&self, count: usize, compressed: bool) {
+        self.update(|entry| {
+            entry.total_entries = Some(count);
+            entry.compressed_download = compressed;
+        });
+    }
+
+    pub(crate) fn folder_status(&self, status: String) {
+        self.update(|entry| {
+            if entry.finished.is_none() {
+                entry.status = status;
+            }
+        });
+    }
+
     pub fn progress(&self, progress: worktree::FileTransferProgress) {
         self.update(|entry| match progress {
             worktree::FileTransferProgress::Started(path) => {
@@ -253,6 +270,9 @@ impl TransferHandle {
             entry.finished = Some(Instant::now());
             entry.error = result.is_err();
             entry.status = match result {
+                Ok(()) if entry.compressed_download => {
+                    i18n::t!("5e979a3d017703b9", count = entry.completed_files)
+                }
                 Ok(()) => i18n::t!("f28461bb49c85647").to_string(),
                 Err(error) => i18n::t!("8f5d896ae85cd3aa", error = error),
             };

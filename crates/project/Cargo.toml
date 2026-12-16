@@ -109,6 +109,7 @@ worktree.workspace = true
 zed_credentials_provider.workspace = true
 zeroize.workspace = true
 zlog.workspace = true
+zstd.workspace = true
 ztracing.workspace = true
 
 [dev-dependencies]

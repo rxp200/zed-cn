@@ -53,6 +53,21 @@ message ListWorktreeFilesResponse {
   repeated string paths = 1;
   // Cursor for the next page; empty when the listing is complete.
   string next_cursor = 2;
+  // One size per path on servers advertising download_bundle_v1.
+  repeated uint64 sizes = 3;
+}
+
+message DownloadBundle {
+  uint64 worktree_id = 1;
+  string root = 2;
+  repeated string paths = 3;
+  repeated uint64 sizes = 4;
+}
+
+message DownloadBundleResponse {
+  // One Zstandard frame containing the files concatenated in request order.
+  // The request is the manifest: no extraction paths come from the frame.
+  bytes content = 1;
 }
 
 message CreateFileForPeer {

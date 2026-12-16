@@ -5807,5 +5807,12 @@
   "f92c726b2ca97879": "无法读取更改的文件：{error}",
   "e9593dd7e8f8b9b3": "HEAD 已分离，无法使用推送预览。",
   "54ef55cff2ef9b2d": "推送中…",
-  "8e90bdb8eade02e0": "操作已中断"
+  "8e90bdb8eade02e0": "操作已中断",
+  "f441f41998fa771c": "正在检查文件夹 · 已发现 {count} 个文件",
+  "ad4c209bc7deab65": "压缩传输 · {completed}/{count} 个小文件",
+  "fb3cf6b835d9eb9f": "正在还原 · {completed}/{count} 个文件",
+  "c481815fa4a37f56": "逐个下载 · {completed}/{count} 个文件",
+  "643725c41f5941f5": "无法安全地保存到 {path}",
+  "1062d83aeccca902": "下载文件夹失败：{error}",
+  "5e979a3d017703b9": "已压缩传输并还原 {count} 个文件"
 }
