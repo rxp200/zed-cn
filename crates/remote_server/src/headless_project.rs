@@ -542,6 +542,7 @@ impl HeadlessProject {
         session.add_request_handler(cx.weak_entity(), Self::handle_read_document_chunk);
         session.add_request_handler(cx.weak_entity(), Self::handle_read_download_chunk);
         session.add_request_handler(cx.weak_entity(), Self::handle_list_worktree_files);
+        session.add_request_handler(cx.weak_entity(), Self::handle_download_bundle);
         session.add_request_handler(cx.weak_entity(), Self::handle_read_epub_entry);
         session.add_request_handler(cx.weak_entity(), Self::handle_create_persistent_terminal);
         session.add_request_handler(cx.weak_entity(), Self::handle_persistent_terminal_input);
@@ -1387,7 +1388,36 @@ impl HeadlessProject {
                 .map(|path| path.as_unix_str().to_owned())
                 .collect(),
             next_cursor,
+            sizes: page.sizes,
         })
+    }
+
+    async fn handle_download_bundle(
+        this: Entity<Self>,
+        message: TypedEnvelope<proto::DownloadBundle>,
+        cx: AsyncApp,
+    ) -> Result<proto::DownloadBundleResponse> {
+        let request = message.payload;
+        let (worktree, fs) = this.read_with(&cx, |this, cx| {
+            (
+                this.worktree_store
+                    .read(cx)
+                    .worktree_for_id(WorktreeId::from_proto(request.worktree_id), cx),
+                this.fs.clone(),
+            )
+        });
+        let (root, settings) = worktree
+            .context("worktree not found")?
+            .read_with(&cx, |worktree, _| {
+                worktree
+                    .as_local()
+                    .map(|local| (worktree.abs_path(), local.settings()))
+            })
+            .context("worktree is not local")?;
+        cx.background_spawn(async move {
+            crate::file_listing::pack_download(fs, settings, &root, request).await
+        })
+        .await
     }
 
     pub async fn handle_download_file_by_path(

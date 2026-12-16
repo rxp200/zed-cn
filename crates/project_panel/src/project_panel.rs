@@ -4111,6 +4111,33 @@ impl ProjectPanel {
                 return;
             };
 
+            // Multi-selection retains the existing cross-selection deduplication.
+            if files_to_download.is_empty()
+                && let [(worktree_id, root, _)] = directories_to_list.as_slice()
+            {
+                let Ok(task) = this.update(cx, |this, cx| {
+                    this.project.update(cx, |project, cx| {
+                        project.download_folder(*worktree_id, root.clone(), dest_dir.clone(), cx)
+                    })
+                }) else {
+                    return;
+                };
+                if let Some(task) = task {
+                    if let Err(error) = task.await
+                        && !error.is::<project::file_transfer::TransferCancelled>()
+                    {
+                        this.update(cx, |this, cx| {
+                            this.notify_download_warning(
+                                i18n::t!("1062d83aeccca902", error = format!("{error:#}")),
+                                cx,
+                            );
+                        })
+                        .ok();
+                    }
+                    return;
+                }
+            }
+
             // Explicitly selected files always download; listing pages only add
             // destinations that the batch has not written yet, so selecting both
             // a directory and a file inside it does not download twice.

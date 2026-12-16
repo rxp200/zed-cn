@@ -572,7 +572,9 @@ message Envelope {
     CreateRemoteDirectoryResponse create_remote_directory_response = 538;
     UnhostTerminal unhost_terminal = 539;
     ListWorktreeFiles list_worktree_files = 540;
-    ListWorktreeFilesResponse list_worktree_files_response = 541; // current max
+    ListWorktreeFilesResponse list_worktree_files_response = 541;
+    DownloadBundle download_bundle = 544;
+    DownloadBundleResponse download_bundle_response = 545; // current max
   }
 
   reserved 87 to 88;

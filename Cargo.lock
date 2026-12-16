@@ -14589,6 +14589,7 @@ dependencies = [
  "zeroize",
  "zip 0.6.6",
  "zlog",
+ "zstd 0.13.3",
  "ztracing",
 ]
 
@@ -15748,6 +15749,7 @@ dependencies = [
  "worktree",
  "zip 0.6.6",
  "zlog",
+ "zstd 0.13.3",
 ]
 
 [[package]]

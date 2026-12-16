@@ -87,6 +87,9 @@ fn format_bytes(bytes: u64) -> String {
 
 fn summary(entry: &Transfer) -> String {
     let name = entry.path.rsplit(['/', '\\']).next().unwrap_or(&entry.path);
+    if entry.compressed_download {
+        return format!("{} · {}", entry.status, name);
+    }
     let percentage = entry
         .percentage()
         .map(|value| format!(" {value}%"))
@@ -389,36 +392,44 @@ impl Render for TransferDetails {
                                 ))
                         },
                     )
-                    .when_some(entry.percentage(), |element, percentage| {
-                        element
-                            .child(
-                                Label::new(i18n::t!("c4bc5abcc47e115e", percentage = percentage))
+                    .when_some(
+                        entry.percentage().filter(|_| !entry.compressed_download),
+                        |element, percentage| {
+                            element
+                                .child(
+                                    Label::new(i18n::t!(
+                                        "c4bc5abcc47e115e",
+                                        percentage = percentage
+                                    ))
                                     .size(LabelSize::Small),
-                            )
-                            .child(ui::ProgressBar::new(
-                                ("transfer-progress", entry.id),
-                                percentage as f32,
-                                100.,
-                                cx,
-                            ))
-                    })
-                    .child(
-                        Label::new(i18n::t_args!(
-                            "5acabdee0bde1674",
-                            format_bytes(entry.bytes),
-                            entry
-                                .total
-                                .map(format_bytes)
-                                .unwrap_or_else(|| i18n::t!("4d8c1c5b42830791").into()),
-                            entry.completed_files,
-                            entry
-                                .total_entries
-                                .map(|total| total.to_string())
-                                .unwrap_or_else(|| "1".into())
-                        ))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted),
+                                )
+                                .child(ui::ProgressBar::new(
+                                    ("transfer-progress", entry.id),
+                                    percentage as f32,
+                                    100.,
+                                    cx,
+                                ))
+                        },
                     )
+                    .when(!entry.compressed_download, |element| {
+                        element.child(
+                            Label::new(i18n::t_args!(
+                                "5acabdee0bde1674",
+                                format_bytes(entry.bytes),
+                                entry
+                                    .total
+                                    .map(format_bytes)
+                                    .unwrap_or_else(|| i18n::t!("4d8c1c5b42830791").into()),
+                                entry.completed_files,
+                                entry
+                                    .total_entries
+                                    .map(|total| total.to_string())
+                                    .unwrap_or_else(|| "1".into())
+                            ))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                        )
+                    })
             }))
             .when(!server_entries.is_empty(), |element| {
                 element.child(
@@ -480,11 +491,23 @@ mod tests {
             total: Some(4096),
             completed_files: 0,
             total_entries: Some(1),
+            compressed_download: false,
             status: i18n::t!("e0f3db545a0fe3d5").into(),
             finished: None,
             error: false,
             cancelled: false,
         }
+    }
+
+    #[test]
+    fn compressed_folder_keeps_progress_visible_with_a_long_name() {
+        let mut entry = transfer(TransferDirection::Download);
+        entry.compressed_download = true;
+        entry.path = "a".repeat(80);
+        entry.total = None;
+        entry.status = i18n::t!("ad4c209bc7deab65", completed = 128, count = 500);
+        assert!(util::truncate_and_trailoff(&summary(&entry), 55).contains("128/500"));
+        assert!(can_cancel(&entry));
     }
 
     #[test]

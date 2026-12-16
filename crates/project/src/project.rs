@@ -3842,6 +3842,64 @@ impl Project {
         }))
     }
 
+    /// Returns None when the server only supports the original per-file flow.
+    pub fn download_folder(
+        &mut self,
+        worktree_id: WorktreeId,
+        root: Arc<RelPath>,
+        destination_parent: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Option<Task<Result<()>>> {
+        let client = self.remote_client.as_ref()?.read(cx);
+        if !client.supports_download_bundle()
+            || !client.supports_list_worktree_files()
+            || !client.supports_download_chunks()
+        {
+            return None;
+        }
+        let client = client.proto_client();
+        let name = root.file_name().unwrap_or_default();
+        if !root.is_empty() && !file_download::valid_download_name(name) {
+            return Some(Task::ready(Err(anyhow!(i18n::t!("0973a57b0db888f7")))));
+        }
+        let destination = destination_parent.join(name);
+        let label = if root.is_empty() {
+            self.worktree_for_id(worktree_id, cx)?
+                .read(cx)
+                .root_name_str()
+                .to_owned()
+        } else {
+            root.to_string()
+        };
+        let progress = self
+            .file_transfers
+            .get_or_insert_with(|| cx.new(file_transfer::FileTransfers::new))
+            .update(cx, |transfers, cx| {
+                transfers.start(
+                    file_transfer::TransferDirection::Download,
+                    label,
+                    destination.display().to_string(),
+                    cx,
+                )
+            });
+        let executor = cx.background_executor().clone();
+        let task = cx.background_spawn({
+            let progress = progress.clone();
+            async move {
+                file_download::download_folder(
+                    &client,
+                    worktree_id,
+                    &root,
+                    &destination,
+                    &progress,
+                    &executor,
+                )
+                .await
+            }
+        });
+        Some(progress.track(task, cx))
+    }
+
     pub fn download_file(
         &mut self,
         worktree_id: WorktreeId,

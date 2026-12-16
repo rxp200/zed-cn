@@ -5807,5 +5807,12 @@
   "f92c726b2ca97879": "Could not read the changed files: {error}",
   "e9593dd7e8f8b9b3": "Push preview is unavailable while HEAD is detached.",
   "54ef55cff2ef9b2d": "Pushing…",
-  "8e90bdb8eade02e0": "The operation was interrupted"
+  "8e90bdb8eade02e0": "The operation was interrupted",
+  "f441f41998fa771c": "Scanning folder · {count} files found",
+  "ad4c209bc7deab65": "Compressed transfer · {completed}/{count} small files",
+  "fb3cf6b835d9eb9f": "Restoring · {completed}/{count} files",
+  "c481815fa4a37f56": "Downloading individually · {completed}/{count} files",
+  "643725c41f5941f5": "Cannot safely save to {path}",
+  "1062d83aeccca902": "Folder download failed: {error}",
+  "5e979a3d017703b9": "Compressed transfer complete · {count} files restored"
 }

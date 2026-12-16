@@ -198,6 +198,7 @@ pub const CREATE_REMOTE_DIRECTORY_CAPABILITY: &str = "create_remote_directory_v1
 /// filesystem, including directories that the worktree scanner leaves
 /// unloaded, so a download is not limited to indexed entries.
 pub const LIST_WORKTREE_FILES_CAPABILITY: &str = "list_worktree_files_v1";
+pub const DOWNLOAD_BUNDLE_CAPABILITY: &str = "download_bundle_v1";
 
 const MAX_MISSED_HEARTBEATS: usize = 5;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
@@ -1614,6 +1615,10 @@ impl RemoteClient {
         self.client.supports_list_worktree_files.load(SeqCst)
     }
 
+    pub fn supports_download_bundle(&self) -> bool {
+        self.client.supports_download_bundle.load(SeqCst)
+    }
+
     pub fn host_terminal(
         &self,
         server_instance_id: String,
@@ -2411,6 +2416,7 @@ pub(crate) struct ChannelClient {
     supports_hosted_terminals: AtomicBool,
     supports_create_remote_directory: AtomicBool,
     supports_list_worktree_files: AtomicBool,
+    supports_download_bundle: AtomicBool,
     session_invalidated: Arc<Signal<String>>,
     session_is_invalid: Arc<AtomicBool>,
     has_wsl_interop: bool,
@@ -2458,6 +2464,7 @@ impl ChannelClient {
             supports_hosted_terminals: AtomicBool::new(false),
             supports_create_remote_directory: AtomicBool::new(false),
             supports_list_worktree_files: AtomicBool::new(false),
+            supports_download_bundle: AtomicBool::new(false),
             session_invalidated: Arc::new(Signal::new(cx)),
             session_is_invalid: Arc::new(AtomicBool::new(false)),
             has_wsl_interop,
@@ -2488,6 +2495,7 @@ impl ChannelClient {
                 HOSTED_TERMINALS_CAPABILITY.to_string(),
                 CREATE_REMOTE_DIRECTORY_CAPABILITY.to_string(),
                 LIST_WORKTREE_FILES_CAPABILITY.to_string(),
+                DOWNLOAD_BUNDLE_CAPABILITY.to_string(),
             ],
         }
         .into_envelope(handshake_id, None, None);
@@ -2595,6 +2603,8 @@ impl ChannelClient {
                 .store(supports(CREATE_REMOTE_DIRECTORY_CAPABILITY), SeqCst);
             this.supports_list_worktree_files
                 .store(supports(LIST_WORKTREE_FILES_CAPABILITY), SeqCst);
+            this.supports_download_bundle
+                .store(supports(DOWNLOAD_BUNDLE_CAPABILITY), SeqCst);
             this.remote_started.set(());
             let mut envelope = proto::Ack {}.into_envelope(0, Some(incoming.id), None);
             envelope.id = this.next_message_id.fetch_add(1, SeqCst);
@@ -4167,6 +4177,7 @@ mod customized_tests {
         assert!(!client.supports_git_operation_cancellation.load(SeqCst));
         assert!(!client.supports_create_remote_directory.load(SeqCst));
         assert!(!client.supports_list_worktree_files.load(SeqCst));
+        assert!(!client.supports_download_bundle.load(SeqCst));
         assert!(!client.supports_git_outgoing_commits.load(SeqCst));
         for (capabilities, expected) in [
             (Vec::new(), false),
@@ -4303,16 +4314,21 @@ mod customized_tests {
                 vec![
                     LIST_WORKTREE_FILES_CAPABILITY.to_owned(),
                     DOWNLOAD_CHUNKS_CAPABILITY.to_owned(),
+                    DOWNLOAD_BUNDLE_CAPABILITY.to_owned(),
                 ],
                 true,
             ),
             (Vec::new(), false),
         ] {
+            let bundle = capabilities
+                .iter()
+                .any(|name| name == DOWNLOAD_BUNDLE_CAPABILITY);
             incoming_tx
                 .unbounded_send(proto::RemoteStarted { capabilities }.into_envelope(0, None, None))
                 .expect("deliver worktree file listing capabilities");
             cx.run_until_parked();
             assert_eq!(client.supports_list_worktree_files.load(SeqCst), expected);
+            assert_eq!(client.supports_download_bundle.load(SeqCst), bundle);
         }
         for (capabilities, expected) in [
             (vec![GIT_OUTGOING_COMMITS_CAPABILITY.to_owned()], true),
