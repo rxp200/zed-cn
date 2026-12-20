@@ -188,8 +188,10 @@ pub struct ProjectPanel {
     state: State,
 }
 
+#[derive(Default)]
 struct UpdateVisibleEntriesTask {
-    _visible_entries_task: Task<()>,
+    task: Option<Task<()>>,
+    refresh_pending: bool,
     focus_filename_editor: bool,
     autoscroll: bool,
 }
@@ -198,16 +200,6 @@ struct UpdateVisibleEntriesTask {
 struct TemporaryUnfoldedPendingState {
     previously_focused_leaf_entry: SelectedEntry,
     temporarily_unfolded_active_entry_id: ProjectEntryId,
-}
-
-impl Default for UpdateVisibleEntriesTask {
-    fn default() -> Self {
-        UpdateVisibleEntriesTask {
-            _visible_entries_task: Task::ready(()),
-            focus_filename_editor: Default::default(),
-            autoscroll: Default::default(),
-        }
-    }
 }
 
 /// Where a context menu should appear when it is deployed.
@@ -737,6 +729,14 @@ enum RemovalKind {
     Delete,
 }
 
+fn should_report_update(last_report: &mut Instant, now: Instant) -> bool {
+    if now.duration_since(*last_report) <= Duration::from_secs(3600) {
+        return false;
+    }
+    *last_report = now;
+    true
+}
+
 impl ProjectPanel {
     fn new(
         workspace: &mut Workspace,
@@ -758,8 +758,7 @@ impl ProjectPanel {
                     | GitStoreEvent::RepositoryAdded
                     | GitStoreEvent::DiffBaseChanged(_)
                     | GitStoreEvent::RepositoryRemoved(_) => {
-                        this.update_visible_entries(None, false, false, window, cx);
-                        cx.notify();
+                        this.refresh_visible_entries(window, cx);
                     }
                     GitStoreEvent::RepositoryUpdated(_, RepositoryEvent::HeadChanged, _) => {
                         cx.notify();
@@ -846,8 +845,16 @@ impl ProjectPanel {
                         .detach();
                         cx.notify();
                     }
-                    project::Event::WorktreeUpdatedEntries(_, _)
-                    | project::Event::WorktreeOrderChanged => {
+                    project::Event::WorktreeUpdatedEntries(worktree_id, changes) => {
+                        if let [(path, id, worktree::PathChange::Updated)] = changes.as_ref()
+                            && this.update_visible_file(*worktree_id, *id, path, cx)
+                        {
+                            cx.notify();
+                        } else {
+                            this.refresh_visible_entries(window, cx);
+                        }
+                    }
+                    project::Event::WorktreeOrderChanged => {
                         this.update_visible_entries(None, false, false, window, cx);
                         cx.notify();
                     }
@@ -4944,6 +4951,66 @@ impl ProjectPanel {
         }
     }
 
+    fn update_visible_file(
+        &mut self,
+        worktree_id: WorktreeId,
+        entry_id: ProjectEntryId,
+        path: &RelPath,
+        cx: &App,
+    ) -> bool {
+        if self.update_visible_entries_task.task.is_some() || self.state.edit_state.is_some() {
+            return false;
+        }
+        let Some(worktree) = self.project.read(cx).worktree_for_id(worktree_id, cx) else {
+            return false;
+        };
+        let Some(entry) = worktree.read(cx).entry_for_path(path) else {
+            return false;
+        };
+        if !entry.is_file() || entry.id != entry_id {
+            return false;
+        }
+        let Some(visible) = self
+            .state
+            .visible_entries
+            .iter_mut()
+            .find(|tree| tree.worktree_id == worktree_id)
+        else {
+            return false;
+        };
+        let settings = ProjectPanelSettings::get_global(cx);
+        let Ok(index) = visible.entries.binary_search_by(|row| {
+            cmp_worktree_entries(row, entry, &settings.sort_mode, &settings.sort_order)
+        }) else {
+            return false;
+        };
+        let Some(row) = visible.entries.get_mut(index) else {
+            return false;
+        };
+        // Path and kind determine ordering; links affect width, and visibility flags can remove a row.
+        if row.id != entry.id
+            || row.path != entry.path
+            || row.kind != entry.kind
+            || row.is_ignored != entry.is_ignored
+            || row.is_hidden != entry.is_hidden
+            || row.canonical_path != entry.canonical_path
+        {
+            return false;
+        }
+        row.entry.clone_from(entry);
+        true
+    }
+
+    fn refresh_visible_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Do not cancel an in-flight reveal or rename for a background notification.
+        // A single follow-up snapshot covers all changes since the current one started.
+        if self.update_visible_entries_task.task.is_some() {
+            self.update_visible_entries_task.refresh_pending = true;
+        } else {
+            self.update_visible_entries(None, false, false, window, cx);
+        }
+    }
+
     fn update_visible_entries(
         &mut self,
         new_selected_entry: Option<(WorktreeId, ProjectEntryId)>,
@@ -5234,7 +5301,7 @@ impl ProjectPanel {
                     });
                 }
                 let elapsed = now.elapsed();
-                if this.last_reported_update.elapsed() > Duration::from_secs(3600) {
+                if should_report_update(&mut this.last_reported_update, Instant::now()) {
                     telemetry::event!(
                         "Project Panel Updated",
                         elapsed_ms = elapsed.as_millis() as u64,
@@ -5256,14 +5323,20 @@ impl ProjectPanel {
                     this.update_visible_entries_task.autoscroll = false;
                     this.autoscroll(cx);
                 }
-                this.preload_initial_entry_icons(window, cx);
+                this.update_visible_entries_task.task = None;
+                if this.update_visible_entries_task.refresh_pending {
+                    this.update_visible_entries(None, false, false, window, cx);
+                } else {
+                    this.preload_initial_entry_icons(window, cx);
+                }
                 cx.notify();
             })
             .ok();
         });
 
         self.update_visible_entries_task = UpdateVisibleEntriesTask {
-            _visible_entries_task: visible_entries_task,
+            task: Some(visible_entries_task),
+            refresh_pending: false,
             focus_filename_editor: focus_filename_editor
                 || self.update_visible_entries_task.focus_filename_editor,
             autoscroll: autoscroll || self.update_visible_entries_task.autoscroll,

@@ -483,7 +483,9 @@ impl gpui::Render for RemoteImageTestView {
 async fn test_remote_document_loading(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     let fs = FakeFs::new(server_cx.executor());
     fs.insert_tree(path!("/code"), json!({"project": {}})).await;
-    let bytes = vec![37; project::DOCUMENT_CHUNK_SIZE + 17];
+    let mut bytes = vec![37; project::DOCUMENT_CHUNK_SIZE];
+    bytes.resize(2 * project::DOCUMENT_CHUNK_SIZE, 38);
+    bytes.resize(2 * project::DOCUMENT_CHUNK_SIZE + 17, 39);
     // A DWG container: the server only validates the extension and transfers
     // the bytes, the client decodes them.
     let dwg = b"AC1032".to_vec();
@@ -605,6 +607,14 @@ async fn test_remote_document_loading(cx: &mut TestAppContext, server_cx: &mut T
         assert_eq!(loaded.file.path.as_unix_str(), name);
         let progress = progress.borrow();
         assert!(!progress.is_empty(), "{name} must report transfer progress");
+        if loaded.content.len() == bytes.len() {
+            let chunk = project::DOCUMENT_CHUNK_SIZE as u64;
+            let size = bytes.len() as u64;
+            assert_eq!(
+                progress.as_slice(),
+                &[(chunk, size), (2 * chunk, size), (size, size)]
+            );
+        }
         assert!(
             progress.windows(2).all(|pair| pair[0].0 <= pair[1].0),
             "{name} progress must not go backwards: {progress:?}"
@@ -4301,6 +4311,31 @@ async fn test_open_server_settings(cx: &mut TestAppContext, server_cx: &mut Test
                 .replace("\r\n", "\n")
         )
     })
+}
+
+#[gpui::test(iterations = 10)]
+async fn test_quit_disconnects_released_project(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    let fs = FakeFs::new(server_cx.executor());
+    let (project, _headless) = init_test(&fs, cx, server_cx).await;
+    let connection = project.read_with(cx, |project, cx| {
+        let client = project.remote_client().unwrap();
+        Arc::downgrade(&client.read(cx).connection().unwrap())
+    });
+    // The quit timeout is otherwise random, and can be too short for the shutdown to finish.
+    cx.executor().set_block_on_ticks(1000..=1000);
+
+    cx.update(|_| drop(project));
+    // Quitting must wait whether or not the task holding the quit subscription has run yet.
+    if cx.executor().rng().random_bool(0.5) {
+        cx.run_until_parked();
+    }
+    assert!(connection.upgrade().is_some());
+    cx.quit();
+
+    assert!(connection.upgrade().is_none());
 }
 
 #[gpui::test(iterations = 20)]

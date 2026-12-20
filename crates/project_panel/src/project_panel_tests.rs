@@ -30,6 +30,88 @@ use workspace::{
     register_project_item,
 };
 
+#[test]
+fn test_project_panel_update_reporting_interval() {
+    let start = Instant::now();
+    let mut last_report = start;
+    let after_hour = Duration::from_secs(3601);
+    assert!(!should_report_update(&mut last_report, start));
+    assert!(should_report_update(&mut last_report, start + after_hour));
+    assert!(!should_report_update(
+        &mut last_report,
+        start + after_hour + Duration::from_secs(1)
+    ));
+    assert!(should_report_update(
+        &mut last_report,
+        start + after_hour * 2
+    ));
+}
+
+#[gpui::test]
+async fn test_project_panel_incremental_refresh(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree("/root", json!({"a": "one", "b": "two"}))
+        .await;
+    let project = Project::test(fs, ["/root".as_ref()], cx).await;
+    let window = cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+    let workspace = window
+        .read_with(cx, |mw, _| mw.workspace().clone())
+        .unwrap();
+    let cx = &mut VisualTestContext::from_window(window.into(), cx);
+    let panel = workspace.update_in(cx, ProjectPanel::new);
+    cx.run_until_parked();
+
+    let selected = panel.update_in(cx, |panel, window, cx| {
+        let tree = panel
+            .state
+            .visible_entries
+            .first_mut()
+            .expect("visible worktree");
+        let worktree_id = tree.worktree_id;
+        let row = tree
+            .entries
+            .iter_mut()
+            .find(|row| row.path.as_ref() == rel_path("b"))
+            .expect("visible file");
+        let entry_id = row.id;
+        let expected = row.clone();
+        row.entry.size += 1;
+        assert!(panel.update_visible_file(worktree_id, entry_id, rel_path("b"), cx));
+        let row = panel
+            .state
+            .visible_entries
+            .first_mut()
+            .unwrap()
+            .entries
+            .iter_mut()
+            .find(|row| row.id == entry_id)
+            .unwrap();
+        assert_eq!(*row, expected);
+        row.entry.is_hidden = !row.is_hidden;
+        assert!(!panel.update_visible_file(worktree_id, entry_id, rel_path("b"), cx));
+        assert!(!panel.update_visible_file(worktree_id, entry_id, rel_path("missing"), cx));
+
+        panel.update_visible_entries(Some((worktree_id, entry_id)), false, true, window, cx);
+        for _ in 0..10 {
+            panel.refresh_visible_entries(window, cx);
+            assert!(panel.update_visible_entries_task.refresh_pending);
+        }
+        assert!(!panel.update_visible_file(worktree_id, entry_id, rel_path("b"), cx));
+        SelectedEntry {
+            worktree_id,
+            entry_id,
+        }
+    });
+    cx.run_until_parked();
+    panel.read_with(cx, |panel, _| {
+        assert_eq!(panel.selection, Some(selected));
+        assert!(panel.update_visible_entries_task.task.is_none());
+        assert!(!panel.update_visible_entries_task.refresh_pending);
+        assert!(!panel.update_visible_entries_task.autoscroll);
+    });
+}
+
 #[gpui::test]
 async fn test_visible_list(cx: &mut gpui::TestAppContext) {
     init_test(cx);

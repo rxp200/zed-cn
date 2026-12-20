@@ -83,7 +83,7 @@ use debugger::{
 pub use environment::ProjectEnvironment;
 
 use futures::{
-    StreamExt,
+    FutureExt as _, StreamExt,
     channel::{
         mpsc::{self, UnboundedReceiver},
         oneshot,
@@ -259,6 +259,48 @@ mod document_loading_tests {
     }
 
     #[test]
+    fn remote_document_chunks_are_bounded_and_ordered() {
+        let chunk = DOCUMENT_CHUNK_SIZE as u64;
+        let requests = std::cell::RefCell::new(Vec::new());
+        let mut chunks = remaining_document_chunks(3 * chunk + 1, |offset| {
+            let (send, receive) = oneshot::channel();
+            requests.borrow_mut().push((offset, send));
+            receive
+        });
+        assert!(chunks.next().now_or_never().is_none());
+        assert_eq!(requests.borrow().len(), 2);
+        let (second, send) = requests.borrow_mut().pop().unwrap();
+        assert_eq!(second, 2 * chunk);
+        send.send(second).unwrap();
+        assert!(chunks.next().now_or_never().is_none());
+        assert_eq!(requests.borrow().len(), 1);
+        let (first, send) = requests.borrow_mut().pop().unwrap();
+        assert_eq!(first, chunk);
+        send.send(first).unwrap();
+        for expected in [first, second] {
+            assert!(
+                matches!(chunks.next().now_or_never(), Some(Some(Ok(offset))) if offset == expected)
+            );
+        }
+        let (last, send) = requests.borrow_mut().pop().unwrap();
+        assert_eq!(last, 3 * chunk);
+        drop(chunks);
+        assert!(send.is_canceled());
+
+        for size in [0, chunk, 2 * chunk] {
+            let offsets = remaining_document_chunks(size, std::future::ready)
+                .collect::<Vec<_>>()
+                .now_or_never();
+            let expected = if size > chunk {
+                vec![chunk]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(offsets, Some(expected));
+        }
+    }
+
+    #[test]
     fn document_formats_and_size_limits() {
         for extension in [
             "pdf", "EPUB", "xlsx", "xlsm", "xlsb", "xls", "ods", "DXF", "DWG", "step", "STP",
@@ -280,6 +322,16 @@ enum DocumentLoadRoute {
         worktree: Entity<Worktree>,
         client: AnyProtoClient,
     },
+}
+
+// The first chunk must establish the file identity before any reads overlap.
+// Keep at most one extra MiB of payload in flight, and publish in offset order.
+fn remaining_document_chunks<F: Future>(
+    size: u64,
+    request: impl FnMut(u64) -> F + Unpin,
+) -> impl futures::Stream<Item = F::Output> + Unpin {
+    let offsets = (DOCUMENT_CHUNK_SIZE as u64..size).step_by(DOCUMENT_CHUNK_SIZE);
+    futures::stream::iter(offsets.map(request)).buffered(2)
 }
 
 fn validate_document_chunk(
@@ -2226,12 +2278,20 @@ impl Project {
                 )
             });
 
-            cx.background_spawn(async move {
-                if let Some(shutdown) = shutdown {
+            if let Some(shutdown) = shutdown {
+                // Closing the last window releases the project and then quits the app. The
+                // project's own quit handler is gone by then, so make the app wait for this.
+                let shutdown = cx.background_spawn(shutdown).shared();
+                let quit_subscription = cx.on_app_quit({
+                    let shutdown = shutdown.clone();
+                    move |_| shutdown.clone()
+                });
+                cx.spawn(async move |_| {
                     shutdown.await;
-                }
-            })
-            .detach()
+                    drop(quit_subscription);
+                })
+                .detach();
+            }
         }
 
         match &self.client_state {
@@ -3784,16 +3844,30 @@ impl Project {
             let mut file = None;
             let mut expected_size = 0;
             let mut expected_mtime = None;
+            let request = |offset, expected_size, expected_mtime| {
+                client.request(proto::ReadDocumentChunk {
+                    worktree_id: path.worktree_id.to_proto(),
+                    path: path.path.as_unix_str().to_owned(),
+                    offset,
+                    expected_size,
+                    expected_mtime,
+                })
+            };
+            let mut remaining = None;
             loop {
-                let response = client
-                    .request(proto::ReadDocumentChunk {
-                        worktree_id: path.worktree_id.to_proto(),
-                        path: path.path.as_unix_str().to_owned(),
-                        offset: content.len() as u64,
-                        expected_size,
-                        expected_mtime,
-                    })
-                    .await?;
+                let response = if file.is_none() {
+                    request(0, 0, None).await?
+                } else {
+                    remaining
+                        .get_or_insert_with(|| {
+                            remaining_document_chunks(expected_size, move |offset| {
+                                request(offset, expected_size, expected_mtime)
+                            })
+                        })
+                        .next()
+                        .await
+                        .context("incomplete document chunk")??
+                };
                 validate_document_chunk(
                     content.len() as u64,
                     expected_size,

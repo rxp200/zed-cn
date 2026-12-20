@@ -36,6 +36,14 @@ pub enum SqlType {
     Null,
 }
 
+struct ResetOnDrop<'s, 'a>(&'s mut Statement<'a>);
+
+impl Drop for ResetOnDrop<'_, '_> {
+    fn drop(&mut self) {
+        self.0.reset();
+    }
+}
+
 impl<'a> Statement<'a> {
     pub fn prepare<T: AsRef<str>>(connection: &'a Connection, query: T) -> Result<Self> {
         let mut statement = Self {
@@ -290,30 +298,21 @@ impl<'a> Statement<'a> {
     }
 
     pub fn exec(&mut self) -> Result<()> {
-        fn logic(this: &mut Statement) -> Result<()> {
-            while this.step()? == StepResult::Row {}
-            Ok(())
-        }
-        let result = logic(self);
-        self.reset();
-        result
+        let guard = ResetOnDrop(self);
+        while guard.0.step()? == StepResult::Row {}
+        Ok(())
     }
 
-    pub fn map<R>(&mut self, callback: impl FnMut(&mut Statement) -> Result<R>) -> Result<Vec<R>> {
-        fn logic<R>(
-            this: &mut Statement,
-            mut callback: impl FnMut(&mut Statement) -> Result<R>,
-        ) -> Result<Vec<R>> {
-            let mut mapped_rows = Vec::new();
-            while this.step()? == StepResult::Row {
-                mapped_rows.push(callback(this)?);
-            }
-            Ok(mapped_rows)
+    pub fn map<R>(
+        &mut self,
+        mut callback: impl FnMut(&mut Statement) -> Result<R>,
+    ) -> Result<Vec<R>> {
+        let guard = ResetOnDrop(self);
+        let mut mapped_rows = Vec::new();
+        while guard.0.step()? == StepResult::Row {
+            mapped_rows.push(callback(guard.0)?);
         }
-
-        let result = logic(self, callback);
-        self.reset();
-        result
+        Ok(mapped_rows)
     }
 
     pub fn rows<R: Column>(&mut self) -> Result<Vec<R>> {
@@ -321,26 +320,19 @@ impl<'a> Statement<'a> {
     }
 
     pub fn single<R>(&mut self, callback: impl FnOnce(&mut Statement) -> Result<R>) -> Result<R> {
-        fn logic<R>(
-            this: &mut Statement,
-            callback: impl FnOnce(&mut Statement) -> Result<R>,
-        ) -> Result<R> {
-            anyhow::ensure!(
-                this.step()? == StepResult::Row,
-                "single called with query that returns no rows."
-            );
-            let result = callback(this)?;
+        let guard = ResetOnDrop(self);
+        anyhow::ensure!(
+            guard.0.step()? == StepResult::Row,
+            "single called with query that returns no rows."
+        );
+        let result = callback(guard.0)?;
 
-            anyhow::ensure!(
-                this.step()? == StepResult::Done,
-                "single called with a query that returns more than one row."
-            );
+        anyhow::ensure!(
+            guard.0.step()? == StepResult::Done,
+            "single called with a query that returns more than one row."
+        );
 
-            Ok(result)
-        }
-        let result = logic(self, callback);
-        self.reset();
-        result
+        Ok(result)
     }
 
     pub fn row<R: Column>(&mut self) -> Result<R> {
@@ -351,28 +343,21 @@ impl<'a> Statement<'a> {
         &mut self,
         callback: impl FnOnce(&mut Statement) -> Result<R>,
     ) -> Result<Option<R>> {
-        fn logic<R>(
-            this: &mut Statement,
-            callback: impl FnOnce(&mut Statement) -> Result<R>,
-        ) -> Result<Option<R>> {
-            if this.step().context("Failed on step call")? != StepResult::Row {
-                return Ok(None);
-            }
-
-            let result = callback(this)
-                .map(|r| Some(r))
-                .context("Failed to parse row result")?;
-
-            anyhow::ensure!(
-                this.step().context("Second step call")? == StepResult::Done,
-                "maybe called with a query that returns more than one row."
-            );
-
-            Ok(result)
+        let guard = ResetOnDrop(self);
+        if guard.0.step().context("Failed on step call")? != StepResult::Row {
+            return Ok(None);
         }
-        let result = logic(self, callback);
-        self.reset();
-        result
+
+        let result = callback(guard.0)
+            .map(Some)
+            .context("Failed to parse row result")?;
+
+        anyhow::ensure!(
+            guard.0.step().context("Second step call")? == StepResult::Done,
+            "maybe called with a query that returns more than one row."
+        );
+
+        Ok(result)
     }
 
     pub fn maybe_row<R: Column>(&mut self) -> Result<Option<R>> {
@@ -460,6 +445,35 @@ mod test {
         connection2.exec("DELETE FROM blobs").unwrap()().unwrap();
         let mut read = Statement::prepare(&connection1, "SELECT * FROM blobs").unwrap();
         assert_eq!(read.step().unwrap(), StepResult::Done);
+    }
+
+    #[test]
+    fn statement_is_reset_when_callback_panics() {
+        let connection = Connection::open_memory(Some("statement_is_reset_when_callback_panics"));
+        connection
+            .exec(indoc! {"
+                CREATE TABLE numbers (
+                    number INTEGER
+                )"})
+            .unwrap()()
+        .unwrap();
+        connection
+            .exec("INSERT INTO numbers (number) VALUES (1), (2), (3)")
+            .unwrap()()
+        .unwrap();
+
+        let mut statement =
+            Statement::prepare(&connection, "SELECT number FROM numbers ORDER BY number").unwrap();
+
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            statement
+                .map::<()>(|_| panic!("callback panicked"))
+                .unwrap();
+        }));
+        assert!(panic_result.is_err());
+
+        // Without a reset, stepping would resume after the row the callback panicked on.
+        assert_eq!(statement.rows::<i32>().unwrap(), vec![1, 2, 3]);
     }
 
     #[test]
