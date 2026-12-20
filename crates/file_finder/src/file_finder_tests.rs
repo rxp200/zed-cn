@@ -969,6 +969,64 @@ async fn test_path_with_position_when_target_file_is_open(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+async fn test_matching_cancellation_before_debounce_and_on_clear(cx: &mut TestAppContext) {
+    let app_state = init_test(cx);
+    app_state
+        .fs
+        .as_fake()
+        .insert_tree(path!("/root"), json!({"first.txt": "", "second.txt": ""}))
+        .await;
+    let project = Project::test(app_state.fs.clone(), [path!("/root").as_ref()], cx).await;
+    let (picker, _workspace, cx) = build_find_picker(project, cx);
+    cx.run_until_parked();
+
+    let (first, second, clear) = picker.update_in(cx, |picker, window, cx| {
+        let delegate = &mut picker.delegate;
+        let first = delegate.spawn_search(test_path_position("first"), window, cx);
+        let first_flag = delegate.cancel_flag.clone();
+        let second = delegate.update_matches(path!("/root/second.txt").to_string(), window, cx);
+        assert!(first_flag.load(atomic::Ordering::Acquire));
+        let second_flag = delegate.cancel_flag.clone();
+        let clear = delegate.update_matches(String::new(), window, cx);
+        assert!(second_flag.load(atomic::Ordering::Acquire));
+        (first, second, clear)
+    });
+    clear.await;
+    first.await;
+    second.await;
+    picker.update(cx, |picker, _| {
+        assert!(picker.delegate.latest_search_query.is_none());
+        assert!(
+            collect_search_matches(picker)
+                .search_paths_only()
+                .is_empty()
+        );
+    });
+
+    let (obsolete, latest) = picker.update_in(cx, |picker, window, cx| {
+        let delegate = &mut picker.delegate;
+        let obsolete = delegate.update_matches("first".into(), window, cx);
+        let obsolete_flag = delegate.cancel_flag.clone();
+        let latest = delegate.update_matches("second".into(), window, cx);
+        assert!(obsolete_flag.load(atomic::Ordering::Acquire));
+        (obsolete, latest)
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(SEARCH_DEBOUNCE);
+    obsolete.await;
+    latest.await;
+    picker.update_in(cx, |picker, window, cx| {
+        assert_eq!(
+            collect_search_matches(picker).search_paths_only(),
+            vec![rel_path("root/second.txt").into()]
+        );
+        let flag = picker.delegate.cancel_flag.clone();
+        picker.delegate.dismissed(window, cx);
+        assert!(flag.load(atomic::Ordering::Acquire));
+    });
+}
+
+#[gpui::test]
 async fn test_matching_cancellation(cx: &mut TestAppContext) {
     let app_state = init_test(cx);
     app_state
@@ -1004,43 +1062,27 @@ async fn test_matching_cancellation(cx: &mut TestAppContext) {
         assert_eq!(picker.delegate.matches.len(), 5);
     });
 
-    picker.update_in(cx, |picker, window, cx| {
+    picker.update(cx, |picker, cx| {
         let matches = collect_search_matches(picker).search_matches_only();
         let delegate = &mut picker.delegate;
-
-        // Simulate a search being cancelled after the time limit,
-        // returning only a subset of the matches that would have been found.
-        drop(delegate.spawn_search(query.clone(), window, cx));
+        let old_id = delegate.latest_search_id;
+        let refreshed = vec![matches[1].clone(), matches[3].clone()];
         delegate.set_search_matches(
-            delegate.latest_search_id,
-            true, // did-cancel
+            old_id + 1,
             query.clone(),
-            vec![
-                ProjectPanelOrdMatch(matches[1].clone()),
-                ProjectPanelOrdMatch(matches[3].clone()),
-            ],
+            refreshed.iter().cloned().map(ProjectPanelOrdMatch),
             cx,
         );
-
-        // Simulate another cancellation.
-        drop(delegate.spawn_search(query.clone(), window, cx));
+        // A late result for the same query must not resurrect removed files.
         delegate.set_search_matches(
-            delegate.latest_search_id,
-            true, // did-cancel
-            query.clone(),
-            vec![
-                ProjectPanelOrdMatch(matches[0].clone()),
-                ProjectPanelOrdMatch(matches[2].clone()),
-                ProjectPanelOrdMatch(matches[3].clone()),
-            ],
+            old_id,
+            query,
+            matches.into_iter().map(ProjectPanelOrdMatch),
             cx,
         );
-
         assert_eq!(
-            collect_search_matches(picker)
-                .search_matches_only()
-                .as_slice(),
-            &matches[0..4]
+            collect_search_matches(picker).search_matches_only(),
+            refreshed
         );
     });
 }

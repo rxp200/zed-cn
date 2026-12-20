@@ -143,7 +143,10 @@ pub trait Fs: Send + Sync {
             self.load_bytes(path).await?,
         )))
     }
+
+    /// Opening and using this reader can both block. Call this from a background task.
     async fn open_sync(&self, path: &Path) -> Result<Box<dyn ReadSeek + Send + Sync>>;
+
     async fn load(&self, path: &Path) -> Result<String> {
         Ok(String::from_utf8(self.load_bytes(path).await?)?)
     }
@@ -962,14 +965,23 @@ impl Fs for RealFs {
     }
 
     async fn open_handle(&self, path: &Path) -> Result<Arc<dyn FileHandle>> {
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.custom_flags(windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS.0);
-        }
-        Ok(Arc::new(options.open(path)?))
+        let path = path.to_path_buf();
+        let file = self
+            .executor
+            .spawn(async move {
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    options.custom_flags(
+                        windows::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS.0,
+                    );
+                }
+                options.open(path)
+            })
+            .await?;
+        Ok(Arc::new(file))
     }
 
     async fn open_read(&self, path: &Path) -> Result<Box<dyn AsyncRead + Send + Unpin>> {

@@ -403,7 +403,6 @@ pub struct FileFinderDelegate {
     channel_store: Option<Entity<ChannelStore>>,
     search_count: usize,
     latest_search_id: usize,
-    latest_search_did_cancel: bool,
     latest_search_query: Option<FileSearchQuery>,
     currently_opened_path: Option<FoundPath>,
     matches: Matches,
@@ -594,7 +593,6 @@ impl Matches {
         currently_opened: Option<&'a FoundPath>,
         query: Option<&FileSearchQuery>,
         new_search_matches: impl Iterator<Item = ProjectPanelOrdMatch>,
-        extend_old_matches: bool,
         path_style: PathStyle,
     ) {
         let Some(query) = query else {
@@ -628,22 +626,7 @@ impl Matches {
             .map(Match::Search)
             .collect();
 
-        if extend_old_matches {
-            // since we take history matches instead of new search matches
-            // and history matches has not changed(since the query has not changed and we do not extend old matches otherwise),
-            // old matches can't contain paths present in history_matches as well.
-            self.matches.retain(|m| matches!(m, Match::Search(_)));
-        } else {
-            self.matches.clear();
-        }
-
-        // At this point we have an unsorted set of new history matches, an unsorted set of new search matches
-        // and a sorted set of old search matches.
-        // It is possible that the new search matches' paths contain some of the old search matches' paths.
-        // History matches' paths are unique, since store in a HashMap by path.
-        // We build a sorted Vec<Match>, eliminating duplicate search matches.
-        // Search matches with the same paths should have equal `ProjectPanelOrdMatch`, so we should
-        // not have any duplicates after building the final list.
+        self.matches.clear();
         for new_match in new_history_matches.into_values().chain(new_search_matches) {
             match self.position(&new_match, currently_opened) {
                 Ok(_duplicate) => continue,
@@ -1040,7 +1023,6 @@ impl FileFinderDelegate {
             channel_store,
             search_count: 0,
             latest_search_id: 0,
-            latest_search_did_cancel: false,
             latest_search_query: None,
             currently_opened_path,
             matches: Matches::default(),
@@ -1193,6 +1175,11 @@ impl FileFinderDelegate {
         self.matches.matches = new;
     }
 
+    fn cancel_search(&mut self) {
+        self.cancel_flag.store(true, atomic::Ordering::Release);
+        self.cancel_flag = Arc::new(AtomicBool::new(false));
+    }
+
     fn spawn_search(
         &mut self,
         query: FileSearchQuery,
@@ -1225,10 +1212,11 @@ impl FileFinderDelegate {
             .collect::<Vec<_>>();
 
         let search_id = util::post_inc(&mut self.search_count);
-        self.cancel_flag.store(true, atomic::Ordering::Release);
-        self.cancel_flag = Arc::new(AtomicBool::new(false));
         let cancel_flag = self.cancel_flag.clone();
         cx.spawn_in(window, async move |picker, cx| {
+            if cancel_flag.load(atomic::Ordering::Acquire) {
+                return;
+            }
             let matches = fuzzy_nucleo::match_path_sets(
                 candidate_sets.as_slice(),
                 query.path_query(),
@@ -1241,12 +1229,14 @@ impl FileFinderDelegate {
             .await
             .into_iter()
             .map(ProjectPanelOrdMatch);
-            let did_cancel = cancel_flag.load(atomic::Ordering::Acquire);
+            if cancel_flag.load(atomic::Ordering::Acquire) {
+                return;
+            }
             picker
                 .update(cx, |picker, cx| {
                     picker
                         .delegate
-                        .set_search_matches(search_id, did_cancel, query, matches, cx)
+                        .set_search_matches(search_id, query, matches, cx)
                 })
                 .log_err();
         })
@@ -1255,7 +1245,6 @@ impl FileFinderDelegate {
     fn set_search_matches(
         &mut self,
         search_id: usize,
-        did_cancel: bool,
         query: FileSearchQuery,
         matches: impl IntoIterator<Item = ProjectPanelOrdMatch>,
         cx: &mut Context<Picker<Self>>,
@@ -1267,7 +1256,6 @@ impl FileFinderDelegate {
                     .latest_search_query
                     .as_ref()
                     .map(|query| query.path_query());
-            let extend_old_matches = self.latest_search_did_cancel && !path_query_changed;
 
             // The line/column suffix doesn't affect which files match, but it
             // does change the user's intent ("go inside this file" vs. "pick a
@@ -1292,7 +1280,6 @@ impl FileFinderDelegate {
                 self.currently_opened_path.as_ref(),
                 Some(&query),
                 matches.into_iter(),
-                extend_old_matches,
                 path_style,
             );
 
@@ -1421,7 +1408,6 @@ impl FileFinderDelegate {
             };
 
             self.latest_search_query = Some(query);
-            self.latest_search_did_cancel = did_cancel;
 
             cx.notify();
         }
@@ -1631,7 +1617,11 @@ impl FileFinderDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<bool> {
+        let cancel_flag = self.cancel_flag.clone();
         cx.spawn_in(window, async move |picker, cx| {
+            if cancel_flag.load(atomic::Ordering::Acquire) {
+                return false;
+            }
             let Some(project) = picker
                 .read_with(cx, |picker, _| picker.delegate.project.clone())
                 .log_err()
@@ -1649,6 +1639,9 @@ impl FileFinderDelegate {
                 .await
                 .is_some();
 
+            if cancel_flag.load(atomic::Ordering::Acquire) {
+                return false;
+            }
             if abs_file_exists {
                 project.update(cx, |project, cx| {
                     if let Some((worktree, relative_path)) = project.find_worktree(query_path, cx) {
@@ -1669,7 +1662,7 @@ impl FileFinderDelegate {
                 .update_in(cx, |picker, _, cx| {
                     let picker_delegate = &mut picker.delegate;
                     let search_id = util::post_inc(&mut picker_delegate.search_count);
-                    picker_delegate.set_search_matches(search_id, false, query, path_matches, cx);
+                    picker_delegate.set_search_matches(search_id, query, path_matches, cx);
 
                     anyhow::Ok(())
                 })
@@ -1938,6 +1931,12 @@ fn full_path_budget(
     (((max_width / 0.8) - file_name.len() * normal_em) / small_em) as usize
 }
 
+impl Drop for FileFinderDelegate {
+    fn drop(&mut self) {
+        self.cancel_flag.store(true, atomic::Ordering::Release);
+    }
+}
+
 impl PickerDelegate for FileFinderDelegate {
     type ListItem = ListItem;
 
@@ -2029,6 +2028,9 @@ impl PickerDelegate for FileFinderDelegate {
         window: &mut Window,
         cx: &mut Context<Picker<Self>>,
     ) -> Task<()> {
+        // A refresh can outlive the picker's task (e.g. toggling ignored files).
+        // Cancel before debounce, even when clearing the query skips fuzzy matching.
+        self.cancel_search();
         let debounce_refresh = mem::take(&mut self.debounce_next_refresh);
         let raw_query = raw_query.trim();
 
@@ -2083,7 +2085,6 @@ impl PickerDelegate for FileFinderDelegate {
                     self.currently_opened_path.as_ref(),
                     None,
                     None.into_iter(),
-                    false,
                     path_style,
                 );
 
@@ -2100,6 +2101,7 @@ impl PickerDelegate for FileFinderDelegate {
             let query = parse_file_search_query(raw_query);
             let path = query.path_position.path.clone();
 
+            let cancel_flag = self.cancel_flag.clone();
             let search_in_flight = self.search_in_flight.clone();
             let was_in_flight = search_in_flight.swap(true, atomic::Ordering::Relaxed);
 
@@ -2111,7 +2113,10 @@ impl PickerDelegate for FileFinderDelegate {
                 } else if was_in_flight {
                     cx.background_executor().timer(SEARCH_DEBOUNCE).await;
                 }
-                let _ = maybe!(async move {
+                if cancel_flag.load(atomic::Ordering::Acquire) {
+                    return;
+                }
+                let _ = maybe!(async {
                     let is_absolute_path = path_style.is_absolute(&path);
                     let did_resolve_abs_path = is_absolute_path
                         && this
@@ -2123,7 +2128,7 @@ impl PickerDelegate for FileFinderDelegate {
 
                     // Only check for relative paths if no absolute paths were
                     // found.
-                    if !did_resolve_abs_path {
+                    if !did_resolve_abs_path && !cancel_flag.load(atomic::Ordering::Acquire) {
                         this.update_in(cx, |this, window, cx| {
                             this.delegate.spawn_search(query, window, cx)
                         })?
@@ -2132,7 +2137,9 @@ impl PickerDelegate for FileFinderDelegate {
                     anyhow::Ok(())
                 })
                 .await;
-                search_in_flight.store(false, atomic::Ordering::Relaxed);
+                if !cancel_flag.load(atomic::Ordering::Acquire) {
+                    search_in_flight.store(false, atomic::Ordering::Relaxed);
+                }
             })
         }
     }
@@ -2205,6 +2212,9 @@ impl PickerDelegate for FileFinderDelegate {
     }
 
     fn dismissed(&mut self, _: &mut Window, cx: &mut Context<Picker<FileFinderDelegate>>) {
+        self.cancel_search();
+        self.search_in_flight
+            .store(false, atomic::Ordering::Release);
         self.file_finder
             .update(cx, |_, cx| cx.emit(DismissEvent))
             .ok();

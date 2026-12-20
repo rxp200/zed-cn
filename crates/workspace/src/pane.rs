@@ -3259,30 +3259,19 @@ impl Pane {
                     }),
             );
 
-        let single_entry_to_resolve = (self.items[ix].buffer_kind(cx) == ItemBufferKind::Singleton)
-            .then(|| self.items[ix].project_entry_ids(cx).get(0).copied())
-            .flatten();
-
-        let total_items = self.items.len();
-        let has_multibuffer_items = self
-            .items
-            .iter()
-            .any(|item| item.buffer_kind(cx) == ItemBufferKind::Multibuffer);
-        let has_items_to_left = ix > 0;
-        let has_items_to_right = ix < total_items - 1;
-        let has_clean_items = self.items.iter().any(|item| !item.is_dirty(cx));
-        let can_detach_to_new_window = self.items[ix].can_detach_to_new_window(cx);
-        let is_pinned = self.is_tab_pinned(ix);
-
         let pane = cx.entity().downgrade();
-        let menu_context = item.item_focus_handle(cx);
         let item_handle = item.boxed_clone();
 
         right_click_menu(ix)
             .trigger(|_, _, _| tab)
             .menu(move |window, cx| {
                 let pane = pane.clone();
-                let menu_context = menu_context.clone();
+                let menu_context = item_handle.item_focus_handle(cx);
+                let can_detach_to_new_window = item_handle.can_detach_to_new_window(cx);
+                let single_entry_to_resolve = (item_handle.buffer_kind(cx)
+                    == ItemBufferKind::Singleton)
+                    .then(|| item_handle.project_entry_ids(cx).first().copied())
+                    .flatten();
                 let extra_actions = item_handle.tab_extra_context_menu_actions(window, cx);
                 ContextMenu::build(window, cx, move |mut menu, window, cx| {
                     let close_active_item_action = CloseActiveItem {
@@ -3311,6 +3300,20 @@ impl Pane {
                         close_pinned: false,
                     };
                     if let Some(pane) = pane.upgrade() {
+                        // Scanning all items while rendering each tab would make a redraw quadratic.
+                        let current_pane = pane.read(cx);
+                        let Some(ix) = current_pane.index_for_item_id(item_id) else {
+                            return menu.context(menu_context);
+                        };
+                        let is_pinned = current_pane.is_tab_pinned(ix);
+                        let items = &current_pane.items;
+                        let total_items = items.len();
+                        let has_items_to_left = ix > 0;
+                        let has_items_to_right = ix + 1 < total_items;
+                        let has_multibuffer_items = items
+                            .iter()
+                            .any(|item| item.buffer_kind(cx) == ItemBufferKind::Multibuffer);
+                        let has_clean_items = items.iter().any(|item| !item.is_dirty(cx));
                         menu = menu
                             .entry(
                                 i18n::t!("3fd47edce45b3603"),
@@ -3411,7 +3414,9 @@ impl Pane {
                                         i18n::t!("04a5269f4f524167"),
                                         Some(TogglePinTab.boxed_clone()),
                                         window.handler_for(&pane, move |pane, window, cx| {
-                                            pane.unpin_tab_at(ix, window, cx);
+                                            if let Some(ix) = pane.index_for_item_id(item_id) {
+                                                pane.unpin_tab_at(ix, window, cx);
+                                            }
                                         }),
                                     )
                                 } else {
@@ -3419,7 +3424,9 @@ impl Pane {
                                         i18n::t!("f51c832fa5619a8a"),
                                         Some(TogglePinTab.boxed_clone()),
                                         window.handler_for(&pane, move |pane, window, cx| {
-                                            pane.pin_tab_at(ix, window, cx);
+                                            if let Some(ix) = pane.index_for_item_id(item_id) {
+                                                pane.pin_tab_at(ix, window, cx);
+                                            }
                                         }),
                                     )
                                 }
@@ -3436,7 +3443,9 @@ impl Pane {
                                 read_only_label,
                                 None,
                                 window.handler_for(&pane, move |pane, window, cx| {
-                                    if let Some(item) = pane.item_for_index(ix) {
+                                    if let Some(ix) = pane.index_for_item_id(item_id)
+                                        && let Some(item) = pane.item_for_index(ix)
+                                    {
                                         item.toggle_read_only(window, cx);
                                     }
                                 }),
@@ -3633,7 +3642,9 @@ impl Pane {
                             ContextMenuEntry::new(i18n::t!("2adf5c1e367d4b6f"))
                                 .disabled(!can_detach_to_new_window)
                                 .handler(window.handler_for(&pane, move |pane, window, cx| {
-                                    if let Some(item) = pane.item_for_index(ix) {
+                                    if let Some(ix) = pane.index_for_item_id(item_id)
+                                        && let Some(item) = pane.item_for_index(ix)
+                                    {
                                         let source_pane = cx.entity();
                                         item.detach_to_new_window(source_pane, window, cx);
                                     }
@@ -4246,6 +4257,14 @@ impl Pane {
                         .read(cx)
                         .path_for_entry(project_entry_id, cx)
                     {
+                        let is_directory = workspace
+                            .project()
+                            .read(cx)
+                            .entry_for_path(&project_path, cx)
+                            .is_some_and(|entry| entry.is_dir());
+                        if is_directory {
+                            return;
+                        }
                         let load_path_task = workspace.load_path(project_path.clone(), window, cx);
                         cx.spawn_in(window, async move |workspace, mut cx| {
                             if let Some((project_entry_id, build_item)) = load_path_task
@@ -5330,6 +5349,7 @@ mod tests {
     struct CustomDropHandlingItem {
         focus_handle: gpui::FocusHandle,
         drop_call_count: Cell<usize>,
+        detach_query_count: Cell<usize>,
     }
 
     impl CustomDropHandlingItem {
@@ -5337,6 +5357,7 @@ mod tests {
             Self {
                 focus_handle: cx.focus_handle(),
                 drop_call_count: Cell::new(0),
+                detach_query_count: Cell::new(0),
             }
         }
 
@@ -5359,7 +5380,7 @@ mod tests {
             _window: &mut Window,
             _cx: &mut Context<Self>,
         ) -> impl gpui::IntoElement {
-            gpui::Empty
+            gpui::div().track_focus(&self.focus_handle)
         }
     }
 
@@ -5368,6 +5389,12 @@ mod tests {
 
         fn tab_content_text(&self, _detail: usize, _cx: &App) -> gpui::SharedString {
             "custom_drop_handling_item".into()
+        }
+
+        fn can_detach_to_new_window(&self) -> bool {
+            self.detach_query_count
+                .set(self.detach_query_count.get() + 1);
+            false
         }
 
         fn handle_drop(
@@ -5383,6 +5410,39 @@ mod tests {
             }
             is_dragged_tab
         }
+    }
+
+    #[gpui::test]
+    async fn test_tab_menu_queries_are_lazy(cx: &mut TestAppContext) {
+        init_test(cx);
+        let project = Project::test(FakeFs::new(cx.executor()), None, cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        let item = pane.update_in(cx, |pane, window, cx| {
+            let item = cx.new(CustomDropHandlingItem::new);
+            pane.add_item(Box::new(item.clone()), true, true, None, window, cx);
+            item
+        });
+        add_labeled_item(&pane, "second", false, cx);
+        cx.run_until_parked();
+        let tab = cx.debug_bounds("TAB-0").expect("first tab is rendered");
+        assert_eq!(
+            item.read_with(cx, |item, _| item.detach_query_count.get()),
+            0
+        );
+        cx.simulate_event(MouseDownEvent {
+            position: tab.center(),
+            button: MouseButton::Right,
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            item.read_with(cx, |item, _| item.detach_query_count.get()),
+            1
+        );
     }
 
     #[gpui::test]
@@ -10296,6 +10356,52 @@ mod tests {
                 harness.apply(operation).await;
                 harness.check_invariants(&oracle.current);
             }
+        }
+
+        #[gpui::test]
+        async fn test_dropping_worktree_root_onto_pane_opens_nothing(cx: &mut TestAppContext) {
+            let mut harness = PaneHarness::new(cx).await;
+
+            let root_entry_id = harness.workspace.read_with(&harness.cx, |workspace, cx| {
+                workspace
+                    .project()
+                    .read(cx)
+                    .worktrees(cx)
+                    .next()
+                    .unwrap()
+                    .read(cx)
+                    .root_entry()
+                    .unwrap()
+                    .id
+            });
+
+            let initial_item_count = harness
+                .pane
+                .read_with(&harness.cx, |pane, _| pane.items_len());
+            let initial_notifications = harness.workspace.read_with(&harness.cx, |workspace, _| {
+                workspace.notification_ids().len()
+            });
+
+            harness
+                .pane
+                .clone()
+                .update_in(&mut harness.cx, |pane, window, cx| {
+                    pane.handle_project_entry_drop(&root_entry_id, None, window, cx);
+                });
+            harness.cx.run_until_parked();
+
+            assert_eq!(
+                harness
+                    .pane
+                    .read_with(&harness.cx, |pane, _| pane.items_len()),
+                initial_item_count
+            );
+            assert_eq!(
+                harness.workspace.read_with(&harness.cx, |workspace, _| {
+                    workspace.notification_ids().len()
+                }),
+                initial_notifications
+            );
         }
     }
 }

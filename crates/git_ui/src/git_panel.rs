@@ -1160,6 +1160,7 @@ pub struct GitPanel {
     generate_commit_message_task: Option<Task<Option<()>>>,
     entries: Vec<GitListEntry>,
     collapsed_sections: HashSet<Section>,
+    section_headers: SmallVec<[(usize, Section); 3]>,
     view_mode: GitPanelViewMode,
     tree_expanded_dirs: HashMap<TreeKey, bool>,
     projected_entries_by_path: HashMap<RepoPath, SmallVec<[ProjectedChangeEntry; 2]>>,
@@ -1479,6 +1480,7 @@ impl GitPanel {
                 generate_commit_message_task: None,
                 entries: Vec::new(),
                 collapsed_sections: HashSet::default(),
+                section_headers: SmallVec::new(),
                 view_mode: GitPanelViewMode::from_settings(cx),
                 tree_expanded_dirs: HashMap::default(),
                 projected_entries_by_path: HashMap::default(),
@@ -2223,8 +2225,8 @@ impl GitPanel {
         };
         let first_entry = match &self.view_mode {
             GitPanelViewMode::Flat => self
-                .visible_flat_entry_indices()
-                .into_iter()
+                .visible_flat_ranges()
+                .flatten()
                 .find(|&index| is_selectable(index)),
             GitPanelViewMode::Tree(state) => state
                 .logical_indices
@@ -5630,6 +5632,31 @@ impl GitPanel {
         });
     }
 
+    fn trim_row_storage(&mut self) {
+        // Keep slack for normal refreshes, but don't retain a large checkout's peak indefinitely.
+        fn oversized(capacity: usize, len: usize) -> bool {
+            capacity >= 4096 && len < capacity / 8
+        }
+
+        if oversized(self.entries.capacity(), self.entries.len()) {
+            self.entries.shrink_to(self.entries.len() * 2);
+        }
+        let paths = &mut self.projected_entries_by_path;
+        if oversized(paths.capacity(), paths.len()) {
+            paths.shrink_to(paths.len() * 2);
+        }
+        if let GitPanelViewMode::Tree(state) = &mut self.view_mode {
+            let indices = &mut state.logical_indices;
+            if oversized(indices.capacity(), indices.len()) {
+                indices.shrink_to(indices.len() * 2);
+            }
+            let directories = &mut state.directory_descendants;
+            if oversized(directories.capacity(), directories.len()) {
+                directories.shrink_to(directories.len() * 2);
+            }
+        }
+    }
+
     fn update_visible_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let path_style = self.project.read(cx).path_style(cx);
         let selected_change = self.selected_entry.and_then(|index| {
@@ -5648,6 +5675,7 @@ impl GitPanel {
             self.clear_marks();
         }
         self.entries.clear();
+        self.section_headers.clear();
         self.projected_entries_by_path.clear();
         self.single_staged_entry.take();
         self.single_tracked_entry.take();
@@ -5702,7 +5730,7 @@ impl GitPanel {
         let mut conflict_entries = Vec::new();
         let mut staged_entries = Vec::new();
         let mut unstaged_entries = Vec::new();
-        let mut tracked_entries = Vec::new();
+        let mut tracked_count = 0;
         let mut single_staged_entry = None;
         let mut staged_count = 0;
         let mut seen_directories = HashSet::default();
@@ -5710,7 +5738,12 @@ impl GitPanel {
         let mut max_width_item_index = None;
 
         let Some(repo) = self.active_repository.as_ref() else {
-            // Just clear entries if no repository is active.
+            self.stash_entries = Default::default();
+            if let GitPanelViewMode::Tree(state) = &mut self.view_mode {
+                state.logical_indices.clear();
+                state.directory_descendants.clear();
+            }
+            self.trim_row_storage();
             cx.notify();
             return;
         };
@@ -5750,12 +5783,19 @@ impl GitPanel {
             };
 
             if !is_conflict && !is_new {
-                tracked_entries.push(entry.clone());
+                tracked_count += 1;
+                if tracked_count == 1 {
+                    self.single_tracked_entry = Some(entry.clone());
+                } else if tracked_count == 2 {
+                    self.single_tracked_entry = None;
+                }
             }
 
             if staging.has_staged() {
                 staged_count += 1;
-                single_staged_entry = Some(entry.clone());
+                if staged_count == 1 {
+                    single_staged_entry = Some(entry.clone());
+                }
             }
 
             if group_by_staging_state && is_conflict {
@@ -5807,10 +5847,6 @@ impl GitPanel {
             }
         }
 
-        if tracked_entries.len() == 1 {
-            self.single_tracked_entry = tracked_entries.pop();
-        }
-
         if !is_tree_view {
             let sort_entries = |entries: &mut Vec<GitStatusEntry>| match sort_by {
                 GitPanelSortBy::Path => entries.sort_by(|a, b| a.repo_path.cmp(&b.repo_path)),
@@ -5859,6 +5895,9 @@ impl GitPanel {
                     indices.push(this.entries.len());
                 }
 
+                if matches!(&entry, GitListEntry::Header(_)) {
+                    this.section_headers.push((this.entries.len(), section));
+                }
                 this.entries.push(entry);
             };
 
@@ -5984,6 +6023,7 @@ impl GitPanel {
         }
 
         self.max_width_item_index = max_width_item_index;
+        self.trim_row_storage();
 
         self.update_counts(repo);
 
@@ -6056,33 +6096,41 @@ impl GitPanel {
     }
 
     fn section_for_entry_index(&self, ix: usize) -> Option<Section> {
-        self.entries.get(..=ix)?.iter().rev().find_map(|entry| {
-            if let GitListEntry::Header(header) = entry {
-                Some(header.header)
-            } else {
-                None
-            }
-        })
+        self.entries.get(ix)?;
+        self.section_headers
+            .iter()
+            .rev()
+            .find_map(|&(start, section)| (start <= ix).then_some(section))
     }
 
-    fn visible_flat_entry_indices(&self) -> Vec<usize> {
-        let mut section = None;
-        self.entries
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| {
-                if let GitListEntry::Header(header) = entry {
-                    section = Some(header.header);
-                    return Some(index);
-                }
-
-                if section.is_some_and(|section| self.collapsed_sections.contains(&section)) {
-                    None
+    fn visible_flat_ranges(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        let end = self.entries.len();
+        let prefix = 0..self
+            .section_headers
+            .first()
+            .map_or(end, |&(start, _)| start);
+        std::iter::once(prefix).chain(self.section_headers.iter().enumerate().map(
+            move |(index, &(start, section))| {
+                let next = if self.collapsed_sections.contains(&section) {
+                    start + 1
                 } else {
-                    Some(index)
-                }
-            })
-            .collect()
+                    self.section_headers
+                        .get(index + 1)
+                        .map_or(end, |&(next, _)| next)
+                };
+                start..next
+            },
+        ))
+    }
+
+    fn flat_entry_index(&self, mut row: usize) -> Option<usize> {
+        for range in self.visible_flat_ranges() {
+            if row < range.len() {
+                return Some(range.start + row);
+            }
+            row -= range.len();
+        }
+        None
     }
 
     fn toggle_section_collapsed(
@@ -6094,7 +6142,13 @@ impl GitPanel {
         if !self.collapsed_sections.remove(&section) {
             self.collapsed_sections.insert(section);
         }
-        self.update_visible_entries(window, cx);
+        match self.view_mode {
+            GitPanelViewMode::Flat => {
+                self.mark_range_gesture = None;
+                cx.notify();
+            }
+            GitPanelViewMode::Tree(_) => self.update_visible_entries(window, cx),
+        }
     }
 
     fn stage_intent_for_entry_index(&self, ix: usize) -> StageIntent {
@@ -7834,7 +7888,10 @@ impl GitPanel {
     ) -> impl IntoElement {
         let (is_tree_view, entry_count) = match &self.view_mode {
             GitPanelViewMode::Tree(state) => (true, state.logical_indices.len()),
-            GitPanelViewMode::Flat => (false, self.visible_flat_entry_indices().len()),
+            GitPanelViewMode::Flat => (
+                false,
+                self.visible_flat_ranges().map(|range| range.len()).sum(),
+            ),
         };
         let repo = repo.downgrade();
 
@@ -7861,17 +7918,11 @@ impl GitPanel {
 
                                 let mut items = Vec::with_capacity(range.end - range.start);
 
-                                let visible_flat_entry_indices =
-                                    matches!(this.view_mode, GitPanelViewMode::Flat)
-                                        .then(|| this.visible_flat_entry_indices());
                                 for ix in range.into_iter().filter_map(|ix| match &this.view_mode {
                                     GitPanelViewMode::Tree(state) => {
                                         state.logical_indices.get(ix).copied()
                                     }
-                                    GitPanelViewMode::Flat => visible_flat_entry_indices
-                                        .as_ref()
-                                        .and_then(|indices| indices.get(ix))
-                                        .copied(),
+                                    GitPanelViewMode::Flat => this.flat_entry_index(ix),
                                 }) {
                                     match &this.entries.get(ix) {
                                         Some(GitListEntry::Status(entry)) => {
@@ -10990,6 +11041,36 @@ mod tests {
             ],
         );
 
+        panel.update_in(&mut cx, |panel, window, cx| {
+            let sections = [Section::Conflict, Section::Staged, Section::Unstaged];
+            for mask in 0..8 {
+                for (bit, section) in sections.iter().enumerate() {
+                    if panel.collapsed_sections.contains(section) != (mask & (1 << bit) != 0) {
+                        panel.toggle_section_collapsed(*section, window, cx);
+                    }
+                }
+                let mut current = None;
+                let mut row = 0;
+                for (index, entry) in entries.iter().enumerate() {
+                    if let Header(header) = entry {
+                        current = Some(header.header);
+                    } else if current
+                        .is_some_and(|section| panel.collapsed_sections.contains(&section))
+                    {
+                        continue;
+                    }
+                    assert_eq!(panel.section_for_entry_index(index), current);
+                    assert_eq!(panel.flat_entry_index(row), Some(index));
+                    row += 1;
+                }
+                assert_eq!(panel.flat_entry_index(row), None);
+                assert_eq!(panel.section_for_entry_index(entries.len()), None);
+            }
+            for section in sections {
+                panel.toggle_section_collapsed(section, window, cx);
+            }
+        });
+
         let worktree_id =
             cx.read(|cx| project.read(cx).worktrees(cx).next().unwrap().read(cx).id());
         panel.update_in(&mut cx, |panel, window, cx| {
@@ -13349,6 +13430,10 @@ mod tests {
 
         panel.update_in(&mut cx, |panel, window, cx| {
             panel.selected_entry = None;
+            if let GitPanelViewMode::Tree(state) = &mut panel.view_mode {
+                state.logical_indices.reserve(8192);
+                state.directory_descendants.reserve(8192);
+            }
             panel.toggle_section_collapsed(Section::Tracked, window, cx);
 
             let state = panel
@@ -13356,6 +13441,8 @@ mod tests {
                 .tree_state()
                 .expect("tree view state should exist");
             assert_eq!(state.logical_indices, [0]);
+            assert!(state.logical_indices.capacity() < 4096);
+            assert!(state.directory_descendants.capacity() < 4096);
             assert!(panel.selected_entry.is_none());
 
             panel.toggle_section_collapsed(Section::Tracked, window, cx);
@@ -15744,6 +15831,29 @@ mod tests {
                 staging_for(panel, &repo_path("b.txt")),
                 StageStatus::Unstaged
             );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_git_panel_releases_peak_row_storage(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_fs, _project, panel, mut cx) = setup_flat_marks_fixture(cx).await;
+        panel.update_in(&mut cx, |panel, window, cx| {
+            mark_file(panel, "b.txt");
+            panel.entries.reserve(8192);
+            panel.projected_entries_by_path.reserve(8192);
+            panel.update_visible_entries(window, cx);
+            assert!(panel.entries.capacity() < 4096);
+            assert!(panel.projected_entries_by_path.capacity() < 4096);
+            assert_eq!(
+                marked_paths(panel),
+                HashSet::from_iter([repo_path("b.txt")])
+            );
+            assert!(panel.entry_by_path(&repo_path("b.txt")).is_some());
+            panel.entries.reserve(128);
+            let capacity = panel.entries.capacity();
+            panel.update_visible_entries(window, cx);
+            assert_eq!(panel.entries.capacity(), capacity);
         });
     }
 
